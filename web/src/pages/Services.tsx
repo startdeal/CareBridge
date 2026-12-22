@@ -7,7 +7,7 @@ import { CustomerPicker } from '../components/CustomerPicker.tsx';
 import { Timeline } from '../components/Timeline.tsx';
 import { dayEnd, dayStart, timeZone, useFilters } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
-import { ActiveBadge, Ago, Button, CurrencySelect, Dialog, Empty, Field, fmtDate, FormDialog, Load, money, PageHeader, Pager, PaymentBadge, ProposalBadge, SearchBox, Tag, toast, useConfirm, Views } from '../ui.tsx';
+import { ActiveBadge, Ago, Button, cx, CurrencySelect, Dialog, Empty, Field, fmtDate, FormDialog, Load, money, PageHeader, Pager, PaymentBadge, ProposalBadge, SearchBox, Tag, toast, useConfirm, Views } from '../ui.tsx';
 
 export function Services() {
   const can = useCan();
@@ -358,6 +358,7 @@ export function ProposalForm({ onClose, proposal, customer, ticket }: { onClose:
 // ---------- Catalogue ----------
 function Catalogue() {
   const can = useCan();
+  const manage = can('services.manage');
   const confirm = useConfirm();
   const [edit, setEdit] = useState<Service | null>(null);
   const remove = useAction((s: Service) => api.del(`/services/${s.id}`), { done: 'Service deleted' });
@@ -365,10 +366,11 @@ function Catalogue() {
   return (
     <Load q={useGet<Service[]>('/services')}>{(l) => !l.length ? <Empty icon={Blocks} title="No services yet" /> : (
       <ul>{l.map((s) => (
-        <li key={s.id} className="flex flex-wrap items-start gap-x-5 gap-y-2 border-b border-line py-4">
-          <div className="min-w-56 flex-1"><p className="flex flex-wrap items-center gap-2.5 font-medium">{s.name}{s.category && <Tag>{s.category}</Tag>}{!s.isActive && <ActiveBadge active={false} />}</p>{s.description && <p className="max-w-2xl text-muted">{s.description}</p>}</div>
-          <p className="num w-32"><span className="block">{money(s.basePrice, s.currency)}</span><span className="text-sm text-muted">{s.estimatedDays != null ? `${s.estimatedDays} days` : 'No estimate'}</span></p>
-          {can('services.manage') && <div className="flex gap-1"><Button sm kind="ghost" icon={Pencil} aria-label={`Edit ${s.name}`} onClick={() => setEdit(s)} />{s._count.proposals === 0 && <Button sm kind="ghost" icon={Trash2} aria-label={`Delete ${s.name}`} onClick={() => void ask(s)} />}</div>}
+        // Fixed columns (details | price | actions) so prices and icons line up in every row; on phones the details take the full width.
+        <li key={s.id} className={cx('grid items-start gap-x-5 gap-y-2 border-b border-line py-4', manage ? 'grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[minmax(0,1fr)_9rem_auto]' : 'grid-cols-1 sm:grid-cols-[minmax(0,1fr)_9rem]')}>
+          <div className="col-span-full min-w-0 sm:col-span-1"><p className="flex flex-wrap items-center gap-2.5 font-medium">{s.name}{s.category && <Tag>{s.category}</Tag>}{!s.isActive && <ActiveBadge active={false} />}</p>{s.description && <p className="max-w-2xl text-muted">{s.description}</p>}</div>
+          <p className="num min-w-0 break-words sm:text-right"><span className="block">{money(s.basePrice, s.currency)}</span><span className="block text-sm text-muted">{s.estimatedDays != null ? `${s.estimatedDays} days` : 'No estimate'}</span></p>
+          {manage && <div className="flex gap-1 justify-self-end"><Button sm kind="ghost" icon={Pencil} aria-label={`Edit ${s.name}`} onClick={() => setEdit(s)} />{s._count.proposals === 0 ? <Button sm kind="ghost" icon={Trash2} aria-label={`Delete ${s.name}`} onClick={() => void ask(s)} /> : <span aria-hidden className="btn btn-sm btn-icon invisible" />}</div>}
         </li>
       ))}{edit && <ServiceForm service={edit} onClose={() => setEdit(null)} />}</ul>
     )}</Load>
