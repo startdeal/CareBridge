@@ -1,0 +1,79 @@
+# Database
+
+PostgreSQL, through Prisma. The full definition is [server/prisma/schema.prisma](../server/prisma/schema.prisma). Change it, then run `npm run migrate:dev -w server` to create a migration.
+
+```mermaid
+erDiagram
+  Role ||--o{ User : has
+  Role ||--o{ RolePermission : grants
+  User ||--o{ Session : "signs in with"
+  User |o--o{ Customer : manages
+  Customer ||--o{ Ticket : raises
+  Customer ||--o{ CustomerNote : has
+  User |o--o{ Ticket : "is assigned"
+  Ticket ||--o{ TicketReply : has
+  Ticket ||--o{ TicketNote : has
+  Ticket ||--o{ Attachment : has
+  Customer ||--o{ Proposal : receives
+  Ticket |o--o{ Proposal : "leads to"
+  Service |o--o{ Proposal : "is offered in"
+  Customer ||--o{ Activity : timeline
+  User |o--o{ Lead : owns
+  Lead }o--o| Customer : "becomes"
+  Customer |o--o{ Lead : "further sales"
+  Customer ||--o{ CustomerFollowUp : "is followed up"
+  User ||--o{ SalesTarget : "aims for"
+  User ||--o{ Notification : receives
+  Customer ||--o{ OutboundEvent : "is told"
+  OutboundEvent ||--o{ WebhookDelivery : "is sent by"
+  WebhookEndpoint ||--o{ WebhookDelivery : receives
+  ApiKey ||--o{ IdempotencyRecord : remembers
+  Company ||--o{ Installation : has
+  Company |o--o{ Customer : owns
+  Company |o--o{ Ticket : owns
+  Installation ||--o{ InstallationCredential : "signs in with"
+  Installation ||--o{ InboundEvent : sends
+  Installation ||--o{ WebhookDelivery : "is sent updates by"
+```
+
+| Table | Holds | Worth knowing |
+|---|---|---|
+| `Role`, `RolePermission` | Roles and their permissions | Built-in roles have a `key` (`ADMIN`, `MANAGER`). Admin's permissions are not stored: it always has all |
+| `User` | Team members | `email` unique; only a password hash is stored |
+| `Session` | Signed-in sessions | The ID is a hash of the cookie |
+| `Customer` | Customers | `socialSellAccountId` unique: the link to SocialSell |
+| `CustomerNote`, `TicketNote` | Internal notes | Separate tables, never read by the integration |
+| `Lead`, `LeadActivity` | Possible sales and their history | `kind` and `forCustomerId` mark a further sale to an existing customer. `expectedValue` is an estimate, never revenue |
+| `CustomerFollowUp` | Onboarding, renewals, satisfaction checks | `remindedAt` stops a second reminder; a new date clears it |
+| `SalesTarget` | Monthly targets | One per person and month. Revenue is not stored: it is counted from `Payment` |
+| `Ticket` | Requests | `number` unique (`SS-2026-00001`). `priority` and `status` are separate. `externalRef` unique: SocialSell's ticket ID. `deletedAt`: deleted in SocialSell, kept read-only and left out of lists and counts. `sourceUpdatedAt`: time of the last SocialSell edit applied |
+| `TicketReply` | Conversation the customer can see | |
+| `Attachment` | File details | Files are in `UPLOAD_DIR`. A set `noteId` makes one private |
+| `Counter` | Yearly ticket and proposal numbers | |
+| `Service` | Catalogue of what you offer | |
+| `Proposal` | Offers to customers | `number` unique (`SP-2026-00001`). `internalNotes` is private |
+| `Activity` | Customer timeline and ticket history | `isInternal` entries need the notes permission |
+| `Notification` | Alerts in the app | |
+| `AuditLog` | Who changed what, and when | |
+| `Setting` | Company name, currency, plans, modules | |
+| `ApiKey` | Keys for SocialSell | Key hashed; signing secret encrypted |
+| `IdempotencyRecord` | Recent SocialSell requests | Stops repeats from acting twice. Kept 7 days |
+| `OutboundEvent` | What SocialSell should be told | `seq` gives the order |
+| `WebhookEndpoint`, `WebhookDelivery` | Where events go, and each attempt. A delivery goes to an older endpoint or to one installation, never both | Secret encrypted. A trigger refuses a delivery to an installation the ticket did not come from |
+| `Company`, `Installation` | Businesses using SocialSell, and each copy of it, with the URL its ticket updates go to | Triggers fill in `companyId` on customers and tickets, and stop them changing company |
+| `InstallationCredential` | Webhook keys | Key hashed; signing secret encrypted |
+| `InboundEvent` | The webhook queue | Unique per installation and event ID. Content is removed once processed. Done events kept 30 days, failed 90 |
+| `WebhookStat`, `WorkerHeartbeat` | Monitoring figures | Kept 30 days and 1 day |
+| `WebhookRate` | Rate limits | Unlogged: losing it only resets the limits |
+
+## Changing the schema safely
+
+- Production applies migrations with `prisma migrate deploy` only; it never resets or rewrites the database.
+- Some objects exist only in the migrations' own SQL, which `schema.prisma` cannot describe: the partial index
+  `Ticket_deletedAt_idx`, the partial unique indexes `Payment_one_pending_per_proposal` and
+  `Payment_one_pending_per_fee` (one pending order at a time), the CHECK constraints, the company-isolation triggers
+  and the unlogged `WebhookRate` table. Create new migrations with `prisma migrate dev --create-only` and remove any
+  statement that would drop these before applying it.
+- Payments keep their proposal, fee and ticket: those links are `ON DELETE RESTRICT` in the database and in
+  `schema.prisma`. Check with `prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --script`
+  that the schema and the database agree (it prints an empty migration).

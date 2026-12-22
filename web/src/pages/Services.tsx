@@ -1,0 +1,394 @@
+import { useCallback, useState } from 'react';
+import { Link, useNavigate } from 'react-router';
+import { Archive, Blocks, CreditCard, Download, FilePlus2, FileText, Lock, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { PROPOSAL_LABEL, PROPOSAL_STATUSES, type ProposalStatus } from '@sscc/shared';
+import { api, useAction, useGet, withQuery, type Customer, type Page, type PaymentInfo, type PaymentRow, type Proposal, type Service } from '../api.ts';
+import { CustomerPicker } from '../components/CustomerPicker.tsx';
+import { Timeline } from '../components/Timeline.tsx';
+import { dayEnd, dayStart, timeZone, useFilters } from '../filters.ts';
+import { useCan, useMe } from '../session.tsx';
+import { ActiveBadge, Ago, Button, CurrencySelect, Dialog, Empty, Field, fmtDate, FormDialog, Load, money, PageHeader, Pager, PaymentBadge, ProposalBadge, SearchBox, Tag, toast, useConfirm, Views } from '../ui.tsx';
+
+export function Services() {
+  const can = useCan();
+  const me = useMe();
+  const f = useFilters();
+  const seesPayments = me.isAdmin || can('services.manage');
+  const tab = f.get('tab') === 'catalogue' ? 'catalogue' : f.get('tab') === 'payments' && seesPayments ? 'payments' : 'proposals';
+  const [adding, setAdding] = useState<'proposal' | 'service' | null>(null);
+  return (
+    <>
+      <PageHeader title="Services & extensions" actions={<>{tab === 'catalogue' ? can('services.manage') && <Button kind="primary" icon={Plus} onClick={() => setAdding('service')}>Add service</Button> : can('services.create') && can('customers.view') && <Button kind="primary" icon={FilePlus2} onClick={() => setAdding('proposal')}>New proposal</Button>}</>} />
+      <Views label="Services" value={tab} onChange={(t) => f.set({ tab: t === 'proposals' ? '' : t, q: '', status: '', page: '' })} items={[{ key: 'proposals', label: 'Proposals' }, ...(seesPayments ? [{ key: 'payments' as const, label: 'Payments' }] : []), { key: 'catalogue', label: 'Service catalogue' }]} />
+      <section className="min-w-0">{tab === 'proposals' ? <Proposals /> : tab === 'payments' ? <Payments /> : <Catalogue />}</section>
+      {adding === 'proposal' && <ProposalForm onClose={() => setAdding(null)} />}
+      {adding === 'service' && <ServiceForm onClose={() => setAdding(null)} />}
+      {f.get('proposal') && <ProposalView id={f.get('proposal')} onClose={() => f.set({ proposal: '' }, true)} />}
+    </>
+  );
+}
+
+function Proposals() {
+  const f = useFilters();
+  const me = useMe();
+  const deleted = f.get('status') === 'deleted';
+  const q = useGet<Page<Proposal> & { counts: Partial<Record<ProposalStatus, number>> }>(withQuery('/proposals', { page: f.get('page') || 1, q: f.get('q'), status: deleted ? '' : f.get('status'), payment: f.get('payment'), deleted: deleted ? 'true' : '' }), { keep: true });
+  const setQ = useCallback((v: string) => f.set({ q: v }), [f.set]);
+  return (
+    <>
+      <div className="filters flex flex-wrap gap-2">
+        <SearchBox className="w-full sm:w-auto sm:flex-1" value={f.get('q')} onChange={setQ} placeholder="Search by number, title or customer" />
+        <select aria-label="Status" className="input sm:!w-48" value={f.get('status')} onChange={(e) => f.set({ status: e.target.value })}><option value="">Any status</option>{PROPOSAL_STATUSES.map((s) => <option key={s} value={s}>{PROPOSAL_LABEL[s]}{q.data && !deleted ? ` (${q.data.counts[s] ?? 0})` : ''}</option>)}<option value="deleted">Deleted</option></select>
+        <select aria-label="Payment" className="input sm:!w-48" value={f.get('payment')} onChange={(e) => f.set({ payment: e.target.value })}><option value="">Any payment</option><option value="paid">Paid (verified)</option><option value="unpaid">Unpaid (accepted, not paid)</option></select>
+        {me.isAdmin && <SyncToSocialSell />}
+      </div>
+      <Load q={q}>{(d) => !d.items.length ? <Empty icon={FileText} title={f.get('q') || f.get('status') || f.get('payment') ? 'No proposals match' : 'No proposals yet'}>{!(f.get('q') || f.get('status') || f.get('payment')) && 'Offer a customer an integration, automation or custom feature.'}</Empty> : (
+        <>
+          <ul className="ledger">{d.items.map((p) => (
+            <li key={p.id} className="border-b border-line"><button className="row grid w-full items-center gap-x-6 gap-y-1.5 py-3 text-left sm:grid-cols-[minmax(0,1fr)_150px_140px]" onClick={() => f.set({ proposal: p.id }, true)}>
+              <span className="min-w-0"><span className="block truncate font-medium">{p.title}</span><span className="block truncate text-sm text-muted"><span className="num">{p.number}</span> · {p.customer.name}{p.ticket && ` · ${p.ticket.number}`}</span></span>
+              <span className="num"><span className="block">{money(p.estimatedPrice, p.currency)}</span><span className="text-sm text-muted">{p.estimatedDays ? `${p.estimatedDays} days` : fmtDate(p.createdAt)}</span></span>
+              <span>{p.deletedAt ? <span className="inline-flex items-center gap-2 text-sm text-muted"><Archive size={12} />Deleted</span> : <ProposalBadge s={p.status} />}</span>
+            </button></li>
+          ))}</ul>
+          <Pager {...d} onPage={(n) => f.set({ page: String(n) }, true)} />
+        </>
+      )}</Load>
+    </>
+  );
+}
+
+const ACTION: Record<ProposalStatus, string> = { DRAFT: 'Move back to draft', SENT: 'Mark as sent', ACCEPTED: 'Mark as accepted', REJECTED: 'Mark as rejected', IN_PROGRESS: 'Start work', DELIVERED: 'Mark as delivered', CANCELLED: 'Cancel proposal' };
+
+export function ProposalView({ id, onClose }: { id: string; onClose: () => void }) {
+  const q = useGet<Proposal>(`/proposals/${id}`);
+  const me = useMe();
+  const confirm = useConfirm();
+  const can = useCan();
+  const [editing, setEditing] = useState(false);
+  const move = useAction((status: ProposalStatus) => api.put(`/proposals/${id}/status`, { status }), { done: 'Proposal updated' });
+  const go = async (s: ProposalStatus, p?: Proposal) => {
+    if (s === 'CANCELLED' && !(await confirm({ title: 'Cancel this proposal?', body: 'It stays in the list as Cancelled. If it was already sent, the customer will see it as cancelled.', confirm: 'Cancel proposal', danger: true }))) return;
+    // Sending reaches the customer in SocialSell at once, so it is checked first.
+    if (s === 'SENT' && p?.socialSell.connected && !(await confirm({ title: `Send ${p.number} to the customer?`, body: <>The customer sees it in SocialSell straight away, with the price of {money(p.estimatedPrice, p.currency)}. Check the details first; you can still cancel it later.</>, confirm: 'Send to customer' }))) return;
+    move.mutate(s);
+  };
+  const remove = useAction(() => api.del(`/proposals/${id}`, { confirm: true }), { done: 'Proposal deleted' });
+  const del = async (p: Proposal) => {
+    const paid = p.payments?.some((x) => x.status === 'SUCCESSFUL');
+    if (paid) { await confirm({ title: 'This proposal cannot be deleted', body: 'It has a completed payment. Refund the payment first, or cancel the proposal instead.', confirm: 'OK' }); return; }
+    const pending = p.payments?.some((x) => x.status === 'PENDING');
+    if (await confirm({
+      title: `Delete ${p.number}?`,
+      body: <>It will be removed from proposal lists{p.sentAt ? ' and the customer will no longer see it in SocialSell' : ''}. Its history and audit record are kept, and admins can still find it under Deleted. This is not the same as cancelling.{pending ? ' Its unfinished payment will no longer be offered.' : ''}</>,
+      confirm: 'Delete proposal', danger: true,
+    })) remove.mutate();
+  };
+  if (editing && q.data) return <ProposalForm proposal={q.data} ticket={can('services.create') ? undefined : q.data.ticket ?? undefined} onClose={() => setEditing(false)} />;
+  return (
+    <Dialog side title={q.data?.number ?? 'Proposal'} onClose={onClose}>
+      <Load q={q}>{(p) => (
+        <div className="space-y-7 p-6">
+          <div><h3 className="mb-2 text-xl leading-snug font-semibold tracking-[-0.01em] break-words">{p.title}</h3><ProposalBadge s={p.status} /></div>
+          {p.deletedAt && <p role="status" className="note flex items-center gap-2 px-3 py-2 text-sm"><Archive size={14} />Deleted by {p.deletedByName ?? 'someone'} <Ago d={p.deletedAt} />. Kept for the record; the customer no longer sees it.</p>}
+          {(p.next.length > 0 || p.deletable) && <div className="flex flex-wrap gap-2">{p.next.map((s, i) => <Button key={s} sm kind={i === 0 && s !== 'DRAFT' ? 'primary' : undefined} disabled={move.isPending} onClick={() => void go(s, p)}>{s === 'SENT' && p.socialSell.connected ? 'Send to customer' : ACTION[s]}</Button>)}{p.editable && p.status === 'DRAFT' && <Button sm icon={Pencil} onClick={() => setEditing(true)}>Edit</Button>}{p.deletable && <Button sm kind="ghost" icon={Trash2} busy={remove.isPending} onClick={() => void del(p)}>Delete</Button>}</div>}
+          <dl className="grid grid-cols-2 gap-x-4 gap-y-3 [&_dt]:text-sm [&_dt]:text-muted">
+            <div><dt>Estimated price</dt><dd className="num font-medium">{money(p.estimatedPrice, p.currency)}</dd></div>
+            <div><dt>Estimated delivery</dt><dd className="num font-medium">{p.estimatedDays != null ? `${p.estimatedDays} days` : 'Not set'}</dd></div>
+            <div><dt>Customer</dt><dd>{can('customers.view') ? <Link className="link" to={`/customers/${p.customer.id}`}>{p.customer.name}</Link> : p.customer.name}</dd></div>
+            <div><dt>Ticket</dt><dd>{p.ticket ? can('tickets.view') ? <Link className="link" to={`/tickets/${p.ticket.number}`}>{p.ticket.number}</Link> : p.ticket.number : '–'}</dd></div>
+            <div><dt>Service</dt><dd>{p.service?.name ?? '–'}</dd></div>
+            <div><dt>Created by</dt><dd>{p.createdBy.name}</dd></div>
+          </dl>
+          {p.description && <div><h4 className="mb-1 font-medium">Description</h4><p className="break-words whitespace-pre-wrap">{p.description}</p></div>}
+          <Payments_ p={p} admin={me.isAdmin} />
+          {!p.deletedAt && <SocialSellStatus p={p} />}
+          <InternalNotes key={p.id} p={p} />
+          <div><h4 className="mb-3 font-medium">History</h4><div><Timeline items={p.activity} /></div></div>
+        </div>
+      )}</Load>
+    </Dialog>
+  );
+}
+
+const UPDATE: Record<string, string> = { 'proposal.sent': 'Proposal sent', 'proposal.withdrawn': 'Withdrawn', 'proposal.status.updated': 'Status update', 'proposal.deleted': 'Deleted', 'proposal.payment.updated': 'Payment update' };
+
+/** Payments for this proposal. The amount is the proposal's own; payments are made by the customer in SocialSell. */
+function Payments_({ p, admin }: { p: Proposal; admin: boolean }) {
+  const payable = p.status === 'ACCEPTED' || p.status === 'IN_PROGRESS' || p.status === 'DELIVERED';
+  if (!p.payments || (!p.payments.length && !payable)) return null;
+  return (
+    <div><h4 className="mb-1 flex items-center gap-1.5 font-medium"><CreditCard size={14} />Payment</h4>
+      {!p.payments.length
+        ? <p className="text-sm text-muted">{!p.paymentsEnabled ? 'Online payment is not set up. An admin can see why under Settings → Payments.' : p.socialSell.connected ? 'Not paid yet. The customer can pay this accepted proposal in SocialSell.' : 'Not paid yet. This customer was added in CareBridge, so they cannot pay online.'}</p>
+        : <PaymentList items={p.payments} admin={admin} />}
+    </div>
+  );
+}
+
+/**
+ * Admins: refund a completed payment in full through the provider it was made with. Live Razorpay payments return
+ * real money, so the confirmation says so.
+ */
+function RefundButton({ x }: { x: PaymentInfo }) {
+  const confirm = useConfirm();
+  const refund = useAction(() => api.post<{ status: 'processed' | 'pending' }>(`/payments/${x.id}/refund`, {}), { onDone: (r) => toast.success(r.status === 'processed' ? 'Refund recorded' : 'Refund requested; Razorpay will confirm it') });
+  const left = (Number(x.amount) - Number(x.refundedAmount)).toFixed(2);
+  const body = x.provider === 'mock'
+    ? <>The mock provider refunds {money(left, x.currency)}. This is a simulated test payment: no money moves. The payment becomes Refunded here and in SocialSell.</>
+    : x.mode === 'test'
+      ? <>Razorpay refunds {money(left, x.currency)} in test mode (no real money). The payment becomes Refunded here and in SocialSell once Razorpay confirms it.</>
+      : <><strong>This returns {money(left, x.currency)} of real money to the customer</strong> through Razorpay. It cannot be undone. The payment becomes Refunded here and in SocialSell once Razorpay confirms it.</>;
+  return <Button sm kind={x.mode === 'live' ? 'danger' : undefined} busy={refund.isPending} onClick={async () => { if (await confirm({ title: `Refund ${money(left, x.currency)}?`, body, confirm: 'Refund', danger: x.mode === 'live' })) refund.mutate(); }}>Refund</Button>;
+}
+/** Test payments are always labelled as such; a simulated (mock) one never looks like a Razorpay payment. */
+export const ProviderTag = ({ x }: { x: PaymentInfo }) => (
+  x.provider === 'mock' ? <Tag>TEST PAYMENT · simulated</Tag>
+  : x.mode === 'test' ? <Tag>TEST PAYMENT · {x.providerLabel} test mode</Tag>
+  : <Tag>{x.providerLabel} · live</Tag>
+);
+const METHOD: Record<string, string> = { upi: 'UPI', card: 'Card', netbanking: 'Net banking', wallet: 'Wallet', emi: 'EMI', paylater: 'Pay later' };
+export const paidWith = (x: Pick<PaymentInfo, 'method' | 'bank'>) => (x.method ? `${METHOD[x.method] ?? x.method}${x.bank ? ` (${x.bank})` : ''}` : null);
+
+export function PaymentList({ items, admin }: { items: PaymentInfo[]; admin: boolean }) {
+  return (
+    <ul className="divide-y divide-line text-sm">{items.map((x) => (
+      <li key={x.id} className="grid gap-x-3 gap-y-0.5 py-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+        <span className="num font-medium">{money(x.amount, x.currency)}{Number(x.refundedAmount) > 0 && x.status !== 'REFUNDED' && <span className="text-muted"> · {money(x.refundedAmount, x.currency)} refunded</span>}</span>
+        <PaymentBadge s={x.status} />
+        <span className="text-muted sm:col-span-2"><ProviderTag x={x} /> Order <span className="num">{x.orderId}</span>{x.paymentId && <> · Payment <span className="num">{x.paymentId}</span></>}{paidWith(x) && <> · {paidWith(x)}</>} · started <Ago d={x.createdAt} />{x.paidAt && <> · paid <Ago d={x.paidAt} /></>}</span>
+        {x.failureReason && <span className="text-urgent-text sm:col-span-2">{x.failureReason}</span>}
+        {admin && x.status === 'SUCCESSFUL' && <span className="sm:col-span-2"><RefundButton x={x} /></span>}
+      </li>
+    ))}</ul>
+  );
+}
+
+/** Admins and people who manage proposals: every payment, newest first. */
+type PaymentTotal = { currency: string; mode: 'test' | 'live'; collected: string; refunded: string; net: string; successful: number; refundedPayments: number };
+function Payments() {
+  const f = useFilters();
+  const me = useMe();
+  const from = f.get('from'), to = f.get('to');
+  const filters = { status: f.get('status'), provider: f.get('provider'), kind: f.get('kind'), from: dayStart(from), to: dayEnd(to) };
+  const q = useGet<Page<PaymentRow> & { enabled: boolean; summary?: PaymentTotal[] | null }>(withQuery('/payments', { page: f.get('page') || 1, ...filters }), { keep: true });
+  const navigate = useNavigate();
+  const dated = !!(from || to);
+  return (
+    <>
+      <div className="filters flex flex-wrap gap-2">
+        <select aria-label="Payment status" className="input sm:!w-48" value={f.get('status')} onChange={(e) => f.set({ status: e.target.value })}><option value="">Any status</option><option value="PAID">Paid</option><option value="PARTIALLY_REFUNDED">Partially refunded</option><option value="REFUNDED">Refunded</option><option value="PENDING">Pending</option><option value="FAILED">Failed</option>{f.get('status') === 'SUCCESSFUL' && <option value="SUCCESSFUL">Paid or partly refunded</option>}</select>
+        <select aria-label="Payment type" className="input sm:!w-48" value={f.get('kind')} onChange={(e) => f.set({ kind: e.target.value })}><option value="">Any payment type</option><option value="proposal">Proposals</option><option value="fee">Ticket fees</option></select>
+        <select aria-label="Payment provider" className="input sm:!w-48" value={f.get('provider')} onChange={(e) => f.set({ provider: e.target.value })}><option value="">Any provider</option><option value="mock">Mock payments</option><option value="razorpay">Razorpay</option></select>
+        <label className="flex items-center gap-2 text-sm text-muted">From<input aria-label="From" type="date" className="input !w-38" value={from} max={to || undefined} onChange={(e) => f.set({ from: e.target.value })} /></label>
+        <label className="flex items-center gap-2 text-sm text-muted">To<input aria-label="To" type="date" className="input !w-38" value={to} min={from || undefined} onChange={(e) => f.set({ to: e.target.value })} /></label>
+      </div>
+      {/* Below the filters, at the right edge of the list (full width on phones, like the filters). */}
+      {me.isAdmin && <div className="mb-4 flex justify-end"><a className="btn max-sm:w-full" href={withQuery('/api/payments/export', { ...filters, tz: timeZone() })} download><Download size={16} />Export CSV</a></div>}
+      {me.isAdmin && q.data && <PaymentSummary totals={q.data.summary ?? null} dated={dated} />}
+      <Load q={q}>{(d) => (
+        <>
+          {!d.enabled && <p className="note mb-3 px-3 py-2 text-sm">Online payment is off. An admin can see why under Settings → Payments.</p>}
+          {!d.items.length ? (Object.values(filters).some(Boolean) ? <Empty icon={CreditCard} title="No payments match these filters" /> : <Empty icon={CreditCard} title="No payments yet">Customers pay accepted proposals and ticket fees from SocialSell.</Empty>) : (
+            <>
+              <ul className="ledger">{d.items.map((x) => (
+                <li key={x.id} className="border-b border-line"><button className="row grid w-full items-center gap-x-6 gap-y-1.5 py-3 text-left sm:grid-cols-[minmax(0,1fr)_150px_140px]" onClick={() => (x.proposal ? f.set({ proposal: x.proposal.id }, true) : x.ticket && navigate(`/tickets/${x.ticket.number}`))}>
+                  {x.proposal
+                    ? <span className="min-w-0"><span className="block truncate font-medium">{x.proposal.title}</span><span className="block truncate text-sm text-muted"><span className="num">{x.proposal.number}</span> · {x.customer.name} · <span className="num">{x.paymentId ?? x.orderId}</span>{x.proposal.deleted && ' · proposal deleted'}</span><span className="mt-1 block"><ProviderTag x={x} /></span></span>
+                    : <span className="min-w-0"><span className="block truncate font-medium">{x.fee?.name} <span className="font-normal text-muted">· ticket fee</span></span><span className="block truncate text-sm text-muted"><span className="num">{x.fee?.number}</span>{x.ticket && <> · <span className="num">{x.ticket.number}</span></>} · {x.customer.name} · <span className="num">{x.paymentId ?? x.orderId}</span></span><span className="mt-1 block"><ProviderTag x={x} /></span></span>}
+                  <span className="num"><span className="block">{money(x.amount, x.currency)}</span><span className="text-sm text-muted">{fmtDate(x.paidAt ?? x.createdAt)}</span></span>
+                  <span><PaymentBadge s={x.status} />{x.status === 'SUCCESSFUL' && Number(x.refundedAmount) > 0 && <span className="block text-sm text-muted">{money(x.refundedAmount, x.currency)} refunded</span>}</span>
+                </button></li>
+              ))}</ul>
+              <Pager {...d} onPage={(n) => f.set({ page: String(n) }, true)} />
+            </>
+          )}
+        </>
+      )}</Load>
+    </>
+  );
+}
+
+/**
+ * Admins: what was collected and refunded for the filters. Collections count on their payment date, refunds on their
+ * own date; pending and failed payments never count. One line per currency, test money apart from live money.
+ */
+function PaymentSummary({ totals, dated }: { totals: PaymentTotal[] | null; dated: boolean }) {
+  if (!totals) return <p className="note mb-3 px-3 py-2 text-sm">Too many payments to total. Choose a period to see the totals.</p>;
+  const Figure = ({ label, value, sub }: { label: string; value: string | number; sub?: string }) => <div className="py-3"><dt className="text-sm text-muted">{label}{sub && `, ${sub}`}</dt><dd className="num text-lg font-semibold tracking-[-0.01em]">{value}</dd></div>;
+  const rows = totals.length ? totals : [null];
+  return (
+    <section aria-label="Payment totals" className="mb-4 divide-y divide-line border-b border-line">
+      {rows.map((t) => (
+        <div key={t ? `${t.currency}:${t.mode}` : 'none'}>
+          {t && (totals.length > 1 || t.mode === 'test') && <p className="pt-3 text-sm font-medium">{t.currency}{t.mode === 'test' && <> <Tag>test</Tag></>}</p>}
+          <dl className="grid grid-cols-2 gap-x-6 sm:grid-cols-4 lg:grid-cols-6">
+            <Figure label="Total collected" sub={dated ? 'paid in this period' : undefined} value={t ? money(t.collected, t.currency) : '0'} />
+            <Figure label="Total refunded" sub={dated ? 'refunded in this period' : undefined} value={t ? money(t.refunded, t.currency) : '0'} />
+            <Figure label="Net" sub="collected less refunded" value={t ? money(t.net, t.currency) : '0'} />
+            <Figure label="Successful payments" value={t?.successful ?? 0} />
+            <Figure label="Refunded payments" sub="fully or partly" value={t?.refundedPayments ?? 0} />
+          </dl>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/** Admins: sends SocialSell the sent proposals it does not have (or whose latest status it missed). Shows what first. */
+function SyncToSocialSell() {
+  const confirm = useConfirm();
+  type R = { checked: number; queued: { number: string; sent: boolean; status: boolean }[]; skipped: { number: string; reason: string }[] };
+  const check = useAction(() => api.post<R>('/proposals/sync-socialsell', { dryRun: true }), { quiet: true });
+  const apply = useAction(() => api.post<R>('/proposals/sync-socialsell', { dryRun: false }), { done: 'Proposals queued for SocialSell' });
+  const run = async () => {
+    const r = await check.mutateAsync();
+    const skipped = r.skipped.length ? <p className="mt-2">Skipped: {r.skipped.map((x) => `${x.number} (${x.reason})`).join('; ')}.</p> : null;
+    if (!r.queued.length) { await confirm({ title: 'SocialSell is up to date', body: <>All {r.checked} sent proposals of SocialSell customers are there.{skipped}</>, confirm: 'OK' }); return; }
+    if (await confirm({ title: `Send ${r.queued.length} proposal${r.queued.length === 1 ? '' : 's'} to SocialSell?`, body: <>{r.queued.map((x) => x.number).join(', ')} {r.queued.length === 1 ? 'is' : 'are'} missing in SocialSell or {r.queued.length === 1 ? 'has' : 'have'} a newer status there. Each goes only to its own customer's installation; nothing is duplicated and internal notes are never sent.{skipped}</>, confirm: 'Send' })) apply.mutate();
+  };
+  return <Button icon={RefreshCw} busy={check.isPending || apply.isPending} onClick={() => void run()}>Sync to SocialSell</Button>;
+}
+
+/** Delivery through SocialSell and the customer's response. Staff decisions stay available either way. */
+function SocialSellStatus({ p }: { p: Proposal }) {
+  const s = p.socialSell;
+  const waiting = p.status === 'SENT';
+  const records = p.next.includes('ACCEPTED');
+  if (!s.connected) {
+    return (
+      <div><h4 className="mb-1 font-medium">Customer response</h4>
+        <p className="text-sm text-muted">This customer was added in CareBridge, not SocialSell, so proposals cannot be delivered to them there. Share it another way{!waiting ? '' : records ? ', then record their answer with Mark as accepted or Mark as rejected' : '; an admin records their answer'}.</p>
+      </div>
+    );
+  }
+  const d = s.decision;
+  // The newest copy of the proposal itself, to offer sending it again when it did not arrive (or was never sent).
+  const latest = s.deliveries.find((x) => x.type === 'proposal.sent');
+  const canResend = p.editable && waiting && !!s.installation?.canReceive && latest?.status !== 'DELIVERED';
+  return (
+    <div className="space-y-3">
+      <h4 className="font-medium">SocialSell</h4>
+      <dl className="grid gap-y-2 text-sm [&_dt]:text-muted sm:grid-cols-[140px_minmax(0,1fr)]">
+        <dt>Customer response</dt>
+        <dd>{d && p.status !== 'SENT' && p.status !== 'DRAFT'
+          ? <>{d.status === 'ACCEPTED' ? 'Accepted' : 'Rejected'} {d.by === 'customer' ? 'by the customer in SocialSell' : <>· recorded by {d.name}</>} · <Ago d={d.at} /></>
+          : s.viewedAt ? <>Viewed in SocialSell <Ago d={s.viewedAt} />{waiting && ', no decision yet'}</>
+          : waiting ? 'Not opened yet' : p.status === 'DRAFT' ? 'Not sent yet' : '–'}</dd>
+        {s.installation && !s.installation.canReceive && <><dt>Delivery</dt><dd className="text-urgent-text">{s.installation.name} cannot receive updates right now (no update address, or the connection is turned off). Nothing is sent until it can.</dd></>}
+      </dl>
+      {records && <p className="text-sm text-muted">If the customer answers some other way, record it with Mark as accepted or Mark as rejected.</p>}
+      {canResend && <ResendToSocialSell id={p.id} hint={latest ? 'It has not reached SocialSell yet.' : 'It was marked as sent before proposals were delivered to SocialSell.'} />}
+      {s.deliveries.length > 0 && (
+        <ul className="divide-y divide-line text-sm">
+          {s.deliveries.map((x, i) => (
+            <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 py-1.5">
+              <span>{UPDATE[x.type] ?? x.type} <Ago d={x.createdAt} className="text-faint" /></span>
+              <span className={x.status === 'DELIVERED' ? 'text-good' : x.status === 'FAILED' ? 'text-urgent-text' : 'text-muted'}>
+                {x.status === 'DELIVERED' ? <>Delivered {x.deliveredAt && <Ago d={x.deliveredAt} />}</> : x.status === 'FAILED' ? `Not delivered: ${x.lastError ?? 'gave up after retries'}` : x.attempts ? `Retrying (attempt ${x.attempts})${x.lastError ? `: ${x.lastError}` : ''}` : 'Waiting to be delivered'}
+              </span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+/** Queues a fresh copy; SocialSell keeps one proposal per ID, so it never shows twice. */
+function ResendToSocialSell({ id, hint }: { id: string; hint: string }) {
+  const resend = useAction(() => api.post(`/proposals/${id}/resend`, {}), { done: 'Proposal queued for SocialSell' });
+  return (
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
+      <span className="text-muted">{hint}</span>
+      <Button sm busy={resend.isPending} onClick={() => resend.mutate()}>Send again to SocialSell</Button>
+    </div>
+  );
+}
+
+function InternalNotes({ p }: { p: Proposal }) {
+  const [text, setText] = useState(p.internalNotes);
+  const save = useAction(() => api.patch(`/proposals/${p.id}`, { internalNotes: text }), { done: 'Notes saved' });
+  if (!p.editable && !p.internalNotes) return null;
+  return (
+    <div><h4 className="mb-1 flex items-center gap-1.5 font-medium"><Lock size={14} />Internal notes</h4>
+      {p.editable ? <><textarea aria-label="Internal notes" className="input note" rows={3} value={text} onChange={(e) => setText(e.target.value)} placeholder="Never shown to the customer" />{text !== p.internalNotes && <Button sm className="mt-2" busy={save.isPending} onClick={() => save.mutate()}>Save notes</Button>}</> : <p className="note px-3 py-2 break-words whitespace-pre-wrap">{p.internalNotes}</p>}
+    </div>
+  );
+}
+
+export function ProposalForm({ onClose, proposal, customer, ticket }: { onClose: () => void; proposal?: Proposal; customer?: { id: string; name: string }; ticket?: { id: string; number: string } }) {
+  const me = useMe();
+  const can = useCan();
+  const [v, set] = useState({
+    customerId: proposal?.customerId ?? customer?.id ?? '', ticketId: proposal?.ticketId ?? ticket?.id ?? '', serviceId: proposal?.serviceId ?? '', title: proposal?.title ?? '', description: proposal?.description ?? '',
+    estimatedPrice: proposal?.estimatedPrice ? String(Number(proposal.estimatedPrice)) : '', estimatedDays: proposal?.estimatedDays != null ? String(proposal.estimatedDays) : '', currency: proposal?.currency ?? me.settings.currency, internalNotes: proposal?.internalNotes ?? '',
+  });
+  const services = useGet<Service[]>('/services').data ?? [];
+  const owner = useGet<Customer>(!ticket && v.customerId && can('customers.view') ? `/customers/${v.customerId}` : null).data;
+  const save = useAction(() => {
+    const { customerId, ...rest } = v;
+    const body = { ...rest, estimatedPrice: v.estimatedPrice === '' ? null : v.estimatedPrice, estimatedDays: v.estimatedDays === '' ? null : v.estimatedDays };
+    return proposal ? api.patch(`/proposals/${proposal.id}`, body) : api.post('/proposals', { customerId, ...body });
+  }, { done: proposal ? 'Proposal updated' : 'Draft proposal created', quiet: true, onDone: onClose });
+  const e = save.error?.fields ?? {};
+  const on = (k: keyof typeof v) => (x: { target: { value: string } }) => set({ ...v, [k]: x.target.value });
+  // Choosing a service fills in whatever has not been typed yet.
+  const pickService = (id: string) => { const s = services.find((x) => x.id === id); set({ ...v, serviceId: id, ...(s && { title: v.title || s.name, description: v.description || s.description, ...(!v.estimatedPrice && s.basePrice && { estimatedPrice: String(Number(s.basePrice)), currency: s.currency }), estimatedDays: v.estimatedDays || (s.estimatedDays != null ? String(s.estimatedDays) : '') }) }); };
+  return (
+    <FormDialog title={proposal ? `Edit ${proposal.number}` : 'New proposal'} wide onClose={onClose} onSubmit={() => save.mutate()} submit={proposal ? 'Save changes' : 'Create draft'} busy={save.isPending}>
+      {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field label="Customer" required error={e.customerId && 'Choose a customer'}>{(p) => proposal || customer ? <input {...p} className="input" disabled value={(proposal?.customer ?? customer)!.name} /> : <CustomerPicker {...p} value={v.customerId} onChange={(id) => set((o) => ({ ...o, customerId: id, ticketId: '' }))} />}</Field>
+        <Field label="Related ticket">{(p) => ticket ? <input {...p} className="input" disabled value={ticket.number} /> : <select {...p} className="input" value={v.ticketId} onChange={on('ticketId')}><option value="">None</option>{v.ticketId && !owner?.tickets.some((t) => t.id === v.ticketId) && <option value={v.ticketId}>{proposal?.ticket?.number}</option>}{owner?.tickets.map((t) => <option key={t.id} value={t.id}>{t.number} – {t.subject}</option>)}</select>}</Field>
+        <Field label="Service">{(p) => <select {...p} className="input" value={v.serviceId} onChange={(x) => pickService(x.target.value)}><option value="">Custom</option>{services.filter((s) => s.isActive || s.id === v.serviceId).map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}</select>}</Field>
+        <Field label="Title" required error={e.title}>{(p) => <input {...p} className="input" value={v.title} onChange={on('title')} />}</Field>
+      </div>
+      <Field label="Description" hint="Shown to the customer" error={e.description}>{(p) => <textarea {...p} className="input" rows={5} value={v.description} onChange={on('description')} />}</Field>
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+        <Field label="Estimated price" error={e.estimatedPrice}>{(p) => <input {...p} type="number" min={0} step="0.01" className="input num" value={v.estimatedPrice} onChange={on('estimatedPrice')} />}</Field>
+        <Field label="Currency" error={e.currency}>{(p) => <CurrencySelect {...p} value={v.currency} onChange={(c) => set({ ...v, currency: c })} />}</Field>
+        <Field label="Delivery (days)" error={e.estimatedDays}>{(p) => <input {...p} type="number" min={0} className="input num" value={v.estimatedDays} onChange={on('estimatedDays')} />}</Field>
+      </div>
+      <Field label="Internal notes" hint="Never shown to the customer">{(p) => <textarea {...p} className="input note" rows={2} value={v.internalNotes} onChange={on('internalNotes')} />}</Field>
+    </FormDialog>
+  );
+}
+
+// ---------- Catalogue ----------
+function Catalogue() {
+  const can = useCan();
+  const confirm = useConfirm();
+  const [edit, setEdit] = useState<Service | null>(null);
+  const remove = useAction((s: Service) => api.del(`/services/${s.id}`), { done: 'Service deleted' });
+  const ask = async (s: Service) => { if (await confirm({ title: `Delete "${s.name}"?`, body: 'It will no longer be available for new proposals.', confirm: 'Delete service', danger: true })) remove.mutate(s); };
+  return (
+    <Load q={useGet<Service[]>('/services')}>{(l) => !l.length ? <Empty icon={Blocks} title="No services yet" /> : (
+      <ul>{l.map((s) => (
+        <li key={s.id} className="flex flex-wrap items-start gap-x-5 gap-y-2 border-b border-line py-4">
+          <div className="min-w-56 flex-1"><p className="flex flex-wrap items-center gap-2.5 font-medium">{s.name}{s.category && <Tag>{s.category}</Tag>}{!s.isActive && <ActiveBadge active={false} />}</p>{s.description && <p className="max-w-2xl text-muted">{s.description}</p>}</div>
+          <p className="num w-32"><span className="block">{money(s.basePrice, s.currency)}</span><span className="text-sm text-muted">{s.estimatedDays != null ? `${s.estimatedDays} days` : 'No estimate'}</span></p>
+          {can('services.manage') && <div className="flex gap-1"><Button sm kind="ghost" icon={Pencil} aria-label={`Edit ${s.name}`} onClick={() => setEdit(s)} />{s._count.proposals === 0 && <Button sm kind="ghost" icon={Trash2} aria-label={`Delete ${s.name}`} onClick={() => void ask(s)} />}</div>}
+        </li>
+      ))}{edit && <ServiceForm service={edit} onClose={() => setEdit(null)} />}</ul>
+    )}</Load>
+  );
+}
+
+function ServiceForm({ service, onClose }: { service?: Service; onClose: () => void }) {
+  const me = useMe();
+  const [v, set] = useState({ name: service?.name ?? '', category: service?.category ?? '', description: service?.description ?? '', basePrice: service?.basePrice ? String(Number(service.basePrice)) : '', currency: service?.currency ?? me.settings.currency, estimatedDays: service?.estimatedDays != null ? String(service.estimatedDays) : '', isActive: service?.isActive ?? true });
+  const save = useAction(() => { const body = { ...v, basePrice: v.basePrice === '' ? null : v.basePrice, estimatedDays: v.estimatedDays === '' ? null : v.estimatedDays }; return service ? api.patch(`/services/${service.id}`, body) : api.post('/services', body); }, { done: 'Service saved', quiet: true, onDone: onClose });
+  const e = save.error?.fields ?? {};
+  const on = (k: keyof typeof v) => (x: { target: { value: string } }) => set({ ...v, [k]: x.target.value });
+  return (
+    <FormDialog title={service ? 'Edit service' : 'Add service'} onClose={onClose} onSubmit={() => save.mutate()} submit="Save service" busy={save.isPending}>
+      {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
+      <Field label="Name" required error={e.name}>{(p) => <input {...p} className="input" value={v.name} onChange={on('name')} />}</Field>
+      <Field label="Category">{(p) => <input {...p} className="input" value={v.category} onChange={on('category')} placeholder="Integration, Automation, Development" />}</Field>
+      <Field label="Description">{(p) => <textarea {...p} className="input" rows={3} value={v.description} onChange={on('description')} />}</Field>
+      <div className="grid grid-cols-2 gap-4 sm:grid-cols-3"><Field label="Starting price" error={e.basePrice}>{(p) => <input {...p} type="number" min={0} step="0.01" className="input num" value={v.basePrice} onChange={on('basePrice')} />}</Field><Field label="Currency" error={e.currency}>{(p) => <CurrencySelect {...p} value={v.currency} onChange={(currency) => set({ ...v, currency })} />}</Field><Field label="Delivery (days)" error={e.estimatedDays}>{(p) => <input {...p} type="number" min={0} className="input num" value={v.estimatedDays} onChange={on('estimatedDays')} />}</Field></div>
+      <label className="flex items-center gap-2"><input type="checkbox" className="size-4" checked={v.isActive} onChange={(x) => set({ ...v, isActive: x.target.checked })} />Available for new proposals</label>
+    </FormDialog>
+  );
+}

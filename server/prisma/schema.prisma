@@ -1,0 +1,961 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum TicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum TicketStatus {
+  NEW
+  REOPENED
+  UNDER_REVIEW
+  ASSIGNED
+  IN_PROGRESS
+  WAITING_FOR_CUSTOMER
+  PROPOSAL_SENT
+  AWAITING_APPROVAL
+  FIXED
+  COMPLETED
+  REJECTED
+  CLOSED
+}
+
+enum TicketCategory {
+  SUPPORT
+  BUG
+  FEATURE_REQUEST
+  CUSTOM_DEVELOPMENT
+  INTEGRATION
+  BILLING
+  TRAINING
+  OTHER
+}
+
+enum CustomerStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum ProposalStatus {
+  DRAFT
+  SENT
+  ACCEPTED
+  REJECTED
+  IN_PROGRESS
+  DELIVERED
+  CANCELLED
+}
+
+/// A payment for an accepted proposal or a ticket fee. Refunded means the whole amount was refunded.
+enum PaymentStatus {
+  PENDING
+  SUCCESSFUL
+  FAILED
+  REFUNDED
+}
+
+/// A fixed fee applied to a ticket: open (to be paid) or cancelled by staff. Paid is the payment's status.
+enum TicketFeeStatus {
+  OPEN
+  CANCELLED
+}
+
+enum RecordSource {
+  MANUAL
+  SOCIALSELL
+}
+
+enum RoleType {
+  GENERAL
+  DEVELOPER
+  SALES
+}
+
+enum ActorType {
+  USER
+  CUSTOMER
+  SYSTEM
+}
+
+enum DeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+// ---------- Identity & access ----------
+
+model Role {
+  id          String           @id @default(uuid())
+  /// Set only for built-in roles (ADMIN, MANAGER).
+  key         String?          @unique
+  name        String           @unique
+  description String           @default("")
+  isSystem    Boolean          @default(false)
+  /// Picks the dashboard and caps the permissions a custom role may hold. Ignored for the Admin role.
+  type        RoleType         @default(GENERAL)
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+  permissions RolePermission[]
+  users       User[]
+}
+
+model RolePermission {
+  roleId     String
+  permission String
+  role       Role   @relation(fields: [roleId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permission])
+}
+
+model User {
+  id                 String    @id @default(uuid())
+  name               String
+  email              String    @unique
+  passwordHash       String
+  isActive           Boolean   @default(true)
+  mustChangePassword Boolean   @default(false)
+  failedLogins       Int       @default(0)
+  lockedUntil        DateTime?
+  lastLoginAt        DateTime?
+  roleId             String
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  role                    Role                     @relation(fields: [roleId], references: [id])
+  sessions                Session[]
+  assignedTickets         Ticket[]                 @relation("assignee")
+  createdTickets          Ticket[]                 @relation("ticketCreator")
+  managedCustomers        Customer[]               @relation("accountManager")
+  createdCustomers        Customer[]               @relation("customerCreator")
+  customerNotes           CustomerNote[]
+  ticketReplies           TicketReply[]
+  ticketNotes             TicketNote[]
+  attachments             Attachment[]
+  proposals               Proposal[]
+  activities              Activity[]
+  notifications           Notification[]
+  auditLogs               AuditLog[]
+  apiKeys                 ApiKey[]
+  installationCredentials InstallationCredential[]
+  ownedLeads              Lead[]                   @relation("leadOwner")
+  createdLeads            Lead[]                   @relation("leadCreator")
+  convertedLeads          Lead[]                   @relation("leadConverter")
+  leadActivities          LeadActivity[]
+  salesTargets            SalesTarget[]
+
+  @@index([roleId])
+}
+
+model Session {
+  /// SHA-256 of the cookie token; the token itself is never stored.
+  id         String   @id
+  userId     String
+  ip         String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  expiresAt  DateTime
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ---------- Customers ----------
+
+model Customer {
+  id                  String         @id @default(uuid())
+  name                String
+  company             String         @default("")
+  email               String
+  phone               String         @default("")
+  /// External customer ID in SocialSell.
+  socialSellAccountId String?        @unique
+  purchaseDate        DateTime?      @db.Date
+  plan                String         @default("")
+  status              CustomerStatus @default(ACTIVE)
+  notes               String         @default("")
+  source              RecordSource   @default(MANUAL)
+  /// Last change time reported by SocialSell; older sync messages are ignored.
+  externalUpdatedAt   DateTime?
+  lastSyncedAt        DateTime?
+  /// Set for customers that arrived through a company's SocialSell installation. A database trigger derives
+  /// companyId from installationId and refuses to move a customer to another company.
+  companyId           String?
+  installationId      String?
+  /// The person's ID inside that installation.
+  sourceUserId        String?
+  accountManagerId    String?
+  createdById         String?
+  createdAt           DateTime       @default(now())
+  updatedAt           DateTime       @updatedAt
+
+  accountManager User?              @relation("accountManager", fields: [accountManagerId], references: [id])
+  createdBy      User?              @relation("customerCreator", fields: [createdById], references: [id])
+  internalNotes  CustomerNote[]
+  tickets        Ticket[]
+  proposals      Proposal[]
+  payments       Payment[]
+  activities     Activity[]
+  notifications  Notification[]
+  events         OutboundEvent[]
+  leads          Lead[]
+  opportunities  Lead[]             @relation("leadForCustomer")
+  followUps      CustomerFollowUp[]
+  owner          Company?           @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  installation   Installation?      @relation(fields: [installationId], references: [id], onDelete: Restrict)
+
+  @@unique([installationId, sourceUserId])
+  @@index([companyId])
+  @@index([email])
+  @@index([status])
+  @@index([createdAt])
+  @@index([accountManagerId])
+}
+
+/// Private to the team. Never read by the integration API.
+model CustomerNote {
+  id         String   @id @default(uuid())
+  customerId String
+  authorId   String
+  body       String
+  createdAt  DateTime @default(now())
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  author     User     @relation(fields: [authorId], references: [id])
+
+  @@index([customerId, createdAt])
+}
+
+// ---------- Leads ----------
+
+/// Where a prospective customer stands. WON is reached only by converting the lead into a customer.
+enum LeadStage {
+  NEW
+  CONTACTED
+  INTERESTED
+  MEETING
+  PROPOSAL_SENT
+  NEGOTIATION
+  WON
+  LOST
+}
+
+enum LeadSource {
+  WEBSITE
+  REFERRAL
+  SOCIAL_MEDIA
+  SOCIALSELL
+  COLD_CALL
+  EMAIL_CAMPAIGN
+  EVENT
+  ADVERTISEMENT
+  PARTNER
+  OTHER
+}
+
+/// New business, or a further sale to a customer the team already has.
+enum LeadKind {
+  NEW_BUSINESS
+  ADDITIONAL_SERVICE
+  CUSTOM_DEVELOPMENT
+}
+
+/// A prospective customer, worked by a sales person (the owner) until it is converted into a Customer or lost.
+model Lead {
+  id                 String     @id @default(uuid())
+  /// LD-2026-00001
+  number             String     @unique
+  businessName       String
+  contactName        String
+  email              String     @default("")
+  phone              String     @default("")
+  businessType       String     @default("")
+  requirements       String     @default("")
+  source             LeadSource @default(OTHER)
+  kind               LeadKind   @default(NEW_BUSINESS)
+  /// The existing customer an additional-service or custom-development lead is for.
+  forCustomerId      String?
+  /// The product, plan or service they are interested in, by name.
+  interestedIn       String     @default("")
+  /// What the deal is expected to be worth. An estimate by the sales person, never counted as revenue.
+  expectedValue      Decimal?   @db.Decimal(12, 2)
+  currency           String     @default("INR")
+  stage              LeadStage  @default(NEW)
+  stageChangedAt     DateTime   @default(now())
+  lostReason         String     @default("")
+  /// The sales person responsible for the lead.
+  ownerId            String?
+  createdById        String?
+  nextFollowUpAt     DateTime?
+  followUpNote       String     @default("")
+  /// When the owner was reminded of the current follow-up; cleared whenever a new follow-up date is set.
+  followUpRemindedAt DateTime?
+  lastContactedAt    DateTime?
+  /// The customer the lead became (new or existing). Kept as history if that customer is later deleted.
+  customerId         String?
+  convertedAt        DateTime?
+  convertedById      String?
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  owner         User?          @relation("leadOwner", fields: [ownerId], references: [id])
+  createdBy     User?          @relation("leadCreator", fields: [createdById], references: [id])
+  convertedBy   User?          @relation("leadConverter", fields: [convertedById], references: [id])
+  customer      Customer?      @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  forCustomer   Customer?      @relation("leadForCustomer", fields: [forCustomerId], references: [id], onDelete: SetNull)
+  activities    LeadActivity[]
+  notifications Notification[]
+
+  @@index([ownerId, stage])
+  @@index([stage])
+  @@index([nextFollowUpAt])
+  @@index([customerId])
+  @@index([forCustomerId])
+  @@index([email])
+  @@index([createdAt])
+}
+
+/// A sales person's target for one calendar month, set by an Admin.
+model SalesTarget {
+  id          String   @id @default(uuid())
+  userId      String
+  /// "2026-12"
+  month       String
+  /// Revenue to reach, in `currency`.
+  revenue     Decimal  @db.Decimal(12, 2)
+  currency    String
+  /// Leads to convert; optional.
+  conversions Int?
+  setByName   String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, month])
+  @@index([month])
+}
+
+enum CustomerFollowUpKind {
+  ONBOARDING
+  RENEWAL
+  SATISFACTION
+  GENERAL
+}
+
+/// Something to do for a customer after the sale: onboarding, a renewal, a satisfaction check. The customer's account
+/// manager (or, without one, whoever planned it) is reminded once when it is due.
+model CustomerFollowUp {
+  id          String               @id @default(uuid())
+  customerId  String
+  kind        CustomerFollowUpKind
+  dueAt       DateTime
+  note        String               @default("")
+  remindedAt  DateTime?
+  completedAt DateTime?
+  completedBy String?
+  /// What came of it, written when it is completed.
+  outcome     String               @default("")
+  createdById String?
+  createdBy   String
+  createdAt   DateTime             @default(now())
+  updatedAt   DateTime             @updatedAt
+  customer    Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, completedAt])
+  @@index([completedAt, dueAt])
+}
+
+/// A lead's history: interactions logged by people (calls, emails, meetings, messages, notes) and changes.
+model LeadActivity {
+  id        String   @id @default(uuid())
+  leadId    String
+  type      String
+  summary   String
+  body      String   @default("")
+  actorId   String?
+  actorName String
+  createdAt DateTime @default(now())
+  lead      Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  actor     User?    @relation(fields: [actorId], references: [id])
+
+  @@index([leadId, createdAt])
+}
+
+// ---------- Tickets ----------
+
+/// Gap-tolerant yearly sequences for ticket (SS) and proposal (SP) numbers.
+model Counter {
+  scope String
+  year  Int
+  value Int
+
+  @@id([scope, year])
+}
+
+model Ticket {
+  id                String         @id @default(uuid())
+  /// Human-readable ID, e.g. SS-2026-00001.
+  number            String         @unique
+  customerId        String
+  subject           String
+  description       String
+  category          TicketCategory @default(SUPPORT)
+  priority          TicketPriority @default(NORMAL)
+  status            TicketStatus   @default(NEW)
+  module            String         @default("")
+  assigneeId        String?
+  createdById       String?
+  source            RecordSource   @default(MANUAL)
+  /// Ticket reference in SocialSell; unique so a resend can never create a duplicate.
+  externalRef       String?        @unique
+  /// Derived from the customer by a database trigger, so a ticket always belongs to its customer's company.
+  companyId         String?
+  installationId    String?
+  /// The ticket's ID inside that installation.
+  sourceTicketId    String?
+  /// Generated by the web form; stops double submission.
+  clientRequestId   String?        @unique
+  /// Shared with the customer.
+  resolution        String         @default("")
+  firstResponseAt   DateTime?
+  resolvedAt        DateTime?
+  closedAt          DateTime?
+  reopenCount       Int            @default(0)
+  /// Deleted in SocialSell. The ticket stays, read-only, but is left out of lists and counts.
+  deletedAt         DateTime?
+  /// An indicative cost estimate shared with the customer before any proposal. Not a quote or a payment amount.
+  estimateAmount    Decimal?       @db.Decimal(12, 2)
+  estimateCurrency  String?
+  estimateNote      String         @default("")
+  estimateUpdatedAt DateTime?
+  estimateUpdatedBy String?
+  /// When SocialSell last edited it; an older edit arriving late is ignored.
+  sourceUpdatedAt   DateTime?
+  lastActivityAt    DateTime       @default(now())
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  customer      Customer        @relation(fields: [customerId], references: [id])
+  assignee      User?           @relation("assignee", fields: [assigneeId], references: [id])
+  createdBy     User?           @relation("ticketCreator", fields: [createdById], references: [id])
+  replies       TicketReply[]
+  notes         TicketNote[]
+  attachments   Attachment[]
+  proposals     Proposal[]
+  fees          TicketFee[]
+  payments      Payment[]
+  activities    Activity[]
+  notifications Notification[]
+  events        OutboundEvent[]
+  owner         Company?        @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  installation  Installation?   @relation(fields: [installationId], references: [id], onDelete: Restrict)
+
+  @@unique([installationId, sourceTicketId])
+  @@index([companyId, createdAt])
+  @@index([customerId, createdAt])
+  @@index([assigneeId, status])
+  @@index([status])
+  @@index([priority])
+  @@index([createdAt])
+}
+
+/// Customer-visible conversation.
+model TicketReply {
+  id          String       @id @default(uuid())
+  ticketId    String
+  authorType  ActorType
+  authorId    String?
+  authorName  String
+  body        String
+  externalRef String?
+  createdAt   DateTime     @default(now())
+  ticket      Ticket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author      User?        @relation(fields: [authorId], references: [id])
+  attachments Attachment[]
+
+  @@unique([ticketId, externalRef])
+  @@index([ticketId, createdAt])
+}
+
+/// Private to the team. Kept in its own table so customer-facing queries cannot return it by mistake.
+model TicketNote {
+  id          String       @id @default(uuid())
+  ticketId    String
+  authorId    String
+  body        String
+  createdAt   DateTime     @default(now())
+  ticket      Ticket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author      User         @relation(fields: [authorId], references: [id])
+  attachments Attachment[]
+
+  @@index([ticketId, createdAt])
+}
+
+model Attachment {
+  id           String       @id @default(uuid())
+  ticketId     String
+  replyId      String?
+  /// Set when the file belongs to an internal note, which makes it private.
+  noteId       String?
+  fileName     String
+  storageKey   String       @unique
+  mimeType     String
+  size         Int
+  sha256       String
+  uploadedById String?
+  createdAt    DateTime     @default(now())
+  ticket       Ticket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  reply        TicketReply? @relation(fields: [replyId], references: [id], onDelete: Cascade)
+  note         TicketNote?  @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  uploadedBy   User?        @relation(fields: [uploadedById], references: [id])
+
+  @@index([ticketId])
+}
+
+// ---------- Services & proposals ----------
+
+model Service {
+  id            String     @id @default(uuid())
+  name          String     @unique
+  category      String     @default("")
+  description   String     @default("")
+  basePrice     Decimal?   @db.Decimal(12, 2)
+  /// The currency basePrice was set in. Changing the default currency does not change it.
+  currency      String     @default("INR")
+  estimatedDays Int?
+  isActive      Boolean    @default(true)
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+  proposals     Proposal[]
+}
+
+model Proposal {
+  id             String         @id @default(uuid())
+  /// e.g. SP-2026-00001
+  number         String         @unique
+  customerId     String
+  ticketId       String?
+  serviceId      String?
+  title          String
+  description    String         @default("")
+  estimatedPrice Decimal?       @db.Decimal(12, 2)
+  currency       String
+  estimatedDays  Int?
+  /// Private to the team.
+  internalNotes  String         @default("")
+  status         ProposalStatus @default(DRAFT)
+  externalRef    String?        @unique
+  sentAt         DateTime?
+  decidedAt      DateTime?
+  deliveredAt    DateTime?
+  createdById    String
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+  /// Deleted (archived): kept with its history and payments, but left out of lists and hidden from the customer.
+  deletedAt      DateTime?
+  deletedById    String?
+  deletedByName  String?
+
+  customer      Customer        @relation(fields: [customerId], references: [id])
+  ticket        Ticket?         @relation(fields: [ticketId], references: [id])
+  service       Service?        @relation(fields: [serviceId], references: [id])
+  createdBy     User            @relation(fields: [createdById], references: [id])
+  activities    Activity[]
+  notifications Notification[]
+  events        OutboundEvent[]
+  payments      Payment[]
+
+  @@index([customerId])
+  @@index([ticketId])
+  @@index([status])
+}
+
+/**
+ * One Razorpay order for an accepted proposal, and what became of it. The amount and currency are the proposal's
+ * when the order was made. A failed order is reused for the next attempt; at most one is pending per proposal.
+ */
+/// A payment for exactly one thing: an accepted proposal (custom work) or a fixed fee applied to a ticket.
+model Payment {
+  id                String        @id @default(uuid())
+  proposalId        String?
+  ticketFeeId       String?
+  /// The ticket it is for: the fee's ticket, or the ticket the proposal was made for (if any).
+  ticketId          String?
+  customerId        String
+  /// The provider the order was made with: MOCK or RAZORPAY (services/payment-providers).
+  provider          String        @default("RAZORPAY")
+  /// test or live: payments of one mode are never confirmed with the other's settings.
+  mode              String        @default("test")
+  /// The provider's order ID (order_...).
+  orderId           String        @unique
+  /// The provider's payment ID (pay_...), once a payment was made against the order.
+  providerPaymentId String?       @unique
+  amount            Decimal       @db.Decimal(12, 2)
+  currency          String
+  status            PaymentStatus @default(PENDING)
+  /// How the customer paid, as the provider reports it: upi, card, netbanking, wallet... No card or account details.
+  method            String?
+  /// The bank code for net banking (e.g. HDFC).
+  bank              String?
+  failureReason     String        @default("")
+  refundedAmount    Decimal       @default(0) @db.Decimal(12, 2)
+  /// The SocialSell installation the customer paid from.
+  installationId    String?
+  paidAt            DateTime?
+  failedAt          DateTime?
+  refundedAt        DateTime?
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  // Restrict, as the database already has it: a proposal, fee or ticket with payments is never removed under them.
+  proposal  Proposal?  @relation(fields: [proposalId], references: [id], onDelete: Restrict)
+  ticketFee TicketFee? @relation(fields: [ticketFeeId], references: [id], onDelete: Restrict)
+  ticket    Ticket?    @relation(fields: [ticketId], references: [id], onDelete: Restrict)
+  customer  Customer   @relation(fields: [customerId], references: [id])
+
+  @@index([proposalId])
+  @@index([ticketFeeId])
+  @@index([ticketId])
+  @@index([customerId])
+  @@index([status, createdAt])
+}
+
+/// Provider webhook events already handled, by "<provider>:<event ID>", so a repeat is never applied twice.
+/// A fixed fee admins set up (a support fee, a service fee), for staff to apply to tickets.
+model SupportFee {
+  id          String      @id @default(uuid())
+  name        String      @unique
+  description String      @default("")
+  amount      Decimal     @db.Decimal(12, 2)
+  currency    String
+  isActive    Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  ticketFees  TicketFee[]
+}
+
+/// A fixed fee applied to a ticket for the customer to pay. Name and amount are copied from the fee when applied,
+/// so later changes to the fee never change what the customer was asked to pay.
+model TicketFee {
+  id            String          @id @default(uuid())
+  /// e.g. SF-2026-00001
+  number        String          @unique
+  ticketId      String
+  supportFeeId  String?
+  name          String
+  description   String          @default("")
+  amount        Decimal         @db.Decimal(12, 2)
+  currency      String
+  status        TicketFeeStatus @default(OPEN)
+  createdById   String?
+  createdByName String
+  cancelledAt   DateTime?
+  cancelledBy   String?
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  ticket     Ticket      @relation(fields: [ticketId], references: [id])
+  supportFee SupportFee? @relation(fields: [supportFeeId], references: [id])
+  payments   Payment[]
+
+  @@index([ticketId])
+}
+
+model PaymentWebhookEvent {
+  id         String   @id
+  type       String
+  outcome    String
+  receivedAt DateTime @default(now())
+}
+
+// ---------- Timeline, notifications, audit ----------
+
+/// Feeds both the customer timeline and the ticket history.
+model Activity {
+  id         String    @id @default(uuid())
+  customerId String
+  ticketId   String?
+  proposalId String?
+  type       String
+  summary    String
+  /// Only shown to people who may read internal notes.
+  isInternal Boolean   @default(false)
+  actorType  ActorType
+  actorId    String?
+  actorName  String
+  createdAt  DateTime  @default(now())
+  customer   Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  ticket     Ticket?   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  proposal   Proposal? @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  actor      User?     @relation(fields: [actorId], references: [id])
+
+  @@index([customerId, createdAt])
+  @@index([ticketId, createdAt])
+  @@index([createdAt])
+}
+
+model Notification {
+  id         String    @id @default(uuid())
+  userId     String
+  customerId String?
+  ticketId   String?
+  proposalId String?
+  leadId     String?
+  type       String
+  title      String
+  body       String    @default("")
+  readAt     DateTime?
+  createdAt  DateTime  @default(now())
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  ticket     Ticket?   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  proposal   Proposal? @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  lead       Lead?     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@index([userId, createdAt])
+}
+
+model AuditLog {
+  id         String    @id @default(uuid())
+  actorType  ActorType
+  actorId    String?
+  actorName  String
+  action     String
+  entityType String
+  entityId   String?
+  entityName String    @default("")
+  details    Json?
+  ip         String?
+  createdAt  DateTime  @default(now())
+  actor      User?     @relation(fields: [actorId], references: [id])
+
+  @@index([createdAt])
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+}
+
+model Setting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+}
+
+// ---------- Integration ----------
+
+model ApiKey {
+  id               String              @id @default(uuid())
+  name             String
+  /// Public part, safe to display and used as the key ID for signed webhooks.
+  prefix           String              @unique
+  keyHash          String              @unique
+  /// AES-256-GCM encrypted secret used to verify signed inbound webhooks.
+  signingSecretEnc String
+  scopes           String[]
+  expiresAt        DateTime?
+  revokedAt        DateTime?
+  lastUsedAt       DateTime?
+  createdById      String
+  createdAt        DateTime            @default(now())
+  createdBy        User                @relation(fields: [createdById], references: [id])
+  idempotency      IdempotencyRecord[]
+}
+
+model IdempotencyRecord {
+  id             String   @id @default(uuid())
+  apiKeyId       String
+  key            String
+  requestHash    String
+  /// Null while the first request is still being processed.
+  responseStatus Int?
+  responseBody   Json?
+  createdAt      DateTime @default(now())
+  apiKey         ApiKey   @relation(fields: [apiKeyId], references: [id], onDelete: Cascade)
+
+  @@unique([apiKeyId, key])
+  @@index([createdAt])
+}
+
+/// Customer-safe events for SocialSell: pushed through webhooks, or pulled from the events endpoint.
+model OutboundEvent {
+  id         String            @id @default(uuid())
+  seq        BigInt            @unique @default(autoincrement())
+  type       String
+  customerId String
+  ticketId   String?
+  proposalId String?
+  payload    Json
+  createdAt  DateTime          @default(now())
+  customer   Customer          @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  ticket     Ticket?           @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  proposal   Proposal?         @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+}
+
+model WebhookEndpoint {
+  id         String            @id @default(uuid())
+  name       String
+  url        String
+  secretEnc  String
+  events     String[]
+  isActive   Boolean           @default(true)
+  createdAt  DateTime          @default(now())
+  updatedAt  DateTime          @updatedAt
+  deliveries WebhookDelivery[]
+}
+
+model WebhookDelivery {
+  id             String           @id @default(uuid())
+  eventId        String
+  /// Set for an older webhook endpoint; otherwise installationId is. Never both.
+  endpointId     String?
+  installationId String?
+  status         DeliveryStatus   @default(PENDING)
+  attempts       Int              @default(0)
+  nextAttemptAt  DateTime         @default(now())
+  responseStatus Int?
+  lastError      String?
+  deliveredAt    DateTime?
+  createdAt      DateTime         @default(now())
+  event          OutboundEvent    @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  endpoint       WebhookEndpoint? @relation(fields: [endpointId], references: [id], onDelete: Cascade)
+  installation   Installation?    @relation(fields: [installationId], references: [id], onDelete: Restrict)
+
+  @@unique([eventId, installationId])
+  @@index([status, nextAttemptAt])
+  @@index([installationId, status])
+}
+
+// ---------- Companies and the shared SocialSell webhook ----------
+
+/// A business that uses SocialSell. Its data is never reachable with another company's credentials.
+model Company {
+  id            String         @id @default(uuid())
+  name          String         @unique
+  isActive      Boolean        @default(true)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  installations Installation[]
+  customers     Customer[]
+  tickets       Ticket[]
+}
+
+/// One SocialSell installation. It cannot move to another company.
+model Installation {
+  id            String                   @id @default(uuid())
+  companyId     String
+  name          String
+  isActive      Boolean                  @default(true)
+  ratePerMinute Int                      @default(300)
+  /// Where ticket updates are sent. Nothing is sent while this is empty.
+  outboundUrl   String?
+  createdAt     DateTime                 @default(now())
+  updatedAt     DateTime                 @updatedAt
+  company       Company                  @relation(fields: [companyId], references: [id], onDelete: Restrict)
+  credentials   InstallationCredential[]
+  events        InboundEvent[]
+  customers     Customer[]
+  tickets       Ticket[]
+  deliveries    WebhookDelivery[]
+
+  @@unique([companyId, name])
+}
+
+model InstallationCredential {
+  id               String       @id @default(uuid())
+  installationId   String
+  /// Public part of the key: identifies it without revealing it.
+  keyId            String       @unique
+  /// SHA-256 of the whole key. The key is 256 random bits and is never stored.
+  keyHash          String
+  /// AES-256-GCM. Checking an HMAC needs the secret itself, so this one cannot be a hash.
+  signingSecretEnc String
+  expiresAt        DateTime?
+  revokedAt        DateTime?
+  lastUsedAt       DateTime?
+  createdById      String
+  createdAt        DateTime     @default(now())
+  installation     Installation @relation(fields: [installationId], references: [id], onDelete: Restrict)
+  createdBy        User         @relation(fields: [createdById], references: [id])
+
+  @@index([installationId])
+}
+
+enum InboundStatus {
+  PENDING
+  PROCESSING
+  DONE
+  FAILED
+}
+
+/// The durable queue. A row is committed before SocialSell gets its 202, and is marked DONE in the same
+/// transaction as the work it caused.
+model InboundEvent {
+  id             String        @id @default(uuid())
+  seq            BigInt        @unique @default(autoincrement())
+  installationId String
+  /// SocialSell's ID for the event.
+  eventId        String
+  type           String
+  contentHash    String
+  /// Removed once processed: the ticket holds the content from then on.
+  payload        Json?
+  /// Events with the same key are processed in the order they arrived.
+  orderingKey    String?
+  status         InboundStatus @default(PENDING)
+  attempts       Int           @default(0)
+  /// When to try next. While PROCESSING it is the lease: past it, another worker takes over. Null when finished.
+  nextAttemptAt  DateTime?     @default(now())
+  /// Identifies the worker attempt that holds the lease.
+  lease          String?
+  lastError      String?
+  ticketId       String?
+  receivedAt     DateTime      @default(now())
+  startedAt      DateTime?
+  finishedAt     DateTime?
+  installation   Installation  @relation(fields: [installationId], references: [id], onDelete: Restrict)
+
+  @@unique([installationId, eventId])
+  @@index([nextAttemptAt])
+  @@index([orderingKey, seq])
+  @@index([status, finishedAt])
+}
+
+/// Request counts, added up once a minute per installation and outcome.
+model WebhookStat {
+  minute         DateTime
+  /// Empty when the request could not be tied to an installation.
+  installationId String
+  outcome        String
+  count          Int
+  totalMs        Float
+  maxMs          Float
+
+  @@id([minute, installationId, outcome])
+}
+
+/// Rate limit state shared by every API server. An unlogged table: losing it only resets the limits.
+model WebhookRate {
+  installationId String @id
+  /// Seconds since 1970 at which the allowance would be full again.
+  fullAt         Float
+}
+
+model WorkerHeartbeat {
+  id         String   @id
+  host       String
+  startedAt  DateTime @default(now())
+  lastSeenAt DateTime @default(now())
+  processed  Int      @default(0)
+  failed     Int      @default(0)
+}

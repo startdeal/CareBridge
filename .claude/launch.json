@@ -1,0 +1,7 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "control-center", "runtimeExecutable": "npm", "runtimeArgs": ["run", "dev"], "port": 5180 },
+    { "name": "control-center-demo", "runtimeExecutable": "npm", "runtimeArgs": ["run", "demo"], "port": 5181 }
+  ]
+}

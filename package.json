@@ -1,0 +1,36 @@
+{
+  "name": "socialsell-control-center",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "dev": "node scripts/localdb.mjs start && concurrently -k -n api,web -c green,cyan \"npm run dev -w server\" \"npm run dev -w web\"",
+    "build": "npm run typecheck && npm run build -w web && npm run build -w server",
+    "start": "npm run start -w server",
+    "start:worker": "npm run start:worker -w server",
+    "typecheck": "npm run typecheck -w server && npm run typecheck -w web",
+    "test": "node scripts/localdb.mjs start && npm run test -w server",
+    "db:start": "node scripts/localdb.mjs start",
+    "db:stop": "node scripts/localdb.mjs stop",
+    "db:status": "node scripts/localdb.mjs status",
+    "db:migrate": "npm run migrate -w server",
+    "db:seed": "npm run seed -w server",
+    "admin:create": "npm run admin:create -w server --",
+    "demo": "node scripts/demo.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^10.1.0"
+  },
+  "overrides": {
+    "effect": "3.22.6"
+  }
+}

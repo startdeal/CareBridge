@@ -1,0 +1,189 @@
+# API reference
+
+The API used by the web app. For SocialSell, see [INTEGRATION.md](INTEGRATION.md).
+
+## Basics
+
+- Base path: `/api`. JSON in and out, except file uploads (`multipart/form-data`, field `files`).
+- Sign-in sets a session cookie, which is required everywhere except `/health` and `/auth/login`.
+- Every `POST`, `PUT`, `PATCH` and `DELETE` needs the header `x-sscc-request: 1`.
+- Lists accept `page` and `pageSize` (25, at most 100) and return `{ items, total, page, pageSize }`.
+- Date filters are `from` and `to`, as a date or an ISO time.
+- Errors look like `{ "error": { "code": "VALIDATION", "message": "...", "details": { "field": "..." } } }`.
+
+| Status | Meaning |
+|---|---|
+| 400 | Something in the request is wrong |
+| 401 | Not signed in |
+| 403 | Signed in, without the permission |
+| 404 | Does not exist, or is outside what you may see |
+| 409 | Conflicts with the current state |
+| 429 | Too many requests |
+
+## Sign-in
+
+| Endpoint | Body | Notes |
+|---|---|---|
+| `POST /auth/login` | `email`, `password` | |
+| `POST /auth/logout` | | |
+| `GET /auth/me` | | You, your role and permissions, and `isAdmin` (whether your role is Admin) |
+| `PATCH /auth/me` | `name` | |
+| `POST /auth/change-password` | `currentPassword`, `newPassword` | |
+
+## Customers (`customers.view`)
+
+| Endpoint | Permission | Body or filters |
+|---|---|---|
+| `GET /customers` | | `q`, `status`, `plan`, `sort`, `from`, `to`, `followUp` (`due`, or a kind that is planned) |
+| `POST /customers` | `customers.create` | `name`, `email`, `company`, `phone`, `socialSellAccountId`, `purchaseDate`, `plan`, `status`, `notes`, `accountManagerId` (**Admin only**: `403` for anyone else; leave it out to add the customer without one) |
+| `GET /customers/:id` | | Includes tickets and proposals you may see; `followUps` (with `leads.edit`); and for a Sales role `progress`: the number, title and status of requests and sent proposals, nothing more |
+| `POST /customers/:id/follow-ups` | `leads.edit` | `kind` (`ONBOARDING`, `RENEWAL`, `SATISFACTION`, `GENERAL`), `dueAt`, `note` |
+| `PATCH /customers/:id/follow-ups/:followUp` | `leads.edit` | `dueAt`, `note`, or `done: true` with `outcome` |
+| `PATCH /customers/:id` | `customers.edit` | Any of the fields above. Changing `accountManagerId` is **Admin only** (`403` otherwise; sending the current value is not a change): the account manager sees the customer and all its tickets |
+| `GET /customers/managers` | Admin | `[{ id, name }]`: the active people who can be an account manager (they have `customers.view`) |
+| `DELETE /customers/:id` | `customers.delete` | Refused if there are tickets or proposals |
+| `GET /customers/:id/timeline` | | |
+| `GET`, `POST /customers/:id/notes` | `customers.internal_notes` | `body` |
+
+## Leads and sales (`leads.view`)
+
+People see the leads they own or created; `leads.view_all` opens every lead. Lead counts follow the same rule. Targets, revenue and the performance report are always one's own for a Sales role; the Admin, and other roles with `leads.view_all`, get the team's.
+
+| Endpoint | Permission | Body or filters |
+|---|---|---|
+| `GET /leads` | | `q`, `stage`, `source`, `kind`, `owner`, `followUp`, `closedFrom`, `closedTo` (converted or lost between), `sort`, `dir` |
+| `GET /leads/board` | | Same filters. One column per stage: `total`, `value` (expected, per currency), `items` |
+| `POST /leads` | `leads.create` | Contact details, `source`, `interestedIn`, `expectedValue`, `currency`. With `customerId` and `kind` (`ADDITIONAL_SERVICE`, `CUSTOM_DEVELOPMENT`) it is a further sale to a customer you can see |
+| `PATCH /leads/:ref` | `leads.edit` | Any of those, `stage` (`LOST` needs `lostReason`), `nextFollowUpAt`, `followUpNote`. 409 `DUPLICATE_LEAD` if another open lead has the contact, also when reopening |
+| `POST /leads/bulk-assign` | Admin | `{ leadIds: [up to 100], ownerId }`: gives the leads to one sales person (someone who can own leads). Each lead is assigned as with `PATCH ownerId` (history, `lead.assign` audit entry); converted leads are skipped (they keep the sales person who converted them); one `lead.bulk_assign` audit entry and one `LEADS_BULK_ASSIGNED` notification to the sales person. Returns `owner`, counts (`assigned`, `unchanged`, `skipped`, `failed`) and per-lead `results` (`outcome`, `from` name, `error`) |
+| `POST /leads/:ref/interactions` | `leads.edit` | `kind`, `body`; `followUpDone` completes the follow-up that was planned |
+| `POST /leads/:ref/convert` | `leads.convert` | The only way to `WON` (shown as Converted). Optional `customerId` (a customer the person can open). Otherwise the customer with the lead's email is reused, or a new one is made. Returns `{ customerId, customerName, reused, visible }`. A **new** customer gets the lead's owner as account manager; an **existing** one keeps its account manager, or stays without one, and is not opened to the person converting: `visible: false` and `customerName: null` when they cannot already open it, and `GET /leads/:ref` then gives only its ID |
+| `GET /leads/performance`, `/export` (CSV) | | `month` (`2026-12`), `tz` |
+| `PUT /leads/targets/:userId` | Admin role | For someone with a Sales role. `month`, `revenue` (`null` removes the target), `currency`, `conversions` |
+
+Revenue is payments received less refunds, credited to the owner of the customer's latest lead converted by the time of payment. Only live payments count in production; elsewhere test ones do, and `includesTest` is true. A conversion target is compared with `customers`: customers won that month, without further sales to existing ones. `GET /dashboard/sales` gives `money.mine`, the person's own target and progress. Expected values are never counted as revenue, and currencies are never added together.
+
+## Tickets (`tickets.view`)
+
+`:ref` is a ticket number (`SS-2026-00001`) or its internal ID.
+
+| Endpoint | Permission | Body or filters |
+|---|---|---|
+| `GET /tickets` | | `q`, `status`, `priority`, `category` (comma-separated), `assignee` (ID, `me`, `none`), `customerId`, `module` (exact, e.g. `Update requests`), `open` (`1`/`0`), `deleted` (`1`: only tickets deleted in SocialSell, which are otherwise left out), `awaiting` (`reply`: open tickets where the requester wrote last), `sla` (`overdue` or `due_soon`: open tickets past their deadline or within the due-soon window; tickets on hold are left out), `sort` (`newest`, `oldest`, `priority`, `activity`), `from`, `to` |
+| `GET /tickets/queues` | | Counts for the queue tabs, including `requests` (open update requests from SocialSell), `deleted`, `overdue` and `dueSoon` |
+| `GET /tickets/bulk-assign/options` | `tickets.assign`, **Admin or a Developer role** | `{ people: [{ id, name, role }], roles: [{ id, name, people }], max }`: who tickets can be bulk-assigned to, read from the database. A Developer gets the other active Developers and no roles. Any other role gets 403 |
+| `POST /tickets/bulk-assign` | `tickets.assign`, **Admin or a Developer role** | A Developer can only give tickets assigned to them to another Developer (`userId`); other tickets come back as failed. For an Admin: `{ ticketIds: [1–100 IDs], userId }` assigns them all to one person; `{ ticketIds, roleId }` shares them among the role's active people, fewest open tickets first (a ticket already with someone in the role stays). Each ticket is assigned like a single assignment, with its history. Each new assignee gets **one** notification for the whole batch (type `TICKETS_BULK_ASSIGNED`, e.g. "6 new tickets have been assigned to you by Ada", listing the ticket numbers) instead of one per ticket; someone a ticket was taken from is still told per ticket. Answers `{ assigned, unchanged, failed, results: [{ ticketId, number, outcome, assignee?, error? }] }`; finished, deleted or unknown tickets are reported as failed and the rest are still assigned. Any other role gets 403, even one with `tickets.assign` |
+| `GET /tickets/assignees` | `tickets.assign`, or any of `tickets.view_all`, `tickets.create`, `customers.view` | People a ticket can be assigned to |
+| `POST /tickets` | `tickets.create` | `customerId`, `subject`, `description`, `category`, `priority`, `module`, `assigneeId`, `files` |
+| `GET /tickets/:ref` | | Notes are included only with `tickets.internal_notes`. `deletedAt` is set when the ticket was deleted in SocialSell: every change except an internal note then answers 409 `TICKET_DELETED` |
+| `PATCH /tickets/:ref` | `tickets.edit` | `subject`, `description`, `category`, `module`, `resolution` |
+| `PUT /tickets/:ref/assignee` | `tickets.assign` | `assigneeId`, or `null` to unassign |
+| `PUT /tickets/:ref/priority` | `tickets.change_priority` | `priority` |
+| `PUT /tickets/:ref/status` | `tickets.change_status` | `status`, `resolution` (required for `COMPLETED`) |
+| `POST /tickets/:ref/reopen` | `tickets.change_status` | |
+| `POST /tickets/:ref/replies` | `tickets.reply` | `body`, `fromCustomer` (logs a message the customer sent elsewhere), `files` (the web app offers files only on tickets not from SocialSell, which does not show files on replies) |
+| `POST /tickets/:ref/notes` | `tickets.internal_notes` | `body`, `files` |
+| `POST /tickets/:ref/attachments` | `tickets.edit` | Not used by the web app (customer files arrive from SocialSell, WEBHOOK.md section 11); kept for API clients. `files` (multipart, up to 5, 10 MB each; PNG, JPG, GIF, WebP, AVIF, PDF, DOC, DOCX, XLS, XLSX, PPTX, TXT, CSV, LOG or ZIP, checked against the content). Each file is stored once: the same content twice in one upload, or already attached to the ticket's request, is skipped. `201 { ok, added: [names], skipped: [names] }`; `409 ALREADY_ATTACHED` if every file was already there |
+| `GET /tickets/:ref/attachments/:fileId` | | Downloads the file (always as a download, with its stored type). Files on internal notes need `tickets.internal_notes` |
+
+Priorities: `LOW`, `NORMAL`, `HIGH`, `URGENT`.
+Statuses: `NEW`, `UNDER_REVIEW`, `ASSIGNED`, `IN_PROGRESS`, `WAITING_FOR_CUSTOMER`, `PROPOSAL_SENT`, `AWAITING_APPROVAL`, `COMPLETED`, `REJECTED`, `CLOSED`.
+Categories: `SUPPORT`, `BUG`, `FEATURE_REQUEST`, `CUSTOM_DEVELOPMENT`, `INTEGRATION`, `BILLING`, `TRAINING`, `OTHER`.
+Files: at most 5, 10 MB each: images, PDF, text, CSV, Office documents, ZIP.
+
+**Deadlines (SLA), staff only.** Each ticket in `GET /tickets` and `GET /tickets/:ref` has `sla`: `{ dueAt, state, targetHours }`, or null for a ticket deleted in SocialSell or finished without being resolved after tracking started. Nothing is stored on the ticket: the clock starts at the latest of when the ticket was created, when tracking started (`settings.sla.startedAt`) and when it was last reopened, and the deadline is that plus the target for its current priority, so a priority or target change moves it. `state` is `on_track`, `due_soon`, `overdue`, `on_hold` (Waiting for Customer, Proposal Sent, Awaiting Approval, Fixed: the clock keeps running, but no reminders), or, once finished, `met` or `missed` (resolved by the deadline or not). The background worker sends a `TICKET_DUE_SOON` notification to the assignee (nobody assigned: those who assign tickets) and a `TICKET_OVERDUE` one to the assignee and those who assign tickets, once per clock, recorded in the audit log as `ticket.sla_due_soon` and `ticket.sla_overdue`. Deadlines are never sent to SocialSell, webhooks or the integration API.
+
+## Services and proposals (`services.view`)
+
+| Endpoint | Permission | Body or filters |
+|---|---|---|
+| `GET /services` | | |
+| `POST /services`, `PATCH`, `DELETE /services/:id` | `services.manage` | `name`, `category`, `description`, `basePrice`, `currency` (the default currency if left out on creation; later changes of the default do not affect it), `estimatedDays`, `isActive` |
+| `GET /proposals` | | `q`, `status`, `payment` (`paid`: has a verified, `SUCCESSFUL` payment; `unpaid`: accepted or later with a price, and no successful or refunded payment, whether pending, failed or not started), `customerId`, `sort`, `deleted=true` (only deleted ones; they are left out otherwise) |
+| `POST /proposals` | `services.create`, or `tickets.propose` for a ticket assigned to you (`ticketId` required) | `customerId`, `title`, `ticketId`, `serviceId`, `description`, `estimatedPrice`, `currency`, `estimatedDays`, `internalNotes` |
+| `GET /proposals/:id` | | Includes `socialSell`: whether the customer can receive proposals through SocialSell, each update sent with its delivery state (`PENDING`, `DELIVERED`, `FAILED`, attempts, last error), `viewedAt`, and the decision with who made it (`customer` or `staff`) |
+| `POST /proposals/:id/resend` | `services.manage`, or its creator | Sends a Sent proposal to the customer's SocialSell installation again with its current details. `409 PROPOSAL_NOT_OPEN` unless Sent; `409 NOT_CONNECTED` for customers added in CareBridge |
+| `PATCH /proposals/:id` | `services.manage`, or its creator (with `tickets.propose`, while the ticket is assigned to them; the ticket cannot change) | Any of the fields above except `customerId` |
+| `PUT /proposals/:id/status` | `services.manage`, or its creator | `status`. `409 PROPOSAL_DELETED` once deleted; `409 PROPOSAL_PAID` for going back to `DRAFT` after a payment. Cancelling closes an unfinished payment |
+| `DELETE /proposals/:id` | Admin, its creator, or the assignee of its ticket | `{ "confirm": true, "reason"?: "…" }`. Archives it (`deletedAt`, `deletedByName`): kept with its history, audit entries and payments, left out of every list, frozen, and removed from the customer's SocialSell. Not the same as cancelling. `409 PROPOSAL_PAID` if it has a completed payment; an unfinished payment is closed (a late capture is still recorded). `GET /proposals/:id` returns `deletable` |
+| `POST /proposals/sync-socialsell` | Admin | `{ "dryRun": true }` (default) lists, `false` sends: every sent, not deleted proposal of a SocialSell customer that its installation never received (or whose copy is being refused), followed by its current status, and any later status it missed. Returns `{ checked, queued[], skipped[] }`. Safe to repeat. Also `npm run sync:proposals [-- --apply]` |
+| `GET /payments` | Admin or `services.manage` | `status` (comma-separated: `PAID` (nothing refunded), `PARTIALLY_REFUNDED`, `REFUNDED`, `PENDING`, `FAILED`, or `SUCCESSFUL` for paid whether partly refunded or not), `from`/`to` (a date or timestamp: payments received, refunded, or started/failed if never received, in that period), `provider` (`mock`, `razorpay`), `mode` (`test`, `live`), `kind` (`proposal`, `fee`), `page`. Payments for proposals and for fees on tickets you can see: `kind`, `customer`, `ticket`, `proposal` or `fee`, provider, mode, order and payment IDs, `method`, `bank`, amount, currency, status, times. `enabled` says whether payment is ready. `GET /proposals/:id` includes `payments` and `paymentsEnabled`. Admins also get `summary`: per currency and mode, `collected` (amounts received in the period, by payment date), `refunded` (refunds made in it, by each refund's own date), `net`, `successful` and `refundedPayments` counts; pending and failed payments never count. `null` when over 20,000 payments match without a period |
+| `GET /payments/export` | Admin | The same filters (plus `tz`) as CSV: payment ID, order ID, customer, payment type, reference, provider, mode, status (with Partially refunded), payment date, currency, amount, refunded amount, remaining collected, last refund date, and collected/refunded/net in the period, then one total row per currency and mode matching `summary`. Audited as `report.export`. `422 REPORT_TOO_LARGE` over 20,000 payments |
+| `GET /payments/settings` | Admin | The payment setup (docs/PAYMENTS.md): `provider`, `mode`, `ready`, `problems`, `warnings`, each provider with whether its secrets are set (never their values), the webhook URL and events, and counts by status |
+| `POST /payments/:id/refund` | Admin | Refunds a completed payment (proposal or fee) in full through the provider that took it. `{ status: "processed" or "pending", refundId }`. `409 PAYMENT_NOT_PAID`, `409 PAYMENT_PROVIDER_CHANGED` (refund it in that provider's dashboard), `409 REFUND_IN_PROGRESS` (one is already under way or waiting for the provider), `502` when the provider refuses or does not answer (the payment is not marked refunded; see PAYMENTS.md section 13) |
+| `GET /payments/fees` | `settings.manage` (all) or `services.create` (active only) | The fixed-fee list: `id`, `name`, `description`, `amount`, `currency`, `isActive`, `_count.ticketFees` |
+| `POST /payments/fees`, `PATCH /payments/fees/:id` | `settings.manage` | `{ name, amount, currency?, description?, isActive? }`. `409` for a duplicate name. Audited (`fee.create`, `fee.update`). Fees are never deleted |
+| `POST /payments/:id/simulate-refund` | Admin | Mock payments only, while the mock is the provider: refunds a completed payment through the mock's signed webhook. `409 MOCK_PAYMENTS_OFF`, `409 PAYMENT_NOT_PAID` |
+
+**Technical proposals (`tickets.propose`, for Developer roles; off until an Admin ticks "Send technical proposals" on the role).** Without `services.view`, the person may create proposals for tickets assigned to them, and open, edit and send only the ones they made, while the ticket is still theirs. They may move them `DRAFT` → `SENT`, back to `DRAFT`, or to `CANCELLED` before the customer decides; recording a decision, the stages after it and deleting are refused (`403`). `GET /proposals/:id` returns `payments: null` and no payment history for them, `GET /services` lists only active services, and `GET /tickets/:ref` includes only their own proposals. `GET /proposals`, `/payments`, fees and estimates stay closed. Sending one notifies Admins and people who manage every proposal (`PROPOSAL_SENT`). `next` in `GET /proposals/:id` lists the statuses the caller may choose. Sales roles can never hold this permission.
+
+Proposal statuses: `DRAFT` → `SENT` → `ACCEPTED` → `IN_PROGRESS` → `DELIVERED`. A sent one may become `REJECTED` or go back to `DRAFT`; most can be `CANCELLED`. Deleting is separate from every status.
+
+Ticket fees: `POST /tickets/:ref/fees` (`services.create` and access to the ticket) with `{ supportFeeId }` applies a fee from the list and returns it as saved (`201`, the same shape as an item of the ticket's `fees`: `id`, `number`, `ticketId`, `supportFeeId`, `name`, `description`, `amount` as a 2-decimal string, `currency`, `status`, `createdById`, `createdByName`, `cancelledAt`, `cancelledBy`, `createdAt`, `updatedAt`, `payments: []`); `422 FEE_NOT_PAYABLE_HERE` for tickets not raised in SocialSell support, `409 FEE_ALREADY_APPLIED`. `POST /tickets/:ref/fees/:feeId/cancel` (whoever applied it, or `services.manage`) cancels an unpaid fee; `409 FEE_PAID`. `GET /tickets/:ref` returns `fees` (each with its `payments`), `feesAllowed` and `paymentsEnabled`.
+
+Ticket cost estimate: `PUT /tickets/:ref/estimate` (`tickets.edit` and `services.create`) with `{ amount: number | null, currency?, note? }` sets an indicative estimate (`null` removes it). It is shown to the customer in SocialSell marked as indicative; it is not a quote, a proposal price or an amount to pay. `GET /tickets/:ref` returns `estimateAmount`, `estimateCurrency`, `estimateNote`, `estimateUpdatedAt`, `estimateUpdatedBy`.
+
+## Overview
+
+| Endpoint | Permission | Filters |
+|---|---|---|
+| `GET /dashboard` | `dashboard.view` | With `services.view`, `proposals`: `total` (not deleted, drafts included), `sent` (status `SENT`, waiting for the customer), `paid` and `unpaid` (as the `payment` filter of `GET /proposals`), and `fees` `{ paid, unpaid }` for ticket fees on tickets you can see. Counted from the records; a refunded one is neither paid nor unpaid |
+| `GET /reports` | `reports.view` | `from`, `to`, `tz`. `urgentPending` lists the oldest 20 urgent open tickets; `urgentCount` counts them all. `deadlines`: `met` and `missed` (tickets resolved in the period, on time or late), `overdue` (open now), `startedAt`. Each row of `managers` also has `overdue`, `slaMet`, `slaMissed` |
+| `GET /reports/export` | `reports.view` | `kind` (`tickets`, `customers`, `managers`, `customer-requests`), `from`, `to`. Returns CSV. Tickets include Deadline and Deadline status; managers include Overdue now, Resolved on time and Resolved late |
+| `GET /audit` | `audit.view` | `q`, `entityType`, `actorId`, `from`, `to` |
+| `GET /notifications` | | `unread=1` |
+| `GET /notifications/unread-count` | | |
+| `GET /notifications/stream` | | Server-Sent Events. Sends `event: notifications` with `{ unread }` on connect and whenever your notifications or read state change (from any API server or the background worker, through Postgres `NOTIFY`); a `: ping` comment every 25 s; `retry: 5000`. Closed when your session ends. 503 `LIVE_UNAVAILABLE` if live updates are down: use the endpoints above, which the web app polls every 20 s whenever the stream is not connected |
+| `PATCH /notifications/:id` | | `read` |
+| `POST /notifications/read-all` | | |
+
+Figures cover only the records the person may see.
+
+## Team and roles
+
+| Endpoint | Permission | Body |
+|---|---|---|
+| `GET /users` | `users.view` | Filter: `q` |
+| `POST /users` | `users.create` | `name`, `email`, `roleId`, `password` (must be changed at first sign-in) |
+| `GET /users/:id`, `/users/:id/activity` | `users.view` | |
+| `PATCH /users/:id` | `users.manage` | `name`, `email`, `roleId`, `isActive` |
+| `POST /users/:id/reset-password` | `users.manage` | `password`. Ends that person's sessions |
+| `GET /roles` | `roles.manage` or `users.view` | |
+| `POST /roles`, `PATCH`, `DELETE /roles/:id` | `roles.manage` | `name`, `description`, `permissions` |
+
+## Settings (`settings.manage`)
+
+Only the built-in Admin role holds `settings.manage`. It cannot be given to another role, and is ignored if an older version stored it on one. Currencies must be real ISO 4217 codes.
+
+The `api-keys`, `webhooks` and `webhook-deliveries` calls belong to the older integration ([INTEGRATION.md](INTEGRATION.md)). They have no screen; use Companies instead.
+
+| Endpoint | Body |
+|---|---|
+| `GET`, `PUT /settings` | `companyName`, `currency`, `plans`, `modules`. `GET` also returns `sla` (ticket deadlines), which `PUT /settings` ignores |
+| `PUT /settings/sla` | `targets` (`URGENT`, `HIGH`, `NORMAL`, `LOW`: whole hours to resolve, 1 to 8760), `dueSoonHours` (1 to 168). `startedAt` is set once, the first time deadlines are used, and cannot be changed. Audited as `settings.update` |
+| `GET`, `POST /settings/api-keys` | `name`, `scopes`, `expiresAt` (today or later, UTC). Secrets are returned once |
+| `POST /settings/api-keys/:id/revoke` | |
+| `GET`, `POST /settings/webhooks` | `name`, `url`, `events`, `isActive`. The secret is returned once. A URL with a private, loopback or link-local IP address (IPv4 or IPv6) is refused unless `ALLOW_PRIVATE_WEBHOOKS` is on |
+| `PATCH`, `DELETE /settings/webhooks/:id` | |
+| `GET /settings/webhook-deliveries` | |
+| `POST /settings/webhook-deliveries/:id/retry` | |
+
+## Companies and webhook monitoring
+
+All need `settings.manage`. The webhook itself is described in [WEBHOOK.md](WEBHOOK.md).
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /companies` | Companies with their installations and keys (never the secrets) |
+| `POST /companies` | `name` |
+| `PATCH /companies/:id` | `name`, `isActive` |
+| `POST /companies/:id/installations` | `name`, `ratePerMinute`, `outboundUrl`. Returns the key and signing secret, once. If anything is refused, nothing is created |
+| `PATCH /installations/:id` | `name`, `isActive`, `ratePerMinute`, `outboundUrl` (the update URL; empty or `null` stops updates) |
+| `POST /installations/:id/updates-test` | Sends a signed `connection.test` to the update URL now. Returns `{ ok, status, error, ms }` |
+| `POST /installations/:id/credentials` | New key. `keepOldHours` (0 to 168) keeps the current one working for a while |
+| `POST /installations/:id/credentials/:credentialId/revoke` | Stop a key at once |
+| `GET /webhook-monitor` | Requests, failures, backlog, processing time, workers |
+| `GET /webhook-monitor/events` | Events, filtered by `status`; never their content |
+| `POST /webhook-monitor/events/:id/retry`, `POST /webhook-monitor/events/retry-failed` | Try failed events again |
+| `GET /webhook-monitor/deliveries` | Updates sent to installations, filtered by `status` (`PENDING`, `DELIVERED`, `FAILED`); never their content |
+| `POST /webhook-monitor/deliveries/:id/retry`, `POST /webhook-monitor/deliveries/retry-failed` | Send failed updates again |

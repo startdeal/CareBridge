@@ -1,0 +1,73 @@
+import { useCallback } from 'react';
+import { FileClock } from 'lucide-react';
+import { useGet, withQuery, type Page } from '../api.ts';
+import { dayEnd, dayStart, useFilters } from '../filters.ts';
+import { Empty, fmtTime, Load, PageHeader, Pager, SearchBox } from '../ui.tsx';
+
+interface Entry {
+  id: string; actorName: string; action: string; entityType: string; entityName: string; details: Record<string, unknown> | null; ip: string | null; createdAt: string;
+  /** The entry as a sentence, where the server writes one (a lead assigned or reassigned). */ summary: string | null;
+  /** Names of the people the details refer to by user ID. */ people: Record<string, string>;
+}
+const LABELS: Record<string, string> = {
+  'auth.login': 'Signed in', 'auth.logout': 'Signed out', 'auth.login_failed': 'Failed sign-in', 'auth.password_changed': 'Changed password',
+  'ticket.create': 'Created ticket', 'ticket.update': 'Edited ticket', 'ticket.assign': 'Assigned ticket', 'ticket.priority': 'Changed priority of', 'ticket.status': 'Changed status of', 'ticket.reopen': 'Reopened', 'ticket.sla_due_soon': 'Sent a deadline reminder for', 'ticket.sla_overdue': 'Sent an overdue alert for', 'ticket.reply': 'Replied on', 'ticket.customer_reply': 'Customer message on', 'ticket.note': 'Added note to', 'ticket.attach': 'Attached files to',
+  'customer.create': 'Added customer', 'customer.update': 'Edited customer', 'customer.delete': 'Deleted customer', 'customer.activate': 'Activated customer', 'customer.deactivate': 'Deactivated customer', 'customer.note': 'Added customer note',
+  'proposal.create': 'Created proposal', 'proposal.update': 'Edited proposal', 'proposal.status': 'Moved proposal', 'proposal.resend': 'Sent proposal to SocialSell again', 'proposal.delete': 'Deleted proposal', 'proposal.sync_socialsell': 'Synced proposals to SocialSell', 'payment.received': 'Payment received', 'payment.refunded': 'Payment refunded', 'payment.refund': 'Refunded a payment', 'ticket.estimate': 'Changed cost estimate', 'ticket.fee.apply': 'Applied a fee to a ticket', 'ticket.fee.cancel': 'Cancelled a ticket fee', 'fee.create': 'Added a fee', 'fee.update': 'Edited a fee', 'service.create': 'Added service', 'service.update': 'Edited service', 'service.delete': 'Deleted service',
+  'user.create': 'Added user', 'user.update': 'Edited user', 'user.update_self': 'Updated own name', 'user.activate': 'Activated user', 'user.deactivate': 'Deactivated user', 'user.reset_password': 'Reset password of',
+  'lead.create': 'Added lead', 'lead.update': 'Edited lead', 'lead.stage': 'Moved lead', 'lead.assign': 'Assigned lead', 'lead.bulk_assign': 'Assigned leads in bulk:', 'lead.convert': 'Converted lead', 'sales.target': 'Changed sales target of', 'customer.follow_up': 'Changed a follow-up with',
+  'role.create': 'Created role', 'role.update': 'Edited role', 'role.delete': 'Deleted role', 'settings.update': 'Changed settings', 'report.export': 'Exported report',
+  'api_key.create': 'Created API key', 'api_key.revoke': 'Revoked API key', 'webhook.create': 'Added webhook', 'webhook.update': 'Edited webhook', 'webhook.delete': 'Deleted webhook',
+  'company.create': 'Added company', 'company.update': 'Edited company', 'installation.create': 'Added installation', 'installation.update': 'Edited installation', 'credential.regenerate': 'Created new key for', 'credential.revoke': 'Revoked key of', 'inbound_event.retry': 'Retried', 'outbound_delivery.retry': 'Resent',
+};
+export const actionLabel = (a: string) => LABELS[a] ?? a;
+
+/** Fields that hold a person's user ID: shown by name, "Unassigned" when empty. */
+const PERSON = new Set(['ownerId', 'assigneeId', 'accountManagerId']);
+const FIELD: Record<string, string> = { ownerId: 'Sales person', assigneeId: 'Assigned to', accountManagerId: 'Account manager', dueAt: 'Deadline' };
+function show(v: unknown, people: Record<string, string> = {}, person = false): string {
+  if (person && (v === null || v === '')) return 'Unassigned';
+  if (v === null || v === '') return 'empty';
+  if (Array.isArray(v)) return v.join(', ') || 'none';
+  if (typeof v === 'object' && v && 'from' in v && 'to' in v) return `${show(v.from, people, person)} → ${show(v.to, people, person)}`;
+  if (person && typeof v === 'string') return people[v] ?? 'a removed user';
+  return String(v);
+}
+/** The details of an entry, without the fields its sentence already says. */
+const Details = ({ x }: { x: Entry }) => {
+  const rows = Object.entries(x.details ?? {}).filter(([k]) => !(x.summary && ['ownerId', 'leads', 'count'].includes(k)));
+  return rows.length > 0 && <span className="text-sm break-words text-muted">{rows.map(([k, v]) => `${FIELD[k] ?? k}: ${k === 'dueAt' && typeof v === 'string' ? fmtTime(v) : show(v, x.people, PERSON.has(k)).slice(0, 160)}`).join(' · ')}</span>;
+};
+
+export function Audit() {
+  const f = useFilters();
+  const q = useGet<Page<Entry>>(withQuery('/audit', { page: f.get('page') || 1, pageSize: 50, q: f.get('q'), entityType: f.get('type'), from: dayStart(f.get('from')), to: dayEnd(f.get('to')) }), { keep: true });
+  const setQ = useCallback((v: string) => f.set({ q: v }), [f.set]);
+  return (
+    <>
+      <PageHeader title="Audit log" sub="Every change, who made it, and when." />
+      <section className="min-w-0">
+        <div className="filters grid grid-cols-2 gap-2 !pt-0 sm:flex">
+          <SearchBox className="col-span-2 sm:flex-1" value={f.get('q')} onChange={setQ} placeholder="Search by person, action or record" />
+          <select aria-label="Records" className="input max-sm:col-span-2 sm:!w-36" value={f.get('type')} onChange={(e) => f.set({ type: e.target.value })}><option value="">Everything</option>{['Ticket', 'Customer', 'Lead', 'SalesTarget', 'Proposal', 'TicketFee', 'SupportFee', 'Service', 'User', 'Role', 'Settings', 'Company', 'Installation', 'ApiKey', 'Webhook', 'Report'].map((t) => <option key={t} value={t}>{t === 'ApiKey' ? 'API key' : t === 'SalesTarget' ? 'Sales target' : t === 'TicketFee' ? 'Ticket fee' : t === 'SupportFee' ? 'Fee list' : t}</option>)}</select>
+          <input aria-label="From" type="date" className="input sm:!w-38" value={f.get('from')} onChange={(e) => f.set({ from: e.target.value })} />
+          <input aria-label="To" type="date" className="input sm:!w-38" value={f.get('to')} onChange={(e) => f.set({ to: e.target.value })} />
+        </div>
+        <Load q={q}>{(d) => d.items.length ? <>
+          <div className="scroll-x"><table className="w-full">
+            <thead><tr><th className="th">When</th><th className="th">Who</th><th className="th">What</th><th className="th">IP address</th></tr></thead>
+            <tbody>{d.items.map((x) => (
+              <tr key={x.id}>
+                <td className="td num whitespace-nowrap text-muted">{fmtTime(x.createdAt)}</td>
+                <td className="td font-medium whitespace-nowrap">{x.actorName}</td>
+                <td className="td min-w-60"><span className="block">{x.summary ?? <>{actionLabel(x.action)} <span className="font-medium">{x.entityName}</span></>}</span><Details x={x} /></td>
+                <td className="td num text-sm text-faint">{x.ip?.replace('::ffff:', '')}</td>
+              </tr>
+            ))}</tbody>
+          </table></div>
+          <Pager {...d} onPage={(p) => f.set({ page: String(p) }, true)} />
+        </> : <Empty icon={FileClock} title="Nothing found" />}</Load>
+      </section>
+    </>
+  );
+}
