@@ -40,6 +40,19 @@ export function decrypt(value: string) {
   return Buffer.concat([d.update(data!), d.final()]).toString('utf8');
 }
 
+/** Files kept encrypted on disk (attendance photos): 12-byte IV, 16-byte tag, then the data. */
+export function encryptBytes(data: Buffer) {
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', config.encryptionKey, iv);
+  const body = Buffer.concat([c.update(data), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), body]);
+}
+export function decryptBytes(stored: Buffer) {
+  const d = createDecipheriv('aes-256-gcm', config.encryptionKey, stored.subarray(0, 12));
+  d.setAuthTag(stored.subarray(12, 28));
+  return Buffer.concat([d.update(stored.subarray(28)), d.final()]);
+}
+
 /** Signature format used in both directions: v1=HMAC-SHA256(secret, "<timestamp>.<raw body>"). */
 export const sign = (secret: string, timestamp: string, body: string | Buffer) =>
   `v1=${createHmac('sha256', secret).update(`${timestamp}.`).update(body).digest('hex')}`;

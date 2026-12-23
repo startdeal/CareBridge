@@ -9,6 +9,7 @@ import { AppError } from './lib/errors.ts';
 import { prisma } from './lib/prisma.ts';
 import { authenticate, csrf, requirePasswordChanged } from './middleware/auth.ts';
 import { errorHandler } from './middleware/errors.ts';
+import { attendanceRouter, leaveRouter } from './routes/attendance.ts';
 import { authRouter } from './routes/auth.ts';
 import { companiesRouter, installationsRouter, webhookMonitorRouter } from './routes/companies.ts';
 import { customersRouter } from './routes/customers.ts';
@@ -26,7 +27,7 @@ export function createApp() {
   app.set('trust proxy', config.trustProxy);
   app.disable('x-powered-by');
   app.use(helmet({
-    contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], imgSrc: ["'self'", 'data:', 'blob:'], upgradeInsecureRequests: config.secureCookies ? [] : null } },
+    contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], imgSrc: ["'self'", 'data:', 'blob:', ...(config.map.tileOrigin ? [config.map.tileOrigin] : [])], upgradeInsecureRequests: config.secureCookies ? [] : null } },
     strictTransportSecurity: config.secureCookies,
   }));
 
@@ -56,6 +57,8 @@ export function createApp() {
   api.use('/roles', rolesRouter);
   api.use('/audit', auditRouter);
   api.use('/settings', settingsRouter);
+  api.use('/attendance', attendanceRouter);
+  api.use('/leave', leaveRouter);
   api.use('/companies', companiesRouter);
   api.use('/installations', installationsRouter);
   api.use('/webhook-monitor', webhookMonitorRouter);

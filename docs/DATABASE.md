@@ -55,7 +55,12 @@ erDiagram
 | `Activity` | Customer timeline and ticket history | `isInternal` entries need the notes permission |
 | `Notification` | Alerts in the app | |
 | `AuditLog` | Who changed what, and when | |
-| `Setting` | Company name, currency, plans, modules | |
+| `Setting` | Company name, currency, plans, modules, the attendance office area and the working hours | `attendance.office` (latitude, longitude, radius) and `attendance.hours` (start, end, time zone) and `attendance.developersFrom` (when attendance began to cover Developers, so earlier days are not shown as missed) are read only by the attendance service and are not sent with the general settings |
+| `Attendance` | A Sales Executive's or Developer's working day | One per person and `date` (in the time zone they punched in from). `punchInAt`/`punchOutAt` are server times; a check keeps punch-out after punch-in. `timing`, `onTimeUntil` and `lateUntil` keep the punch-in result and the times it was judged by (null for days before time rules existed) |
+| `AttendanceRule` | Punch-in times set by Admin | One per `startDate`; the latest started one is in force. With none, the standard times in `shared` apply. A check keeps `onTimeUntil` before `lateUntil` |
+| `EarlyCheckout` | A request to punch out before the working hours end | One per `Attendance`. `leaveAt` is the checkout time asked for; `status`, `decidedBy` and `decisionComment` hold Admin's decision |
+| `AttendancePunch` | What was captured at a punch: photo and location | One `IN` and one `OUT` per day. The photo file (`photoKey`) is in `UPLOAD_DIR`, encrypted with `ENCRYPTION_KEY`. Location is optional, with `locationError` saying why it is missing |
+| `LeaveRequest` | Leave asked for, and the decision | Whole days, `startDate` to `endDate` included; a check keeps them in order |
 | `ApiKey` | Keys for SocialSell | Key hashed; signing secret encrypted |
 | `IdempotencyRecord` | Recent SocialSell requests | Stops repeats from acting twice. Kept 7 days |
 | `OutboundEvent` | What SocialSell should be told | `seq` gives the order |

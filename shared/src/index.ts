@@ -227,6 +227,8 @@ export const NOTIFICATION_TYPES = [
   'CUSTOMER_FOLLOW_UP_DUE',
   /** A ticket's deadline is close, or has passed (ticket deadlines; staff only). */
   'TICKET_DUE_SOON', 'TICKET_OVERDUE',
+  /** An employee asked for leave (to Admins), and an Admin approved or rejected it (to the employee). */
+  'LEAVE_REQUESTED', 'LEAVE_DECIDED', 'CHECKOUT_REQUESTED', 'CHECKOUT_DECIDED',
 ] as const;
 export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
 
@@ -282,3 +284,56 @@ export const DEFAULT_SETTINGS: AppSettings = {
   modules: ['Account & billing', 'Inbox', 'Catalogue', 'Orders', 'Automation', 'Social channels', 'Reports', 'Other'],
   sla: { targets: DEFAULT_SLA_TARGETS, dueSoonHours: 4, startedAt: '' },
 };
+
+// ---------- Attendance and leave (Sales Executives and Developers) ----------
+/** The role types attendance, leave and early checkout are for. Admin manages them; other roles have none. */
+export const ATTENDANCE_ROLE_TYPES = ['SALES', 'DEVELOPER'] as const;
+export type AttendanceRoleType = (typeof ATTENDANCE_ROLE_TYPES)[number];
+export const ATTENDANCE_ROLE_LABEL: Record<AttendanceRoleType, string> = { SALES: 'Sales Executives', DEVELOPER: 'Developers' };
+export const isAttendanceRole = (t: RoleType): t is AttendanceRoleType => (ATTENDANCE_ROLE_TYPES as readonly RoleType[]).includes(t);
+/**
+ * A day's attendance: not started; working (punched in, not out); completed; incomplete (an earlier day never
+ * punched out); on leave (no punch, approved leave covers the day).
+ */
+export const ATTENDANCE_STATES = ['not_started', 'working', 'completed', 'incomplete', 'on_leave'] as const;
+export type AttendanceState = (typeof ATTENDANCE_STATES)[number];
+export const ATTENDANCE_STATE_LABEL: Record<AttendanceState, string> = { not_started: 'Not Started', working: 'Working', completed: 'Completed', incomplete: 'No punch-out', on_leave: 'On leave' };
+export const LEAVE_TYPES = ['CASUAL', 'SICK', 'EARNED', 'UNPAID', 'OTHER'] as const;
+export type LeaveType = (typeof LEAVE_TYPES)[number];
+export const LEAVE_TYPE_LABEL: Record<LeaveType, string> = { CASUAL: 'Casual leave', SICK: 'Sick leave', EARNED: 'Earned leave', UNPAID: 'Unpaid leave', OTHER: 'Other' };
+export const LEAVE_STATUSES = ['PENDING', 'APPROVED', 'REJECTED'] as const;
+export type LeaveStatus = (typeof LEAVE_STATUSES)[number];
+export const LEAVE_STATUS_LABEL: Record<LeaveStatus, string> = { PENDING: 'Pending', APPROVED: 'Approved', REJECTED: 'Rejected' };
+/** Why a punch has no location. */
+export const LOCATION_ERRORS = ['denied', 'unavailable', 'timeout', 'unsupported'] as const;
+export type LocationError = (typeof LOCATION_ERRORS)[number];
+export const LOCATION_ERROR_LABEL: Record<LocationError, string> = { denied: 'Location permission denied', unavailable: 'Location unavailable', timeout: 'Location timed out', unsupported: 'Device has no location' };
+/** How a punch-in compares with the time rule in force that day. */
+export const ATTENDANCE_TIMINGS = ['ON_TIME', 'LATE', 'HALF_DAY'] as const;
+export type AttendanceTiming = (typeof ATTENDANCE_TIMINGS)[number];
+export const ATTENDANCE_TIMING_LABEL: Record<AttendanceTiming, string> = { ON_TIME: 'Present / On Time', LATE: 'Late Coming', HALF_DAY: 'Half Day' };
+/** The punch-in times used on days no rule set by Admin covers ("HH:MM", 24-hour). */
+export const STANDARD_PUNCH_TIMES = { onTimeUntil: '09:05', lateUntil: '09:30' } as const;
+/** The working hours used until Admin saves their own. Punching out before the end needs an approved request. */
+export const STANDARD_WORKING_HOURS = { start: '09:00', end: '18:00' } as const;
+export const ATTENDANCE_LIMITS = {
+  /** A captured photo, as JPEG. */
+  photoMaxBytes: 2 * 1024 * 1024,
+  /** The camera must be opened (a capture token issued) at most this long before the punch. */
+  captureSeconds: 180,
+  /** A location reading may be at most this old when the punch arrives. */
+  locationMaxAgeSeconds: 300,
+  /** A punch-in still open after this long can no longer be punched out; the day shows as having no punch-out. */
+  maxShiftHours: 20,
+  leaveMaxDays: 60,
+  /** Leave may start up to this many days back (sick leave told afterwards) and end up to a year ahead. */
+  leavePastDays: 30,
+  leaveFutureDays: 365,
+  reasonMax: 1000,
+  commentMax: 500,
+  /** The office area Admin sets: punches are accepted only within this many metres of the office, once it is set. */
+  officeRadiusMin: 50,
+  officeRadiusMax: 5000,
+  /** A reading less precise than this (metres) cannot show whether the person is at the office, so it is refused. */
+  locationMaxAccuracy: 100,
+} as const;

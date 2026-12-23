@@ -40,7 +40,20 @@ const schema = z.object({
   RAZORPAY_KEY_SECRET: blank(z.string().trim().min(8, 'RAZORPAY_KEY_SECRET looks too short')),
   RAZORPAY_WEBHOOK_SECRET: blank(z.string().trim().min(8, 'RAZORPAY_WEBHOOK_SECRET looks too short')),
   RAZORPAY_API_URL: z.url().default('https://api.razorpay.com'),
+  // The map Admin uses to set the office location (docs/API.md, attendance section). The browser loads the map images straight from
+  // this provider, so follow its usage policy; "none" turns the images off (coordinates can still be typed in).
+  MAP_TILE_URL: z.string().trim().default('https://tile.openstreetmap.org/{z}/{x}/{y}.png').refine((v) => v === 'none' || tileOrigin(v) !== null, 'MAP_TILE_URL must be an https address containing {z}, {x} and {y} (with no placeholder in the host name), or none'),
+  MAP_ATTRIBUTION: z.string().trim().min(1).max(200).default('© OpenStreetMap contributors'),
+  MAP_ATTRIBUTION_URL: z.url({ protocol: /^https$/ }).default('https://www.openstreetmap.org/copyright'),
+  MAP_LINK_URL: z.string().trim().default('https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=17/{lat}/{lon}').refine((v) => v === 'none' || (v.startsWith('https://') && v.includes('{lat}') && v.includes('{lon}')), 'MAP_LINK_URL must be an https address containing {lat} and {lon}, or none'),
+  MAP_MAX_ZOOM: z.coerce.number().int().min(1).max(22).default(19),
 });
+
+/** Where map images come from, for the Content Security Policy: null unless the address is a usable https template. */
+function tileOrigin(v: string) {
+  if (!['{z}', '{x}', '{y}'].every((p) => v.includes(p))) return null;
+  try { const u = new URL(v.replace(/\{[a-z]+\}/g, '0')); return u.protocol === 'https:' && !v.slice(0, v.indexOf(u.host) + u.host.length).includes('{') ? u.origin : null; } catch { return null; }
+}
 
 const parsed = schema.safeParse(process.env);
 if (!parsed.success) {
@@ -90,6 +103,15 @@ export const config = {
       apiUrl: env.RAZORPAY_API_URL.replace(/\/+$/, ''),
     },
   } as { methods: PaymentMethod[]; provider: 'none' | 'mock' | 'razorpay'; mode: 'test' | 'live'; allowMockInProduction: boolean; razorpay: { keyId: string | null; keySecret: string | null; webhookSecret: string | null; apiUrl: string } },
+  /** The map provider, sent to the browser as it is (none of it is secret). */
+  map: {
+    tileUrl: env.MAP_TILE_URL === 'none' ? null : env.MAP_TILE_URL,
+    tileOrigin: env.MAP_TILE_URL === 'none' ? null : tileOrigin(env.MAP_TILE_URL),
+    attribution: env.MAP_ATTRIBUTION,
+    attributionUrl: env.MAP_ATTRIBUTION_URL,
+    linkUrl: env.MAP_LINK_URL === 'none' ? null : env.MAP_LINK_URL,
+    maxZoom: env.MAP_MAX_ZOOM,
+  },
   session: { idleMs: 12 * 3600_000, absoluteMs: 7 * 24 * 3600_000 },
 };
 

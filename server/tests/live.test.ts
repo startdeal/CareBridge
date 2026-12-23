@@ -163,6 +163,41 @@ describe('notification stream', () => {
     await other.end();
   });
 
+  it('tells Admins, and nobody else, about each punch in and out, but not about refused ones', async () => {
+    const role = await prisma.role.create({ data: { name: 'Sales Executive', type: 'SALES', permissions: { create: [{ permission: 'dashboard.view' }] } } });
+    const [sam, sue] = [await makeUser('Sam Sales', role.id), await makeUser('Sue Sales', role.id)];
+    const seen = (s: Live) => [...s.raw.matchAll(/event: attendance\ndata: (.*)\n\n/g)].map((m) => m[1]);
+    const samCookie = await cookieFor(sam), sueCookie = await cookieFor(sue);
+    const admins = [await stream(await cookieFor(ada)), await stream(await cookieFor(ada))];
+    const others = [await stream(await cookieFor(mia)), await stream(sueCookie), await stream(samCookie)];
+    // A working day that ended at 00:01, so punching out is allowed whenever this runs.
+    await prisma.setting.create({ data: { key: 'attendance.hours', value: { start: '00:00', end: '00:01', timeZone: 'UTC' } } });
+    /** A camera-like JPEG: the server checks its structure, not its pixels. */
+    const photo = Buffer.concat([Buffer.from('ffd8ffe000104a46494600010100000100010000ffc0001108' + '01e0' + '0280' + '03000000000000000000ffda000c03010002110311003f00', 'hex'), Buffer.alloc(6000, 0x55), Buffer.from('ffd9', 'hex')]);
+    const punch = async (cookie: string, kind: 'IN' | 'OUT') => {
+      const { token } = (await (await call(cookie, 'POST', '/attendance/capture', { kind })).json()) as { token: string };
+      const form = new FormData();
+      for (const [k, v] of Object.entries({ token, tz: 'UTC', locationError: 'denied' })) form.set(k, v);
+      form.set('photo', new Blob([photo], { type: 'image/jpeg' }), 'punch.jpg');
+      return (await fetch(`${base}/api/attendance/${kind === 'IN' ? 'punch-in' : 'punch-out'}`, { method: 'POST', headers: { cookie, 'x-sscc-request': '1' }, body: form })).status;
+    };
+
+    expect(await punch(samCookie, 'IN')).toBe(201);
+    await until(() => admins.every((s) => seen(s).length === 1));
+    expect(await punch(samCookie, 'IN')).toBe(409); // refused: nothing changed, so nothing is sent
+    await settle();
+    expect(admins.map((s) => seen(s).length)).toEqual([1, 1]);
+    expect(await punch(samCookie, 'OUT')).toBe(200);
+    await until(() => admins.every((s) => seen(s).length === 2));
+    expect(await punch(sueCookie, 'IN')).toBe(201);
+    await until(() => admins.every((s) => seen(s).length === 3));
+    await settle();
+    // Only that something changed is sent: no names, times or places. The list itself comes from the Admin-only API.
+    expect(new Set(admins.flatMap(seen))).toEqual(new Set(['{}']));
+    expect(others.flatMap(seen)).toEqual([]);
+    expect((await call(sueCookie, 'GET', '/attendance?tz=UTC')).status).toBe(403);
+  });
+
   it('closes a stream as soon as its session is signed out, leaving the person\'s other sessions open', async () => {
     const c1 = await cookieFor(mia), c2 = await cookieFor(mia);
     const s1 = await stream(c1), s2 = await stream(c2);

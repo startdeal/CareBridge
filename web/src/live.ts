@@ -1,5 +1,7 @@
 // Live notification updates (Server-Sent Events). While the stream is up, notification polling is switched off;
 // whenever it is down (reconnecting, server unavailable, older browser) the usual 20-second polling takes over.
+// The same stream says when attendance changes (for Admin, anyone's; otherwise a decision or new times), and the
+// attendance on screen is reloaded.
 import { useEffect, useSyncExternalStore } from 'react';
 import { queryClient } from './api.ts';
 
@@ -16,6 +18,12 @@ export const useLive = () => useSyncExternalStore((f) => { listeners.add(f); ret
 const COUNT = '/notifications/unread-count';
 const isNotices = (key: readonly unknown[]) => typeof key[0] === 'string' && key[0].startsWith('/notifications') && key[0] !== COUNT;
 
+/**
+ * What a punch, a request, a decision or new times change: for Admin the list, today's summary and waiting requests;
+ * for an employee their own day and history. Only those on screen are requested again.
+ */
+const isAttendance = (key: readonly unknown[]) => typeof key[0] === 'string' && /^\/attendance(\/summary|\/me|\/me\/history|\/early-checkouts)?(\?|$)/.test(key[0]);
+
 /** Mount once for a signed-in person. Opens the stream while the tab is visible and closes it when hidden or signed out. */
 export function useNotificationStream() {
   useEffect(() => {
@@ -23,13 +31,20 @@ export function useNotificationStream() {
     let es: EventSource | null = null;
     let retry: number | undefined;
     let wait = 5_000;
+    let connected = false; // had a working stream before, so a new one means updates may have been missed
     const open = () => {
       window.clearTimeout(retry);
       if (es || document.hidden) return;
       const s = new EventSource('/api/notifications/stream'); // same origin, so the session cookie goes with it
       es = s;
-      s.addEventListener('open', () => { wait = 5_000; setLive(true); });
+      s.addEventListener('open', () => { wait = 5_000; });
+      s.addEventListener('attendance', () => { void queryClient.invalidateQueries({ predicate: (q) => isAttendance(q.queryKey) }); });
       s.addEventListener('notifications', (e) => {
+        // Live from the first message, which the server sends at once, not from the connection opening: a proxy that
+        // holds messages back (Cloudflare Quick Tunnels do not support these streams) must leave polling on.
+        if (!live && connected) void queryClient.invalidateQueries({ predicate: (q) => isAttendance(q.queryKey) }, { cancelRefetch: false });
+        connected = true;
+        setLive(true);
         const { unread } = JSON.parse((e as MessageEvent<string>).data) as { unread: number };
         queryClient.setQueryData([COUNT], { count: unread });
         void queryClient.invalidateQueries({ predicate: (q) => isNotices(q.queryKey) });

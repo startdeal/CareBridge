@@ -37,6 +37,16 @@ To explore with sample records instead, use `npm run demo` and open http://local
 | `npm run db:start`, `db:stop`, `db:status` | Control the private database |
 | `npm run db:migrate`, `db:seed` | Apply schema changes; add the starting roles, admin and services |
 
+### Try it on a phone (Cloudflare Quick Tunnel)
+
+The phone's camera and location need https, which the tunnel provides. With `npm run dev` running, in a second terminal:
+
+```powershell
+cloudflared tunnel --url http://localhost:5180
+```
+
+Open the `https://….trycloudflare.com` address it prints on the phone. Only the web server is tunnelled; it passes `/api` to the API on this computer, so port 4100 and the database stay private, and nothing listens on the local network. Anyone with the address can reach the sign-in page while the tunnel runs: press Ctrl+C to close it. The address changes every time. Through the tunnel, sign-in limits count all phones as this computer.
+
 ## First administrator
 
 1. `npm run setup` generates a random password and stores it in `server/.env` as `SEED_ADMIN_PASSWORD`, next to `SEED_ADMIN_EMAIL`.
@@ -53,6 +63,8 @@ Locked out? Run `npm run admin:create` on the server. The app always keeps at le
 | Admin | Everything. Cannot be edited or deleted. |
 | Manager | Their own customers and tickets: ones assigned to them, created by them, or belonging to customers they manage. Editable. |
 | Custom | Any mix of permissions except managing settings, which only the Admin role has. |
+
+People whose role has the **Sales** or **Developer** type also punch in and out (with a live camera photo and, if allowed, the location) and ask for leave, under **Attendance**; they see only their own. Admin sees everyone's attendance, photos and locations, sets the punch-in times (on time until 9:05 and late until 9:30 unless changed, half day after that) and the working hours (9:00 AM to 6:00 PM unless changed; punching out earlier needs a request Admin approves), and approves or rejects leave. No permission grants this to anyone else.
 
 Every permission is checked by the API; hidden menu items are only a convenience. "View all" permissions lift the limit to one's own records. Nobody can grant, or change someone who has, more access than their own.
 

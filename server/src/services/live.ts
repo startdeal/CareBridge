@@ -5,6 +5,7 @@
 // transaction commits. Every API process LISTENs on one dedicated connection and pushes the affected
 // people's unread count to their open streams. The browser then reloads its notification lists through the
 // existing APIs, which stay the source of truth and the fallback when a stream is down.
+// The same streams tell Admins that someone punched in or out (signalAttendance), so their attendance screens reload.
 import pg from 'pg';
 import type { Request, Response } from 'express';
 import { config } from '../config.ts';
@@ -19,7 +20,7 @@ const PER_USER = 10; // open tabs per person; the oldest is closed beyond this
 const CHUNK = 100; // user IDs per NOTIFY; well under Postgres's 8000-byte payload limit
 
 type Db = Pick<Tx, '$executeRaw'>;
-type Message = { n?: string[]; s?: string[] };
+type Message = { n?: string[]; s?: string[]; a?: string[] };
 
 async function send(db: Db, kind: keyof Message, userIds: string[]) {
   const ids = [...new Set(userIds)];
@@ -29,6 +30,9 @@ async function send(db: Db, kind: keyof Message, userIds: string[]) {
 export const signalNotifications = (db: Db, userIds: string[]) => send(db, 'n', userIds);
 /** These people's sessions may have ended (sign-out, deactivation, password change): their streams are rechecked. */
 export const signalSessions = (db: Db, userIds: string[]) => send(db, 's', userIds);
+
+/** Attendance these people (Admins) can see has changed. Says only that: the browser reloads it through the API, which checks access. */
+export const signalAttendance = (db: Db, userIds: string[]) => send(db, 'a', userIds);
 
 // ---------- Streams held by this process ----------
 
@@ -69,6 +73,19 @@ function schedule(userIds: string[]) {
   }, COALESCE_MS);
 }
 
+/** Several punches at nearly the same moment (the start of the day) reach each screen as one update. */
+const attendancePending = new Set<string>();
+let attendanceTimer: NodeJS.Timeout | undefined;
+function scheduleAttendance(userIds: string[]) {
+  for (const id of userIds) if (byUser.has(id)) attendancePending.add(id);
+  if (!attendancePending.size || attendanceTimer) return;
+  attendanceTimer = setTimeout(() => {
+    attendanceTimer = undefined;
+    for (const id of attendancePending) for (const s of byUser.get(id) ?? []) write(s, 'event: attendance\ndata: {}\n\n');
+    attendancePending.clear();
+  }, COALESCE_MS);
+}
+
 /** Closes streams whose session has ended, expired, or whose person was deactivated, the same rules as sign-in checks. */
 async function recheck(streams: Stream[]) {
   if (!streams.length) return;
@@ -92,6 +109,7 @@ function onMessage(m: pg.Notification) {
   let msg: Message;
   try { msg = JSON.parse(m.payload) as Message; } catch { return; }
   if (msg.n) schedule(msg.n);
+  if (msg.a) scheduleAttendance(msg.a);
   if (msg.s) recheck(msg.s.flatMap((id) => [...(byUser.get(id) ?? [])])).catch((e: unknown) => console.error('live: session recheck failed', e));
 }
 
@@ -158,6 +176,7 @@ export async function stopLive() {
   stopped = true;
   clearTimeout(retryTimer);
   clearTimeout(flushTimer);
+  clearTimeout(attendanceTimer);
   clearInterval(heartbeat);
   for (const s of all()) end(s);
   const c = client;

@@ -3,7 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useId, useRef, useSt
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router';
 import { CircleAlert, CircleCheck, ChevronLeft, ChevronRight, Eye, EyeOff, LoaderCircle, Search, X, type LucideIcon } from 'lucide-react';
-import { CURRENCIES, LEAD_STAGE_LABEL, PRIORITIES, PRIORITY_LABEL, PROPOSAL_LABEL, STATUS_LABEL, type LeadStage, type Priority, type ProposalStatus, type TicketSla, type TicketStatus } from '@sscc/shared';
+import { ATTENDANCE_STATE_LABEL, ATTENDANCE_TIMING_LABEL, CURRENCIES, LEAD_STAGE_LABEL, LEAVE_STATUS_LABEL, PRIORITIES, PRIORITY_LABEL, PROPOSAL_LABEL, STATUS_LABEL, type AttendanceState, type AttendanceTiming, type LeadStage, type LeaveStatus, type Priority, type ProposalStatus, type TicketSla, type TicketStatus } from '@sscc/shared';
 import type { Money, PaymentStatus } from './api.ts';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
@@ -90,6 +90,12 @@ export const ProposalBadge = ({ s }: { s: ProposalStatus }) => <Status label={s 
 const LEAD_TONE: Record<LeadStage, Tone> = { NEW: 'plain', CONTACTED: 'active', INTERESTED: 'active', MEETING: 'active', PROPOSAL_SENT: 'wait', NEGOTIATION: 'wait', WON: 'good', LOST: 'bad' };
 export const LeadBadge = ({ s }: { s: LeadStage }) => <Status label={LEAD_STAGE_LABEL[s]} tone={LEAD_TONE[s]} />;
 const PAYMENT: Record<PaymentStatus, [string, 'good' | 'bad' | 'wait' | 'plain']> = { PENDING: ['Payment pending', 'wait'], SUCCESSFUL: ['Paid', 'good'], FAILED: ['Payment failed', 'bad'], REFUNDED: ['Refunded', 'plain'] };
+const ATTENDANCE_TONE: Record<AttendanceState, Tone> = { not_started: 'plain', working: 'active', completed: 'good', incomplete: 'bad', on_leave: 'off' };
+export const AttendanceBadge = ({ s }: { s: AttendanceState }) => <Status label={ATTENDANCE_STATE_LABEL[s]} tone={ATTENDANCE_TONE[s]} />;
+const TIMING_TONE: Record<AttendanceTiming, Tone> = { ON_TIME: 'good', LATE: 'wait', HALF_DAY: 'bad' };
+export const TimingBadge = ({ t }: { t: AttendanceTiming }) => <Status label={ATTENDANCE_TIMING_LABEL[t]} tone={TIMING_TONE[t]} />;
+const LEAVE_TONE: Record<LeaveStatus, Tone> = { PENDING: 'wait', APPROVED: 'good', REJECTED: 'bad' };
+export const LeaveBadge = ({ s }: { s: LeaveStatus }) => <Status label={LEAVE_STATUS_LABEL[s]} tone={LEAVE_TONE[s]} />;
 export const PaymentBadge = ({ s }: { s: PaymentStatus }) => <Status label={PAYMENT[s][0]} tone={PAYMENT[s][1]} />;
 export const ActiveBadge = ({ active, label }: { active: boolean; label?: string }) => (
   <span className="inline-flex items-center gap-2 text-sm font-normal whitespace-nowrap"><span aria-hidden className={cx('size-[7px] rounded-full', active ? 'bg-good' : 'bg-line-strong')} />{label ?? (active ? 'Active' : 'Inactive')}</span>

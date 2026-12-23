@@ -1,0 +1,614 @@
+// Attendance (punch in and out with a live camera photo and, when the device allows it, the location) and leave
+// requests for Sales Executives and Developers. Kept apart from tickets and leads. Times are always the server's clock.
+import { createHmac, randomUUID } from 'node:crypto';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { ADMIN_ROLE_KEY, ATTENDANCE_LIMITS as L, ATTENDANCE_ROLE_TYPES, isAttendanceRole, LEAVE_TYPE_LABEL, LOCATION_ERROR_LABEL, STANDARD_PUNCH_TIMES, STANDARD_WORKING_HOURS, type AttendanceRoleType, type AttendanceState, type AttendanceTiming, type LeaveStatus, type LeaveType, type LocationError, type RoleType } from '@sscc/shared';
+import { config } from '../config.ts';
+import { decryptBytes, encryptBytes, safeEqual, sha256 } from '../lib/crypto.ts';
+import { AppError, conflict, notFound } from '../lib/errors.ts';
+import { isUniqueViolation, prisma, transaction, type Tx } from '../lib/prisma.ts';
+import { actorOf, type Auth } from './context.ts';
+import { signalAttendance } from './live.ts';
+import { audit, notify } from './records.ts';
+
+const DAY = 86_400_000, SHIFT = L.maxShiftHours * 3_600_000;
+
+/** Only a Sales or Developer role (never Admin) punches and asks for leave; only Admin manages everyone's. Checked on every route. */
+export const keepsAttendance = (a: Auth) => a.roleKey !== ADMIN_ROLE_KEY && isAttendanceRole(a.roleType);
+/** The same people, in the database. */
+export const attendancePeople = { role: { type: { in: [...ATTENDANCE_ROLE_TYPES] }, key: null } };
+const personSelect = { id: true, name: true, email: true, isActive: true, role: { select: { name: true, type: true } } } as const;
+interface EmployeeView { id: string; name: string; email: string; isActive: boolean; role: { name: string; type: RoleType } }
+export const isAdmin = (a: Auth) => a.roleKey === ADMIN_ROLE_KEY;
+
+// ---------- Days ----------
+/** "YYYY-MM-DD" of an instant, in a time zone. */
+export const dayIn = (d: Date, tz: string) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+export const asDate = (day: string) => new Date(`${day}T00:00:00.000Z`);
+export const dayOf = (d: Date) => d.toISOString().slice(0, 10);
+export const addDays = (day: string, n: number) => dayOf(new Date(asDate(day).getTime() + n * DAY));
+const daysBetween = (from: string, to: string) => Math.round((asDate(to).getTime() - asDate(from).getTime()) / DAY);
+const fmtDay = (day: string) => new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(asDate(day));
+const dateSpan = (from: string, to: string) => (from === to ? fmtDay(from) : `${fmtDay(from)} to ${fmtDay(to)}`);
+
+// ---------- Capture tokens ----------
+// Issued when the camera opens and required with the punch, so a punch is made from a photo taken in the last few
+// minutes in the app, not prepared earlier and replayed. Signed with a key derived from ENCRYPTION_KEY.
+const tokenKey = createHmac('sha256', config.encryptionKey).update('attendance-capture-token').digest();
+const signToken = (body: string) => createHmac('sha256', tokenKey).update(body).digest('base64url');
+export function captureToken(userId: string, kind: 'IN' | 'OUT', now = new Date()) {
+  const body = Buffer.from(JSON.stringify({ u: userId, k: kind, t: now.getTime(), n: randomUUID() })).toString('base64url');
+  return { token: `${body}.${signToken(body)}`, expiresAt: new Date(now.getTime() + L.captureSeconds * 1000).toISOString() };
+}
+function checkToken(token: string, userId: string, kind: 'IN' | 'OUT', now: Date) {
+  const [body, sig] = token.split('.');
+  let v: { u?: unknown; k?: unknown; t?: unknown } = {};
+  try { if (body && sig && safeEqual(sig, signToken(body))) v = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')); } catch { /* invalid below */ }
+  if (v.u !== userId || v.k !== kind || typeof v.t !== 'number') throw new AppError(422, 'CAPTURE_INVALID', 'The photo was not taken in this app. Open the camera and take it again.');
+  const age = now.getTime() - v.t;
+  if (age < -5_000 || age > L.captureSeconds * 1000) throw new AppError(422, 'CAPTURE_EXPIRED', 'The camera was opened too long ago. Take the photo again.');
+}
+
+// ---------- Photos ----------
+/**
+ * The photo must be a JPEG as the browser's camera capture makes it: no camera-roll metadata (Exif), a sensible size.
+ * This stops an old gallery picture being sent instead, though a determined person crafting requests could still
+ * send any image; the capture token and the Admin's review of the photo are the other checks.
+ */
+export function checkPhoto(buf: Buffer) {
+  const fail = (m: string) => new AppError(422, 'PHOTO_INVALID', m);
+  if (buf.length < 2048) throw fail('The photo is empty. Take it again.');
+  if (buf.length > L.photoMaxBytes) throw fail('The photo is too large. Take it again.');
+  if (buf[0] !== 0xff || buf[1] !== 0xd8 || buf[2] !== 0xff) throw fail('The photo must be taken with the camera.');
+  let i = 2, w = 0, h = 0;
+  while (i + 4 <= buf.length) {
+    if (buf[i] !== 0xff) throw fail('The photo could not be read. Take it again.');
+    const m = buf[i + 1]!;
+    if (m === 0xff) { i += 1; continue; }
+    if (m === 0x01 || (m >= 0xd0 && m <= 0xd8)) { i += 2; continue; }
+    if (m === 0xda || m === 0xd9) break;
+    const len = buf.readUInt16BE(i + 2);
+    if (len < 2 || i + 2 + len > buf.length) throw fail('The photo could not be read. Take it again.');
+    if (m === 0xe1 && buf.subarray(i + 4, i + 10).toString('latin1') === 'Exif\0\0') throw fail('This looks like a saved photo, not one taken just now. Use the camera.');
+    if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc && len >= 7) { h = buf.readUInt16BE(i + 5); w = buf.readUInt16BE(i + 7); }
+    i += 2 + len;
+  }
+  if (w < 160 || h < 120 || w > 4096 || h > 4096) throw fail('The photo could not be used. Take it again.');
+}
+const photoPath = (key: string) => path.join(config.uploadDir, path.basename(key));
+async function storePhoto(buf: Buffer) {
+  const key = randomUUID();
+  await writeFile(photoPath(key), encryptBytes(buf), { flag: 'wx' });
+  return { photoKey: key, photoSize: buf.length, photoSha256: sha256(buf) };
+}
+export const readPhoto = async (key: string) => decryptBytes(await readFile(photoPath(key)));
+
+// ---------- Records ----------
+const punchSelect = { id: true, kind: true, latitude: true, longitude: true, accuracy: true, locatedAt: true, locationError: true, createdAt: true } as const;
+const earlySelect = { id: true, leaveAt: true, reason: true, status: true, decidedAt: true, decisionComment: true, createdAt: true, decidedBy: { select: { id: true, name: true } } } as const;
+interface Early { id: string; leaveAt: Date; reason: string; status: LeaveStatus; decidedAt: Date | null; decisionComment: string; createdAt: Date; decidedBy: { id: string; name: string } | null }
+const recordSelect = {
+  id: true, date: true, timeZone: true, punchInAt: true, punchOutAt: true, timing: true, onTimeUntil: true, lateUntil: true,
+  user: { select: personSelect },
+  punches: { select: punchSelect, orderBy: { kind: 'asc' } },
+  earlyCheckout: { select: earlySelect },
+} as const;
+type Rec = { id: string; date: Date; timeZone: string; punchInAt: Date; punchOutAt: Date | null; timing: AttendanceTiming | null; onTimeUntil: string | null; lateUntil: string | null; user: EmployeeView; punches: { id: string; kind: 'IN' | 'OUT'; latitude: number | null; longitude: number | null; accuracy: number | null; locatedAt: Date | null; locationError: string | null; createdAt: Date }[]; earlyCheckout: Early | null };
+
+export const stateOf = (r: { punchInAt: Date; punchOutAt: Date | null }, now: Date): AttendanceState =>
+  r.punchOutAt ? 'completed' : now.getTime() - r.punchInAt.getTime() <= SHIFT ? 'working' : 'incomplete';
+
+/** A record as the API shows it. The photo is only reachable through its own access-checked endpoint. */
+export function view(r: Rec, now: Date) {
+  const state = stateOf(r, now);
+  const end = r.punchOutAt ?? (state === 'working' ? now : null);
+  const located = r.punches.every((p) => p.latitude !== null);
+  return {
+    id: r.id, date: dayOf(r.date), timeZone: r.timeZone, punchInAt: r.punchInAt, punchOutAt: r.punchOutAt, state,
+    /** On time, late or half day, and the times it was judged by. Null for days recorded before time rules existed. */
+    timing: r.timing, onTimeUntil: r.onTimeUntil, lateUntil: r.lateUntil,
+    workedMinutes: end ? Math.max(0, Math.floor((end.getTime() - r.punchInAt.getTime()) / 60_000)) : null,
+    /** Every punch has its photo (always required); verified when every punch also has its location. */
+    verification: located ? 'verified' as const : 'location_missing' as const,
+    user: r.user,
+    /** The request to leave early that day, if there was one, with who decided it. */
+    earlyCheckout: r.earlyCheckout,
+    punches: r.punches.map((p) => ({ ...p, photoUrl: `/api/attendance/punches/${p.id}/photo` })),
+  };
+}
+export type RecordView = ReturnType<typeof view>;
+
+// ---------- Punch-in time rules ----------
+/**
+ * Admin's rules each have a start date; the one in force on a day is the latest that has started by then, and with
+ * none the standard times apply. The result is stored with the day at punch-in, together with the times used. When
+ * the rules change, today's days (and any later) are worked out again; earlier days keep the result they had.
+ */
+interface PunchTimes { onTimeUntil: string; lateUntil: string; /** Whose clock the times are on. */ timeZone: string }
+const clockIn = (d: Date, tz: string) => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d);
+/** Whole minutes, as the clock shows them: 9:05:40 is still 9:05. "HH:MM" compares correctly as text. */
+export function timingOf(punchInAt: Date, t: PunchTimes): AttendanceTiming {
+  const at = clockIn(punchInAt, t.timeZone);
+  return at <= t.onTimeUntil ? 'ON_TIME' : at <= t.lateUntil ? 'LATE' : 'HALF_DAY';
+}
+const ruleSelect = { id: true, startDate: true, onTimeUntil: true, lateUntil: true, timeZone: true } as const;
+/** The times for a day. A rule is read on the clock Admin set it in, so changing a phone's time zone gains nothing. */
+async function timesFor(tx: Tx, day: Date, recordTz: string): Promise<PunchTimes> {
+  return await tx.attendanceRule.findFirst({ where: { startDate: { lte: day } }, orderBy: { startDate: 'desc' }, select: ruleSelect }) ?? { ...STANDARD_PUNCH_TIMES, timeZone: recordTz };
+}
+const timed = (punchInAt: Date, t: PunchTimes) => ({ timing: timingOf(punchInAt, t), onTimeUntil: t.onTimeUntil, lateUntil: t.lateUntil });
+
+export async function listRules(tz: string, now = new Date()) {
+  const today = dayIn(now, tz);
+  const rules = await prisma.attendanceRule.findMany({ orderBy: { startDate: 'desc' }, select: ruleSelect });
+  const current = rules.find((r) => dayOf(r.startDate) <= today)?.id;
+  return {
+    rules: rules.map((r) => ({ ...r, startDate: dayOf(r.startDate), state: r.id === current ? 'in_force' as const : dayOf(r.startDate) > today ? 'upcoming' as const : 'ended' as const })),
+    standard: STANDARD_PUNCH_TIMES,
+  };
+}
+
+export interface RuleInput { startDate: string; onTimeUntil: string; lateUntil: string; tz: string }
+/** Changes the rules, then works out today's days again, all or nothing. Punch-ins wait, so none uses old times. */
+async function changeRules(tz: string, now: Date, change: (tx: Tx, today: string) => Promise<void>) {
+  try {
+    await transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('attendance:rules'))`;
+      const today = dayIn(now, tz);
+      await change(tx, today);
+      const days = await tx.attendance.findMany({ where: { date: { gte: asDate(today) } }, select: { id: true, date: true, timeZone: true, punchInAt: true, timing: true, onTimeUntil: true, lateUntil: true } });
+      for (const d of days) {
+        const next = timed(d.punchInAt, await timesFor(tx, d.date, d.timeZone));
+        if (next.timing !== d.timing || next.onTimeUntil !== d.onTimeUntil || next.lateUntil !== d.lateUntil) await tx.attendance.update({ where: { id: d.id }, data: next });
+      }
+      await tellEveryone(tx);
+    });
+  } catch (e) {
+    if (isUniqueViolation(e)) throw new AppError(400, 'VALIDATION', 'Another rule already starts on that day. Edit that one instead.', { startDate: 'Another rule already starts on that day. Edit that one instead.' });
+    throw e;
+  }
+  return listRules(tz, now);
+}
+const notPast = (startDate: string, today: string) => {
+  if (startDate < today) throw new AppError(400, 'VALIDATION', 'Choose today or a later day. Earlier days keep their results.', { startDate: 'Choose today or a later day. Earlier days keep their results.' });
+};
+const ruleName = (startDate: string) => `Punch-in times from ${fmtDay(startDate)}`;
+
+export const createRule = (a: Auth, b: RuleInput, now = new Date()) => changeRules(b.tz, now, async (tx, today) => {
+  notPast(b.startDate, today);
+  const r = await tx.attendanceRule.create({ data: { startDate: asDate(b.startDate), onTimeUntil: b.onTimeUntil, lateUntil: b.lateUntil, timeZone: b.tz } });
+  await audit(tx, actorOf(a), 'attendance.rule_create', 'AttendanceRule', { id: r.id, name: ruleName(b.startDate) }, { 'On time until': b.onTimeUntil, 'Late until': b.lateUntil });
+});
+export const updateRule = (a: Auth, id: string, b: RuleInput, now = new Date()) => changeRules(b.tz, now, async (tx, today) => {
+  const was = await tx.attendanceRule.findUnique({ where: { id }, select: ruleSelect });
+  if (!was) throw notFound('Rule');
+  const start = dayOf(was.startDate);
+  if (start <= today) {
+    if (b.startDate !== start) throw new AppError(400, 'VALIDATION', 'This rule has already started. Add a new rule for another day.', { startDate: 'This rule has already started. Add a new rule for another day.' });
+    if (await tx.attendanceRule.count({ where: { startDate: { gt: was.startDate, lte: asDate(today) } } })) throw conflict('This rule has ended: a newer one is in force. Edit the newer one instead.', 'RULE_ENDED');
+  } else notPast(b.startDate, today);
+  await tx.attendanceRule.update({ where: { id }, data: { startDate: asDate(b.startDate), onTimeUntil: b.onTimeUntil, lateUntil: b.lateUntil, timeZone: b.tz } });
+  const changed = ([['Starts on', start, b.startDate], ['On time until', was.onTimeUntil, b.onTimeUntil], ['Late until', was.lateUntil, b.lateUntil], ['Time zone', was.timeZone, b.tz]] as const).filter(([, from, to]) => from !== to);
+  await audit(tx, actorOf(a), 'attendance.rule_update', 'AttendanceRule', { id, name: ruleName(b.startDate) }, Object.fromEntries(changed.map(([k, from, to]) => [k, { from, to }])));
+});
+export const deleteRule = (a: Auth, id: string, tz: string, now = new Date()) => changeRules(tz, now, async (tx) => {
+  const was = await tx.attendanceRule.findUnique({ where: { id }, select: ruleSelect });
+  if (!was) throw notFound('Rule');
+  await tx.attendanceRule.delete({ where: { id } });
+  await audit(tx, actorOf(a), 'attendance.rule_delete', 'AttendanceRule', { id, name: ruleName(dayOf(was.startDate)) }, { 'On time until': was.onTimeUntil, 'Late until': was.lateUntil });
+});
+
+// ---------- Working hours and early checkout ----------
+/**
+ * Punching out is allowed from the end of the working hours, on the day of the punch-in. Earlier needs a request that
+ * Admin has approved, and then from the time asked for. None of this changes the punch-in result or the time worked.
+ */
+const HOURS_KEY = 'attendance.hours';
+interface Hours { start: string; end: string; /** Whose clock the hours are on; null for the standard ones. */ timeZone: string | null }
+const isClock = (v: unknown): v is string => typeof v === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(v);
+export async function getHours(db: Tx = prisma): Promise<Hours> {
+  const v = (await db.setting.findUnique({ where: { key: HOURS_KEY } }))?.value as Partial<Hours> | undefined;
+  return v && isClock(v.start) && isClock(v.end) && typeof v.timeZone === 'string' ? { start: v.start, end: v.end, timeZone: v.timeZone } : { ...STANDARD_WORKING_HOURS, timeZone: null };
+}
+export const hoursView = async (db: Tx = prisma) => ({ hours: await getHours(db), standard: STANDARD_WORKING_HOURS });
+
+export async function setHours(a: Auth, b: { start: string; end: string; tz: string }, now = new Date()) {
+  return transaction(async (tx) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${HOURS_KEY}))`;
+    const was = await getHours(tx);
+    const value = { start: b.start, end: b.end, timeZone: b.tz, updatedAt: now.toISOString(), updatedById: a.userId };
+    await tx.setting.upsert({ where: { key: HOURS_KEY }, create: { key: HOURS_KEY, value }, update: { value } });
+    const changed = ([['Start', was.start, b.start], ['End', was.end, b.end], ['Time zone', was.timeZone, b.tz]] as const).filter(([, from, to]) => from !== to);
+    if (changed.length) await audit(tx, actorOf(a), 'attendance.hours', 'Setting', { name: 'Working hours' }, Object.fromEntries(changed.map(([k, from, to]) => [k, { from, to }])));
+    await tellEveryone(tx);
+    return hoursView(tx);
+  });
+}
+
+/** The moment a clock in `tz` shows this day and time. Twice, for a clock change between the first guess and the answer. */
+function instantAt(day: string, time: string, tz: string) {
+  const want = Date.parse(`${day}T${time}:00Z`);
+  let t = want;
+  for (let i = 0; i < 2; i++) t += want - Date.parse(`${dayIn(new Date(t), tz)}T${clockIn(new Date(t), tz)}:00Z`);
+  return new Date(t);
+}
+/** When the working day of a punch-in ends. The day is read on the working hours' clock, not the device's. */
+const endOfDay = (h: Hours, r: { punchInAt: Date; timeZone: string }) => { const tz = h.timeZone ?? r.timeZone; return instantAt(dayIn(r.punchInAt, tz), h.end, tz); };
+/** From when this person may punch out. */
+const punchOutFrom = (endsAt: Date, early: { status: LeaveStatus; leaveAt: Date } | null) => (early?.status === 'APPROVED' && early.leaveAt < endsAt ? early.leaveAt : endsAt);
+const isOpen = (r: { punchInAt: Date; punchOutAt: Date | null }, now: Date) => stateOf(r, now) === 'working';
+
+const lockPerson = (tx: Tx, userId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`attendance:${userId}`}))`;
+/** A time for messages that are read later, on the working hours' clock: "4:00 pm". */
+const fmtClock = (d: Date, tz: string) => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: 'numeric', minute: '2-digit', hour12: true }).format(d);
+
+export async function requestEarlyCheckout(a: Auth, b: { leaveAt: Date; reason: string }, now = new Date()) {
+  return transaction(async (tx) => {
+    // The same lock as a punch, so a request cannot arrive in the middle of one, or twice.
+    await lockPerson(tx, a.userId);
+    const rec = await tx.attendance.findFirst({ where: { userId: a.userId, punchOutAt: null }, orderBy: { punchInAt: 'desc' }, select: recordSelect });
+    if (!rec || !isOpen(rec, now)) throw conflict('Punch in first. An early checkout is for the day you are working.', 'NOT_PUNCHED_IN');
+    if (rec.earlyCheckout) {
+      throw conflict({ PENDING: 'Your early checkout request is already waiting for Admin.', APPROVED: 'Your early checkout is already approved.', REJECTED: 'Your early checkout request for this day was rejected, so the normal working hours apply.' }[rec.earlyCheckout.status], 'EARLY_CHECKOUT_EXISTS');
+    }
+    const h = await getHours(tx), endsAt = endOfDay(h, rec), tz = h.timeZone ?? rec.timeZone;
+    if (now >= endsAt) throw conflict('The working hours have ended, so you can punch out now.', 'CHECKOUT_ALLOWED');
+    const field = (m: string) => new AppError(400, 'VALIDATION', m, { leaveAt: m });
+    if (b.leaveAt >= endsAt) throw field('Choose a time before the working hours end');
+    // A few minutes ago is fine: "now", chosen when the form was opened.
+    if (b.leaveAt.getTime() < now.getTime() - 15 * 60_000) throw field('Choose the current time or later');
+    const early = await tx.earlyCheckout.create({ data: { attendanceId: rec.id, leaveAt: b.leaveAt, reason: b.reason }, select: earlySelect });
+    const at = fmtClock(b.leaveAt, tz);
+    await audit(tx, actorOf(a), 'attendance.checkout_request', 'EarlyCheckout', { id: early.id, name: `${a.name} · ${fmtDay(dayOf(rec.date))}` }, { 'Checkout time': at });
+    await notify(tx, actorOf(a), (await admins(tx)).map((x) => x.id), { type: 'CHECKOUT_REQUESTED', title: `Early checkout request from ${a.name}`, body: `${fmtDay(dayOf(rec.date))}, ${at} · ${b.reason}` });
+    await tellAdmins(tx);
+    return early;
+  });
+}
+
+const pendingEarly = (now: Date) => ({ status: 'PENDING', attendance: { punchOutAt: null, punchInAt: { gte: new Date(now.getTime() - SHIFT) } } } as const);
+/** Requests Admin can still decide: the person is at work. Decided and passed ones stay in the attendance history. */
+export async function pendingEarlyCheckouts(now = new Date()) {
+  const rows = await prisma.earlyCheckout.findMany({
+    where: pendingEarly(now), orderBy: { leaveAt: 'asc' },
+    select: { ...earlySelect, attendance: { select: { date: true, punchInAt: true, user: { select: { id: true, name: true, role: { select: { name: true, type: true } } } } } } },
+  });
+  return rows.map(({ attendance: r, ...x }) => ({ ...x, date: dayOf(r.date), punchInAt: r.punchInAt, user: r.user }));
+}
+export const countPendingEarly = (now = new Date()) => prisma.earlyCheckout.count({ where: pendingEarly(now) });
+
+export async function decideEarlyCheckout(a: Auth, id: string, decision: 'APPROVED' | 'REJECTED', comment: string, now = new Date()) {
+  return transaction(async (tx) => {
+    const x = await tx.earlyCheckout.findUnique({ where: { id }, select: { leaveAt: true, attendance: { select: { userId: true } } } });
+    if (!x) throw notFound('Request');
+    await lockPerson(tx, x.attendance.userId);
+    const rec = await tx.attendance.findFirstOrThrow({ where: { earlyCheckout: { id } }, select: recordSelect });
+    if (rec.earlyCheckout!.status !== 'PENDING') throw conflict('This request has already been approved or rejected.', 'EARLY_CHECKOUT_DECIDED');
+    if (!isOpen(rec, now)) throw conflict(`${rec.user.name} is no longer at work, so there is nothing left to decide.`, 'EARLY_CHECKOUT_CLOSED');
+    const done = await tx.earlyCheckout.update({ where: { id }, data: { status: decision, decidedById: a.userId, decidedAt: now, decisionComment: comment }, select: earlySelect });
+    const h = await getHours(tx), tz = h.timeZone ?? rec.timeZone, at = fmtClock(x.leaveAt, tz);
+    await audit(tx, actorOf(a), decision === 'APPROVED' ? 'attendance.checkout_approve' : 'attendance.checkout_reject', 'EarlyCheckout', { id, name: `${rec.user.name} · ${fmtDay(dayOf(rec.date))}` }, { 'Checkout time': at, ...(comment && { Comment: comment }) });
+    await notify(tx, actorOf(a), [x.attendance.userId], {
+      type: 'CHECKOUT_DECIDED', title: `Your early checkout was ${decision === 'APPROVED' ? 'approved' : 'rejected'}`,
+      body: `${decision === 'APPROVED' ? `You can punch out from ${at}` : `You can punch out from ${fmtClock(endOfDay(h, rec), tz)}, when the working hours end`}${comment ? ` · ${a.name}: ${comment}` : ''}`,
+    });
+    await tellAdmins(tx);
+    await signalAttendance(tx, [x.attendance.userId]); // their Punch Out button follows at once
+    return done;
+  });
+}
+
+// ---------- The office area ----------
+/**
+ * Where attendance may be marked: a point and a radius, set by Admin. Kept as one row in Setting (no table of its
+ * own), and left out of the settings every signed-in person receives. Until it is set, punches are not limited to a
+ * place (as before this setting existed); once set, every punch, in and out, must be within the radius.
+ */
+const OFFICE_KEY = 'attendance.office';
+export interface Office { latitude: number; longitude: number; radius: number; updatedAt: string; updatedById: string | null }
+const finite = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
+export async function getOffice(db: Tx = prisma): Promise<Office | null> {
+  const v = (await db.setting.findUnique({ where: { key: OFFICE_KEY } }))?.value as Partial<Office> | undefined;
+  if (!v || !finite(v.latitude, -90, 90) || !finite(v.longitude, -180, 180) || !finite(v.radius, L.officeRadiusMin, L.officeRadiusMax)) return null;
+  return { latitude: v.latitude!, longitude: v.longitude!, radius: v.radius!, updatedAt: String(v.updatedAt ?? ''), updatedById: typeof v.updatedById === 'string' ? v.updatedById : null };
+}
+export async function officeView(db: Tx = prisma) {
+  const o = await getOffice(db);
+  if (!o) return null;
+  const by = o.updatedById ? await db.user.findUnique({ where: { id: o.updatedById }, select: { name: true } }) : null;
+  return { latitude: o.latitude, longitude: o.longitude, radius: o.radius, updatedAt: o.updatedAt || null, updatedBy: by };
+}
+export async function setOffice(a: Auth, input: { latitude: number; longitude: number; radius: number }, now = new Date()) {
+  return transaction(async (tx) => {
+    const was = await getOffice(tx);
+    const value = { latitude: input.latitude, longitude: input.longitude, radius: input.radius, updatedAt: now.toISOString(), updatedById: a.userId };
+    await tx.setting.upsert({ where: { key: OFFICE_KEY }, create: { key: OFFICE_KEY, value }, update: { value } });
+    const moved = !was || was.latitude !== input.latitude || was.longitude !== input.longitude;
+    await audit(tx, actorOf(a), 'attendance.office', 'Setting', { name: 'Office location for attendance' }, {
+      ...(moved ? { 'Office location': was ? 'Moved' : 'Set' } : {}),
+      ...(was?.radius !== input.radius ? { 'Radius (m)': { from: was?.radius ?? null, to: input.radius } } : {}),
+    });
+    return officeView(tx);
+  });
+}
+
+/** Metres between two points on the Earth's surface (haversine; plenty accurate over an office's distances). */
+export function distanceMetres(a: { latitude: number; longitude: number }, b: { latitude: number; longitude: number }) {
+  const rad = Math.PI / 180, dLat = (b.latitude - a.latitude) * rad, dLon = (b.longitude - a.longitude) * rad;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.latitude * rad) * Math.cos(b.latitude * rad) * Math.sin(dLon / 2) ** 2;
+  return 2 * 6_371_008.8 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+/** "about 340 m", "about 1.2 km": a reading is never exact, so neither is the figure. */
+export const aboutDistance = (m: number) => (m < 1000 ? `about ${m < 100 ? Math.round(m) : Math.round(m / 10) * 10} m` : `about ${(m / 1000).toFixed(m < 10_000 ? 1 : 0)} km`);
+
+export type OfficeCheck = { inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number };
+export const checkAgainst = (o: Office, loc: { latitude: number; longitude: number; accuracy: number | null }): OfficeCheck => {
+  const distance = Math.round(distanceMetres(o, loc));
+  return { inside: distance <= o.radius, accurate: loc.accuracy !== null && loc.accuracy <= L.locationMaxAccuracy, distance, radius: o.radius, maxAccuracy: L.locationMaxAccuracy };
+};
+
+/** Refuses a punch that cannot be shown to be within the office area. Returns the distance for the audit log. */
+function requireAtOffice(o: Office, location: PunchInput['location'], error: LocationError | null) {
+  const within = `Attendance can be marked only within ${o.radius.toLocaleString('en')} m of the office.`;
+  if (!location) {
+    throw new AppError(422, 'LOCATION_REQUIRED', error === 'denied'
+      ? `Location permission is blocked. Allow location for this site, then try again. ${within}`
+      : `Your location could not be found. Turn on location (GPS), then try again. ${within}`);
+  }
+  const c = checkAgainst(o, location);
+  if (!c.accurate) {
+    throw new AppError(422, 'LOCATION_INACCURATE', location.accuracy === null
+      ? `Your device did not say how precise its location is, so it cannot show you are at the office. Turn on precise location and try again.`
+      : `Your location is only precise to ${aboutDistance(location.accuracy)}; within ${L.locationMaxAccuracy} m is needed to check you are at the office. Turn on precise location, or move near a window or outdoors, then try again.`);
+  }
+  if (!c.inside) throw new AppError(422, 'OUTSIDE_OFFICE', `You are ${aboutDistance(c.distance)} from the office. ${within}`);
+  return c.distance;
+}
+
+export interface PunchInput {
+  token: string; tz: string;
+  location: { latitude: number; longitude: number; accuracy: number | null; locatedAt: Date } | null;
+  locationError: LocationError | null;
+  userAgent?: string;
+}
+
+/** Tells Admins' open screens to reload attendance. Sent only if the punch is saved. */
+const tellAdmins = async (tx: Tx) => signalAttendance(tx, (await admins(tx)).map((x) => x.id));
+/** After Admin changes the times: employees' own open screens too. */
+const tellEveryone = async (tx: Tx) => signalAttendance(tx, [...await admins(tx), ...await tx.user.findMany({ where: { isActive: true, ...attendancePeople }, select: { id: true } })].map((x) => x.id));
+
+/** Punches in or out. The photo is stored (encrypted) first and removed again if the punch is refused. */
+export async function punch(a: Auth, kind: 'IN' | 'OUT', input: PunchInput, photo: Buffer, now = new Date()) {
+  checkToken(input.token, a.userId, kind, now);
+  checkPhoto(photo);
+  if (input.location) {
+    const age = now.getTime() - input.location.locatedAt.getTime();
+    if (age > L.locationMaxAgeSeconds * 1000 || age < -60_000) throw new AppError(422, 'LOCATION_STALE', 'The location reading is too old. Try again to get a fresh one.');
+  }
+  const office = await getOffice();
+  const fromOffice = office ? requireAtOffice(office, input.location, input.locationError) : null;
+  const stored = await storePhoto(photo);
+  const punchData = {
+    kind, ...stored, latitude: input.location?.latitude ?? null, longitude: input.location?.longitude ?? null, accuracy: input.location?.accuracy ?? null,
+    locatedAt: input.location?.locatedAt ?? null, locationError: input.location ? null : (input.locationError ?? 'unavailable'), ip: a.ip ?? null, userAgent: input.userAgent?.slice(0, 300) ?? null,
+  };
+  const where = fromOffice !== null ? `Within the office area (${aboutDistance(fromOffice)} from it)` : input.location ? 'Captured' : LOCATION_ERROR_LABEL[punchData.locationError as LocationError];
+  try {
+    const id = await transaction(async (tx) => {
+      // One punch at a time per person, so a double tap or a second device cannot slip a duplicate past the checks.
+      await lockPerson(tx, a.userId);
+      const open = await tx.attendance.findFirst({ where: { userId: a.userId, punchOutAt: null }, orderBy: { punchInAt: 'desc' }, select: { id: true, date: true, punchInAt: true, timeZone: true, earlyCheckout: { select: earlySelect } } });
+      const openNow = open && now.getTime() - open.punchInAt.getTime() <= SHIFT ? open : null;
+      if (kind === 'IN') {
+        if (openNow) throw conflict(`You are already punched in (since ${openNow.punchInAt.toISOString()}).`, 'ALREADY_PUNCHED_IN');
+        const day = dayIn(now, input.tz);
+        const last = await tx.attendance.findFirst({ where: { userId: a.userId }, orderBy: { date: 'desc' }, select: { date: true } });
+        if (last && dayOf(last.date) >= day) {
+          throw conflict(dayOf(last.date) === day ? "You have already completed today's attendance." : 'Your last attendance is dated after today. Check the time zone on your device.', 'ATTENDANCE_DONE');
+        }
+        // Shared with other punch-ins; waits only while Admin is changing the rules.
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock_shared(hashtext('attendance:rules'))`;
+        const r = await tx.attendance.create({ data: { userId: a.userId, date: asDate(day), timeZone: input.tz, punchInAt: now, ...timed(now, await timesFor(tx, asDate(day), input.tz)), punches: { create: punchData } }, select: { id: true } });
+        await audit(tx, actorOf(a), 'attendance.punch_in', 'Attendance', { id: r.id, name: `${a.name} · ${fmtDay(day)}` }, { Location: where });
+        await tellAdmins(tx);
+        return r.id;
+      }
+      if (!open) throw conflict('You have not punched in yet.', 'NOT_PUNCHED_IN');
+      if (!openNow) throw conflict(`Your punch-in on ${fmtDay(dayOf(open.date))} was more than ${L.maxShiftHours} hours ago, so it can no longer be closed. Punch in again for today.`, 'PUNCH_IN_EXPIRED');
+      const h = await getHours(tx), endsAt = endOfDay(h, openNow), early = openNow.earlyCheckout, from = punchOutFrom(endsAt, early);
+      if (now < from) {
+        const at = fmtClock(from, h.timeZone ?? openNow.timeZone);
+        throw conflict(early?.status === 'APPROVED' ? `Your early checkout is approved from ${at}. You can punch out then.`
+          : early?.status === 'PENDING' ? `Your early checkout request is waiting for Admin. Until it is approved, you can punch out from ${at}.`
+          : early ? `Your early checkout request was rejected. You can punch out from ${at}, when the working hours end.`
+          : `You can punch out from ${at}, when the working hours end. To leave earlier, request an early checkout.`, 'CHECKOUT_TOO_EARLY');
+      }
+      const done = await tx.attendance.updateMany({ where: { id: openNow.id, punchOutAt: null }, data: { punchOutAt: now } });
+      if (!done.count) throw conflict('You have already punched out.', 'ALREADY_PUNCHED_OUT');
+      await tx.attendancePunch.create({ data: { ...punchData, attendanceId: openNow.id } });
+      await audit(tx, actorOf(a), 'attendance.punch_out', 'Attendance', { id: openNow.id, name: `${a.name} · ${fmtDay(dayOf(openNow.date))}` }, { Location: where, ...(now < endsAt && { 'Early checkout': `Approved by ${early?.decidedBy?.name ?? 'Admin'}` }) });
+      await tellAdmins(tx);
+      return openNow.id;
+    });
+    return view(await prisma.attendance.findUniqueOrThrow({ where: { id }, select: recordSelect }), now);
+  } catch (e) {
+    await rm(photoPath(stored.photoKey), { force: true });
+    if (isUniqueViolation(e)) throw conflict(kind === 'IN' ? "You have already punched in today." : 'You have already punched out.', kind === 'IN' ? 'ALREADY_PUNCHED_IN' : 'ALREADY_PUNCHED_OUT');
+    throw e;
+  }
+}
+
+const approvedLeaveOn = (userId: string, day: string) => prisma.leaveRequest.findFirst({
+  where: { userId, status: 'APPROVED', startDate: { lte: asDate(day) }, endDate: { gte: asDate(day) } },
+  select: { id: true, type: true, startDate: true, endDate: true },
+});
+
+/** The person's own day: what to show and which button to offer. */
+export async function myToday(a: Auth, tz: string, now = new Date()) {
+  const day = dayIn(now, tz);
+  const open = await prisma.attendance.findFirst({ where: { userId: a.userId, punchOutAt: null, punchInAt: { gt: new Date(now.getTime() - SHIFT) } }, orderBy: { punchInAt: 'desc' }, select: recordSelect });
+  const rec = open ?? await prisma.attendance.findUnique({ where: { userId_date: { userId: a.userId, date: asDate(day) } }, select: recordSelect });
+  const leave = rec ? null : await approvedLeaveOn(a.userId, day);
+  const state: AttendanceState = rec ? stateOf(rec, now) : leave ? 'on_leave' : 'not_started';
+  const h = await getHours();
+  const endsAt = rec && state === 'working' ? endOfDay(h, rec) : null, from = endsAt && punchOutFrom(endsAt, rec!.earlyCheckout);
+  return {
+    date: day, state, record: rec ? view(rec, now) : null,
+    leave: leave && { ...leave, startDate: dayOf(leave.startDate), endDate: dayOf(leave.endDate) },
+    canPunchIn: !rec, canPunchOut: from !== null && now >= from,
+    hours: { start: h.start, end: h.end },
+    // While at work: when the working hours end, and from when punching out is allowed (earlier with an approved request).
+    checkout: endsAt && from && { endsAt, from, canRequest: now < endsAt && !rec!.earlyCheckout },
+    // Whether punches must be made at the office, and how close; the office's position itself is not sent.
+    geofence: await getOffice().then((o) => (o ? { radius: o.radius, maxAccuracy: L.locationMaxAccuracy } : null)),
+    pendingLeave: await prisma.leaveRequest.count({ where: { userId: a.userId, status: 'PENDING' } }),
+  };
+}
+
+export async function myHistory(a: Auth, q: { skip: number; take: number }, now = new Date()) {
+  const where = { userId: a.userId };
+  const [items, total] = await Promise.all([
+    prisma.attendance.findMany({ where, orderBy: { date: 'desc' }, ...q, select: recordSelect }),
+    prisma.attendance.count({ where }),
+  ]);
+  return { items: items.map((r) => view(r, now)), total };
+}
+
+/** Everyone who has a Sales or Developer role (never Admin): the people attendance is kept for. */
+export const listPeople = () => prisma.user.findMany({
+  where: attendancePeople,
+  orderBy: [{ isActive: 'desc' }, { name: 'asc' }],
+  select: { ...personSelect, createdAt: true },
+});
+/** When attendance began to cover Developers here (written once by the migration), so earlier days are not shown as missed. */
+async function developersFrom() {
+  const v = (await prisma.setting.findUnique({ where: { key: 'attendance.developersFrom' } }))?.value;
+  const d = typeof v === 'string' ? new Date(v) : null;
+  return d && !Number.isNaN(d.getTime()) ? d : null;
+}
+
+export interface Row { key: string; date: string; state: AttendanceState; user: EmployeeView; record: RecordView | null; leave: { id: string; type: LeaveType } | null }
+
+/**
+ * Admin's list for a range of days: every record, plus a "not started" or "on leave" row for each active
+ * employee with no record on a day up to today. Sorted by day (newest first), then name.
+ */
+export async function adminRows(q: { from: string; to: string; userId?: string; role?: AttendanceRoleType; status?: AttendanceState; timing?: AttendanceTiming; tz: string }, now = new Date()) {
+  const today = dayIn(now, q.tz);
+  const [records, everyone, leaves, devFrom] = await Promise.all([
+    prisma.attendance.findMany({ where: { date: { gte: asDate(q.from), lte: asDate(q.to) }, ...(q.userId && { userId: q.userId }), ...(q.role && { user: { role: { type: q.role } } }) }, select: recordSelect }),
+    listPeople(),
+    prisma.leaveRequest.findMany({ where: { status: 'APPROVED', startDate: { lte: asDate(q.to) }, endDate: { gte: asDate(q.from) }, ...(q.userId && { userId: q.userId }) }, select: { id: true, userId: true, type: true, startDate: true, endDate: true } }),
+    developersFrom(),
+  ]);
+  const people = q.role ? everyone.filter((p) => p.role.type === q.role) : everyone;
+  const since = (p: (typeof people)[number]) => dayIn(p.role.type === 'DEVELOPER' && devFrom && devFrom > p.createdAt ? devFrom : p.createdAt, q.tz);
+  const rows: Row[] = records.map((r) => ({ key: r.id, date: dayOf(r.date), state: stateOf(r, now), user: r.user, record: view(r, now), leave: null }));
+  const has = new Set(records.map((r) => `${r.user.id}:${dayOf(r.date)}`));
+  const last = q.to < today ? q.to : today;
+  for (let d = q.from; d <= last; d = addDays(d, 1)) {
+    for (const p of people) {
+      if (!p.isActive || (q.userId && p.id !== q.userId) || has.has(`${p.id}:${d}`) || since(p) > d) continue;
+      const l = leaves.find((x) => x.userId === p.id && dayOf(x.startDate) <= d && dayOf(x.endDate) >= d);
+      rows.push({ key: `${p.id}:${d}`, date: d, state: l ? 'on_leave' : 'not_started', user: { id: p.id, name: p.name, email: p.email, isActive: p.isActive, role: p.role }, record: null, leave: l ? { id: l.id, type: l.type } : null });
+    }
+  }
+  const counts = { not_started: 0, working: 0, completed: 0, incomplete: 0, on_leave: 0 } satisfies Record<AttendanceState, number>;
+  const timings = { ON_TIME: 0, LATE: 0, HALF_DAY: 0 } satisfies Record<AttendanceTiming, number>;
+  // Each filter's figures count what choosing it would show, with the other filter as it is.
+  const status = (r: Row) => !q.status || r.state === q.status, timing = (r: Row) => !q.timing || r.record?.timing === q.timing;
+  for (const r of rows) { if (timing(r)) counts[r.state]++; if (status(r) && r.record?.timing) timings[r.record.timing]++; }
+  const shown = rows.filter((r) => status(r) && timing(r)).sort((x, y) => y.date.localeCompare(x.date) || x.user.name.localeCompare(y.user.name));
+  return { rows: shown, counts, timings };
+}
+
+// ---------- Leave ----------
+const leaveSelect = {
+  id: true, type: true, startDate: true, endDate: true, days: true, reason: true, status: true, decidedAt: true, decisionComment: true, createdAt: true, updatedAt: true,
+  user: { select: personSelect }, decidedBy: { select: { id: true, name: true } },
+} as const;
+export const leaveView = <T extends { startDate: Date; endDate: Date }>(r: T) => ({ ...r, startDate: dayOf(r.startDate), endDate: dayOf(r.endDate) });
+export { leaveSelect };
+
+const admins = (tx: Tx) => tx.user.findMany({ where: { isActive: true, role: { key: ADMIN_ROLE_KEY } }, select: { id: true } });
+
+export interface LeaveInput { type: LeaveType; startDate: string; endDate: string; reason: string; tz: string }
+/** Refuses dates leave cannot have. Returns how many days they are. */
+function checkLeaveDates(input: LeaveInput, now: Date) {
+  const today = dayIn(now, input.tz);
+  const field = (k: string, m: string) => new AppError(400, 'VALIDATION', m, { [k]: m });
+  if (input.endDate < input.startDate) throw field('endDate', 'The last day must be on or after the first day');
+  if (input.startDate < addDays(today, -L.leavePastDays)) throw field('startDate', `Leave can start at most ${L.leavePastDays} days ago`);
+  if (input.endDate > addDays(today, L.leaveFutureDays)) throw field('endDate', 'Leave can be requested at most a year ahead');
+  const days = daysBetween(input.startDate, input.endDate) + 1;
+  if (days > L.leaveMaxDays) throw field('endDate', `One request can cover at most ${L.leaveMaxDays} days`);
+  return days;
+}
+/** Serialises one person's requests, so the same request sent twice cannot create two. */
+const lockLeave = (tx: Tx, userId: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`leave:${userId}`}))`;
+async function refuseOverlap(tx: Tx, userId: string, input: LeaveInput, exceptId?: string) {
+  const clash = await tx.leaveRequest.findFirst({
+    where: { userId, ...(exceptId && { id: { not: exceptId } }), status: { in: ['PENDING', 'APPROVED'] }, startDate: { lte: asDate(input.endDate) }, endDate: { gte: asDate(input.startDate) } },
+    select: { startDate: true, endDate: true, status: true },
+  });
+  if (clash) throw conflict(`You already have ${clash.status === 'PENDING' ? 'a pending' : 'approved'} leave for ${dateSpan(dayOf(clash.startDate), dayOf(clash.endDate))}, which overlaps these dates.`, 'LEAVE_OVERLAP');
+}
+const leaveText = (input: Pick<LeaveInput, 'type' | 'startDate' | 'endDate'>, days: number) => `${LEAVE_TYPE_LABEL[input.type]} · ${dateSpan(input.startDate, input.endDate)} (${days} ${days === 1 ? 'day' : 'days'})`;
+
+export async function requestLeave(a: Auth, input: LeaveInput, now = new Date()) {
+  const days = checkLeaveDates(input, now);
+  const r = await transaction(async (tx) => {
+    await lockLeave(tx, a.userId);
+    await refuseOverlap(tx, a.userId, input);
+    const created = await tx.leaveRequest.create({ data: { userId: a.userId, type: input.type, startDate: asDate(input.startDate), endDate: asDate(input.endDate), days, reason: input.reason }, select: leaveSelect });
+    await audit(tx, actorOf(a), 'leave.request', 'LeaveRequest', { id: created.id, name: `${a.name} · ${dateSpan(input.startDate, input.endDate)}` }, { Type: LEAVE_TYPE_LABEL[input.type], Days: days });
+    await notify(tx, actorOf(a), (await admins(tx)).map((x) => x.id), { type: 'LEAVE_REQUESTED', title: `Leave request from ${a.name}`, body: leaveText(input, days) });
+    return created;
+  });
+  return leaveView(r);
+}
+
+/** Changes the person's own request while nobody has decided it. A decided one stays as it was decided. */
+export async function updateLeave(a: Auth, id: string, input: LeaveInput, now = new Date()) {
+  const r = await transaction(async (tx) => {
+    await lockLeave(tx, a.userId);
+    const was = await tx.leaveRequest.findFirst({ where: { id, userId: a.userId }, select: leaveSelect });
+    if (!was) throw notFound('Leave request');
+    const decided = () => conflict('This request has already been approved or rejected, so it can no longer be changed.', 'LEAVE_ALREADY_DECIDED');
+    if (was.status !== 'PENDING') throw decided();
+    const before = leaveView(was), moved = before.startDate !== input.startDate || before.endDate !== input.endDate;
+    const fields = ([['Type', LEAVE_TYPE_LABEL[was.type], LEAVE_TYPE_LABEL[input.type]], ['First day', before.startDate, input.startDate], ['Last day', before.endDate, input.endDate]] as const).filter(([, from, to]) => from !== to);
+    if (!fields.length && was.reason === input.reason) return was;
+    // Dates left alone were checked when they were asked for; by now they may be too long ago to ask for afresh.
+    const days = moved ? checkLeaveDates(input, now) : was.days;
+    if (moved) await refuseOverlap(tx, a.userId, input, id);
+    const done = await tx.leaveRequest.updateMany({ where: { id, status: 'PENDING' }, data: { type: input.type, startDate: asDate(input.startDate), endDate: asDate(input.endDate), days, reason: input.reason } });
+    if (!done.count) throw decided();
+    await audit(tx, actorOf(a), 'leave.update', 'LeaveRequest', { id, name: `${a.name} · ${dateSpan(input.startDate, input.endDate)}` }, { ...Object.fromEntries(fields.map(([k, from, to]) => [k, { from, to }])), ...(was.reason !== input.reason && { Reason: 'Changed' }) });
+    await notify(tx, actorOf(a), (await admins(tx)).map((x) => x.id), { type: 'LEAVE_REQUESTED', title: `${a.name} changed their leave request`, body: leaveText(input, days) });
+    return tx.leaveRequest.findUniqueOrThrow({ where: { id }, select: leaveSelect });
+  });
+  return leaveView(r);
+}
+
+/** `seen` is the updatedAt Admin was looking at, so a request the employee changes meanwhile is not decided unread. */
+export async function decideLeave(a: Auth, id: string, decision: 'APPROVED' | 'REJECTED', comment: string, seen?: Date, now = new Date()) {
+  const r = await transaction(async (tx) => {
+    const owner = await tx.leaveRequest.findUnique({ where: { id }, select: { userId: true } });
+    if (!owner) throw notFound('Leave request');
+    await lockLeave(tx, owner.userId);
+    const before = await tx.leaveRequest.findUniqueOrThrow({ where: { id }, select: { userId: true, status: true, type: true, startDate: true, endDate: true, days: true, updatedAt: true, user: { select: { name: true } } } });
+    if (before.status === 'PENDING' && seen && seen.getTime() !== before.updatedAt.getTime()) throw conflict(`${before.user.name} has just changed this request. Close this and check it again before deciding.`, 'LEAVE_CHANGED');
+    const done = await tx.leaveRequest.updateMany({ where: { id, status: 'PENDING' }, data: { status: decision, decidedById: a.userId, decidedAt: now, decisionComment: comment } });
+    if (!done.count) throw conflict('This request has already been approved or rejected.', 'LEAVE_ALREADY_DECIDED');
+    const span = dateSpan(dayOf(before.startDate), dayOf(before.endDate));
+    await audit(tx, actorOf(a), decision === 'APPROVED' ? 'leave.approve' : 'leave.reject', 'LeaveRequest', { id, name: `${before.user.name} · ${span}` }, { Type: LEAVE_TYPE_LABEL[before.type], ...(comment && { Comment: comment }) });
+    await notify(tx, actorOf(a), [before.userId], {
+      type: 'LEAVE_DECIDED', title: `Your leave was ${decision === 'APPROVED' ? 'approved' : 'rejected'}`,
+      body: `${LEAVE_TYPE_LABEL[before.type]} · ${span}${comment ? ` · ${a.name}: ${comment}` : ''}`,
+    });
+    return tx.leaveRequest.findUniqueOrThrow({ where: { id }, select: leaveSelect });
+  });
+  return leaveView(r);
+}

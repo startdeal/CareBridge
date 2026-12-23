@@ -4,9 +4,10 @@ import { useQuery } from '@tanstack/react-query';
 import { Compass, Lock } from 'lucide-react';
 import type { Permission } from '@sscc/shared';
 import { Layout, NAV, opens } from './Layout.tsx';
-import { meQuery, returnTo, SessionProvider, useCan } from './session.tsx';
+import { meQuery, returnTo, SessionProvider, useCan, useMe } from './session.tsx';
 import { Empty, ErrorState } from './ui.tsx';
 import { Account, ChangePassword, Login } from './pages/Auth.tsx';
+import { Attendance } from './pages/Attendance.tsx';
 import { Audit } from './pages/Audit.tsx';
 import { CustomerPage } from './pages/Customer.tsx';
 import { Customers } from './pages/Customers.tsx';
@@ -25,13 +26,21 @@ import { UserPage, Users } from './pages/Users.tsx';
 
 function Guard({ p, children }: { p: Permission; children: ReactNode }) {
   const can = useCan();
+  const me = useMe();
   const page = NAV.find((n) => n.p === p);
-  return (page ? opens(page, can) : can(p)) ? children : <div><Empty icon={Lock} title="You don't have access to this page">Ask an administrator if you need it.</Empty></div>;
+  return (page ? opens(page, can, me) : can(p)) ? children : <div><Empty icon={Lock} title="You don't have access to this page">Ask an administrator if you need it.</Empty></div>;
 }
 function Home() {
   const can = useCan();
-  const first = NAV.find((n) => opens(n, can));
+  const me = useMe();
+  const first = NAV.find((n) => opens(n, can, me));
   return first ? <Navigate to={first.to} replace /> : <div><Empty icon={Lock} title="No access yet">Your role has no permissions. Ask an administrator to update it.</Empty></div>;
+}
+
+/** Sales Executives and Developers see their own attendance and leave, Admin everyone's; nobody else has the page. */
+function AttendanceGuard() {
+  const me = useMe();
+  return NAV.some((n) => n.to === '/attendance' && n.who?.(me)) ? <Attendance /> : <div><Empty icon={Lock} title="You don't have access to this page">Attendance is kept for Sales Executives and Developers, and managed by Admin.</Empty></div>;
 }
 
 /** Signed in at /login: on to the page that was asked for, or the start page. */
@@ -67,6 +76,7 @@ export function App() {
           <Route path="users/:id" element={g('users.view', <UserPage />)} />
           <Route path="roles" element={g('roles.manage', <Roles />)} />
           <Route path="audit" element={g('audit.view', <Audit />)} />
+          <Route path="attendance" element={<AttendanceGuard />} />
           <Route path="settings" element={g('settings.manage', <Settings />)} />
           <Route path="notifications" element={<Notifications />} />
           <Route path="account" element={<Account />} />

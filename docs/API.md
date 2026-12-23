@@ -133,7 +133,7 @@ Ticket cost estimate: `PUT /tickets/:ref/estimate` (`tickets.edit` and `services
 | `GET /audit` | `audit.view` | `q`, `entityType`, `actorId`, `from`, `to` |
 | `GET /notifications` | | `unread=1` |
 | `GET /notifications/unread-count` | | |
-| `GET /notifications/stream` | | Server-Sent Events. Sends `event: notifications` with `{ unread }` on connect and whenever your notifications or read state change (from any API server or the background worker, through Postgres `NOTIFY`); a `: ping` comment every 25 s; `retry: 5000`. Closed when your session ends. 503 `LIVE_UNAVAILABLE` if live updates are down: use the endpoints above, which the web app polls every 20 s whenever the stream is not connected |
+| `GET /notifications/stream` | | Server-Sent Events. Sends `event: notifications` with `{ unread }` on connect and whenever your notifications or read state change (from any API server or the background worker, through Postgres `NOTIFY`); to Admins also `event: attendance` with `{}` when someone punches in or out or asks to leave early, and to an employee when their early checkout is decided or the attendance times change (reload the attendance requests in use; no details are sent); a `: ping` comment every 25 s; `retry: 5000`. Closed when your session ends. 503 `LIVE_UNAVAILABLE` if live updates are down: use the endpoints above, which the web app polls every 20 s whenever the stream is not connected |
 | `PATCH /notifications/:id` | | `read` |
 | `POST /notifications/read-all` | | |
 
@@ -150,6 +150,46 @@ Figures cover only the records the person may see.
 | `POST /users/:id/reset-password` | `users.manage` | `password`. Ends that person's sessions |
 | `GET /roles` | `roles.manage` or `users.view` | |
 | `POST /roles`, `PATCH`, `DELETE /roles/:id` | `roles.manage` | `name`, `description`, `permissions` |
+
+## Attendance and leave (Sales Executives and Developers)
+
+Kept apart from tickets and leads, and never sent to SocialSell. An **Employee** here is anyone whose role has the Sales or Developer type (never Admin); they reach only their own records. **Admin** (the built-in role) reaches everyone's. Nobody else, whatever their permissions, gets anything but `403`. Times are the server's clock; the device's own times are ignored. `tz` is the browser's IANA time zone and picks which day a punch belongs to.
+
+| Endpoint | Who | Body or filters |
+|---|---|---|
+| `GET /attendance/me` | Employee | `tz`. Today: `state` (`not_started`, `working`, `completed`, `on_leave`), the record, approved leave covering today, `canPunchIn`, `canPunchOut`, `hours` (`start`, `end`), pending leave count. While working, `checkout`: `endsAt` (end of the working hours), `from` (from when punching out is allowed) and `canRequest` |
+| `POST /attendance/early-checkout` | Employee | `leaveAt` (ISO time, now or later and before the working hours end), `reason` (3 characters or more). Only while punched in and once a day: `409 EARLY_CHECKOUT_EXISTS`. Admins are notified |
+| `GET /attendance/me/history` | Employee | `page`, `pageSize`. Newest day first |
+| `POST /attendance/capture` | Employee | `kind` (`IN`, `OUT`). A signed token, valid 3 minutes, sent with the punch |
+| `POST /attendance/punch-in`, `/punch-out` | Employee | Multipart: `photo` (a JPEG from the camera, up to 2 MB, no Exif), `token`, `tz`, and either `latitude`, `longitude`, `accuracy` (metres), `locatedAt` (at most 5 minutes old) or `locationError` (`denied`, `unavailable`, `timeout`, `unsupported`). `409`: `ALREADY_PUNCHED_IN`, `ATTENDANCE_DONE` (today already completed), `NOT_PUNCHED_IN`, `PUNCH_IN_EXPIRED` (open more than 20 hours), `ALREADY_PUNCHED_OUT`. `422`: `PHOTO_REQUIRED`, `PHOTO_INVALID`, `CAPTURE_INVALID`, `CAPTURE_EXPIRED`, `LOCATION_STALE` |
+| `POST /attendance/location-check` | Employee | `latitude`, `longitude`, `accuracy`. Before the photo: `{ required: false }` when no office is set, otherwise `inside`, `accurate`, `distance` and `radius` (metres). Advice only; the punch is checked again |
+| `GET /attendance/map` | Employee, or Admin | The map provider from the server's `MAP_*` settings: `tileUrl` (null when off), `attribution`, `attributionUrl`, `linkUrl`, `maxZoom` |
+| `GET /attendance/punches/:id/photo` | Its owner, or Admin | The photo (decrypted, `no-store`). Anyone else gets `404` |
+| `GET /attendance` | Admin | `tz`, `from`, `to` (`YYYY-MM-DD`, default today, at most 93 days), `userId`, `role` (`SALES`, `DEVELOPER`), `status` (also `incomplete`: never punched out), `timing` (`ON_TIME`, `LATE`, `HALF_DAY`), `page`. Every record, plus a `not_started` or `on_leave` row for each active employee without one, up to today; `counts` per status and `timings` per punch-in result |
+| `GET /attendance/rules` | Admin | `tz`. The punch-in time rules, newest first, each `in_force`, `upcoming` or `ended`, and the `standard` times |
+| `POST /attendance/rules`, `PUT /attendance/rules/:id` | Admin | `startDate` (today or later, one rule per day), `onTimeUntil` and `lateUntil` (`HH:MM`, 24-hour, late after on time), `tz`. A rule in force keeps its start date; one that has ended can only be deleted (`409 RULE_ENDED`). Returns the list |
+| `DELETE /attendance/rules/:id` | Admin | `tz`. Returns the list |
+| `GET /attendance/office`, `PUT /attendance/office` | Admin | `latitude`, `longitude`, `radius` (whole metres, 50 to 5,000). The office area punches must be made in |
+| `GET /attendance/hours`, `PUT /attendance/hours` | Admin | `start`, `end` (`HH:MM`, 24-hour, end after start), `tz`. The working hours; `timeZone` is null while the standard ones apply |
+| `GET /attendance/early-checkouts` | Admin | Requests waiting from people at work now, earliest checkout time first |
+| `POST /attendance/early-checkouts/:id/decision` | Admin | `decision` (`APPROVED`, `REJECTED`), `comment` (required to reject). Only once: `409 EARLY_CHECKOUT_DECIDED`; not after they have left: `409 EARLY_CHECKOUT_CLOSED`. The employee is notified |
+| `GET /attendance/people` | Admin | Sales Executives and Developers, with their role, for the filters |
+| `GET /attendance/summary` | Admin | `tz`. Today's counts, pending leave requests and waiting early checkout requests |
+| `GET /leave/me` | Employee | `page`. Their own requests |
+| `POST /leave` | Employee | `type` (`CASUAL`, `SICK`, `EARNED`, `UNPAID`, `OTHER`), `startDate`, `endDate` (same day for one day; at most 60 days; from 30 days back to a year ahead), `reason`, `tz`. `409 LEAVE_OVERLAP` with their own pending or approved leave. Admins are notified |
+| `PUT /leave/:id` | Employee | The same fields as `POST /leave`, for their own pending request. `409 LEAVE_ALREADY_DECIDED` once approved or rejected. Admins are notified of a change |
+| `GET /leave` | Admin | `status`, `userId`, `role`, `page` |
+| `POST /leave/:id/decision` | Admin | `decision` (`APPROVED`, `REJECTED`), `comment` (required to reject), `seen` (optional: the `updatedAt` you were looking at; `409 LEAVE_CHANGED` if the request was edited since). Only once: `409 LEAVE_ALREADY_DECIDED`. The employee is notified |
+
+**Punch-in times.** The rule in force on a day is the one with the latest start date up to that day; with none, the standard times apply (on time until 09:05, late until 09:30, half day after that). Whole minutes count, so 09:05:59 is on time. The server works out the result at punch-in, on the clock of the time zone Admin set the rule in (with no rule, the one sent with the punch), and stores it on the record as `timing`, `onTimeUntil` and `lateUntil`. Adding, editing or deleting a rule works out the records of today and later again; earlier ones keep their result. Records from before time rules existed have `null`. The result is a label: it changes neither the time worked nor leave.
+
+**Working hours.** 09:00 to 18:00 until Admin saves others. Punching out is allowed from the end time, on the day of the punch-in; before it the server refuses with `409 CHECKOUT_TOO_EARLY`, unless Admin approved that day's early checkout request, which allows it from the time asked for. The hours are read on the clock of the time zone Admin saved them in (the standard ones: the zone sent with the punch-in). A new end time applies at once to everyone still punched in, never to finished days. An early checkout changes neither the punch-in result nor the time worked. Records carry the request as `earlyCheckout`: `reason`, `leaveAt`, `status`, `decidedBy`, `decidedAt`, `decisionComment`. A request nobody decided before the person left stays `PENDING` and can no longer be decided.
+
+**Office area.** Until Admin sets an office location, punches are not limited to a place, and a punch without a location is accepted and flagged. Once it is set, every punch, in and out, needs a location reading at most 100 m imprecise and within the radius, measured by the server. Otherwise it is refused with `422`: `LOCATION_REQUIRED` (no reading: permission blocked or location off), `LOCATION_INACCURATE` or `OUTSIDE_OFFICE`. The message gives the radius and the approximate distance. `GET /attendance/me` then includes `geofence: { radius, maxAccuracy }`. The office's position is sent only to Admin; it is not among the settings every signed-in person receives. Days already recorded are not changed.
+
+**Maps.** CareBridge requests no maps itself and uses no geocoding (address search). Admin's office screen shows map images loaded by the browser straight from the provider in `MAP_TILE_URL` (OpenStreetMap by default): only the images in view, each once (then from the browser cache), with the site as Referer, and with the provider's attribution. Another provider is a change to `server/.env` (see `.env.example`); the Content Security Policy allows that provider's images automatically. `MAP_TILE_URL=none` turns map images off.
+
+Each punch and leave action is in the audit log, which says whether a location was captured (with a set office, how far from it), but never where.
 
 ## Settings (`settings.manage`)
 

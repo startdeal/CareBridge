@@ -7,6 +7,7 @@ import { Bars } from '../components/charts.tsx';
 import { Timeline } from '../components/Timeline.tsx';
 import { useCan, useMe } from '../session.tsx';
 import { Ago, cx, DueBadge, Empty, fmtDate, fmtHours, LeadBadge, Load, Loading, P_COLOR, PageHeader, PriorityBadge, StatusBadge, Views } from '../ui.tsx';
+import { AttendanceSummary } from './Attendance.tsx';
 import { FollowUp } from './Leads.tsx';
 
 export interface Data {
@@ -260,6 +261,7 @@ export function Dashboard() {
         {d.tickets && <Stages t={d.tickets} />}
         {d.proposals && <ProposalCards p={d.proposals} />}
         {d.leads && d.leads.all && <LeadSection l={d.leads} />}
+        {me.isAdmin && <AttendanceSummary />}
         <div className="grid items-start gap-x-14 gap-y-10 xl:grid-cols-[minmax(0,1fr)_320px]">
           <div className="min-w-0 space-y-10">
             {d.tickets && (queues.data ? <Pending q={queues.data} /> : !queues.error && <Loading rows={5} />)}

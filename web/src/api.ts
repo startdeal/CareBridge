@@ -1,5 +1,5 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery } from '@tanstack/react-query';
-import type { AppSettings, CustomerStatus, Permission, Priority, ProposalStatus, TicketCategory, TicketStatus, FollowUpKind, LeadKind, LeadSource, LeadStage, RoleType, TicketSla } from '@sscc/shared';
+import type { AttendanceState, AttendanceTiming, LeaveStatus, LeaveType, LocationError, AppSettings, CustomerStatus, Permission, Priority, ProposalStatus, TicketCategory, TicketStatus, FollowUpKind, LeadKind, LeadSource, LeadStage, RoleType, TicketSla } from '@sscc/shared';
 import { toast } from './ui.tsx';
 
 export class ApiError extends Error {
@@ -164,3 +164,33 @@ export interface PaymentRow extends PaymentInfo {
   proposal: { id: string; number: string; title: string; status: ProposalStatus; deleted: boolean; customer: Person } | null;
   fee: { id: string; number: string; name: string; status: 'OPEN' | 'CANCELLED' } | null;
 }
+
+// ---------- Attendance and leave ----------
+export interface Punch { id: string; kind: 'IN' | 'OUT'; latitude: number | null; longitude: number | null; accuracy: number | null; locatedAt: string | null; locationError: LocationError | null; createdAt: string; photoUrl: string }
+/** A request to punch out before the working hours end; one for each day. */
+export interface EarlyCheckout { id: string; leaveAt: string; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; decidedBy: Person | null }
+export interface EarlyCheckoutRequest extends EarlyCheckout { date: string; punchInAt: string; user: Pick<Employee, 'id' | 'name' | 'role'> }
+/** Working hours (Admin only). timeZone is null while the standard ones apply. */
+export interface WorkingHours { hours: { start: string; end: string; timeZone: string | null }; standard: { start: string; end: string } }
+/** Someone attendance is kept for, with their role. */
+export interface Employee extends Person { email: string; isActive: boolean; role: { name: string; type: RoleType } }
+export interface AttendanceRecord {
+  id: string; date: string; timeZone: string; punchInAt: string; punchOutAt: string | null; state: AttendanceState; workedMinutes: number | null;
+  /** Every punch has its photo; verified when every punch also has its location. */
+  verification: 'verified' | 'location_missing';
+  /** Against the time rule of that day, and that rule's times ("09:05"); null for days before time rules existed. */
+  timing: AttendanceTiming | null; onTimeUntil: string | null; lateUntil: string | null;
+  earlyCheckout: EarlyCheckout | null;
+  user: Employee; punches: Punch[];
+}
+export interface MyDay { date: string; state: AttendanceState; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; startDate: string; endDate: string } | null; canPunchIn: boolean; canPunchOut: boolean; hours: { start: string; end: string }; checkout: { endsAt: string; from: string; canRequest: boolean } | null; pendingLeave: number; geofence: { radius: number; maxAccuracy: number } | null }
+/** Punch-in times (Admin only). "HH:MM", in the rule's time zone; newest start first. */
+export interface AttendanceRule { id: string; startDate: string; onTimeUntil: string; lateUntil: string; timeZone: string; state: 'in_force' | 'upcoming' | 'ended' }
+export interface AttendanceRules { rules: AttendanceRule[]; standard: { onTimeUntil: string; lateUntil: string } }
+/** The office area punches must be made in (Admin only). */
+export interface OfficeSettings { office: { latitude: number; longitude: number; radius: number; updatedAt: string | null; updatedBy: { name: string } | null } | null; limits: { radiusMin: number; radiusMax: number; maxAccuracy: number } }
+/** Whether a location reading would be accepted at the office; the office's own position is not sent. */
+export type LocationCheck = { required: false } | { required: true; inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number };
+export interface AttendanceRow { key: string; date: string; state: AttendanceState; user: Employee; record: AttendanceRecord | null; leave: { id: string; type: LeaveType } | null }
+export interface LeaveRequest { id: string; type: LeaveType; startDate: string; endDate: string; days: number; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; updatedAt: string; user: Employee; decidedBy: Person | null }
+export interface AttendanceSummary { date: string; people: number; working: number; completed: number; not_started: number; on_leave: number; incomplete: number; pendingLeave: number; pendingCheckouts: number }

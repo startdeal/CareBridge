@@ -9,6 +9,7 @@ import { timeZone } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
 import { Ago, Empty, LeadBadge, Load, money, PageHeader, PriorityBadge, StatusBadge, sums } from '../ui.tsx';
 import { Cards, Dashboard, Heading, LeadSection, Lines, SalesTable, type Data, type LineTicket } from './Dashboard.tsx';
+import { TodayCard } from './Attendance.tsx';
 import { FollowUp } from './Leads.tsx';
 import { MyTargets, reached, type SalesTarget } from './SalesPerformance.tsx';
 
@@ -56,6 +57,7 @@ function DeveloperDashboard() {
       return (
         <div className="space-y-9">
           <PageHeader title={hello(me.name)} sub={<>Developer dashboard · {c.open ? <><Link className="link" to={mine('&open=1')}>{plural(c.open, 'open ticket')}</Link> assigned to you{c.needsReply ? <>, {plural(c.needsReply, 'waiting', 'waiting')} for your reply</> : ''}.</> : 'Nothing open is assigned to you.'}</>} />
+          {!me.isAdmin && <TodayCard compact />}
           <section aria-label="My tickets" className="space-y-4">
             <Heading to={mine('&open=1')} more="My open tickets">My tickets</Heading>
             <Cards cards={[
@@ -115,6 +117,7 @@ function SalesDashboard() {
         <div className="space-y-9">
           <PageHeader title={hello(me.name)} sub={<>Sales dashboard · <Link className="link" to="/leads?stage=open">{plural(l.open, 'open lead')}</Link>{l.followUpsDue ? <>, <Link className="link !text-urgent-text" to="/leads?followUp=due&sort=nextFollowUpAt&dir=asc">{plural(l.followUpsDue, 'follow-up')} due</Link></> : ''}.</>}
             actions={<Link className="btn btn-primary" to="/leads"><Target size={16} />Go to leads</Link>} />
+          {!me.isAdmin && <TodayCard compact />}
           <LeadSection l={l} />
           <section aria-label="My targets"><Heading to="/leads/performance" more="Full report">My targets this month</Heading><MyTargets month={m.month} from={m.from} to={m.to} {...m.mine} /></section>
           <section aria-label="Sales performance" className="space-y-4">

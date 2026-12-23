@@ -26,6 +26,8 @@ export async function getSettings(db: Tx = prisma): Promise<AppSettings> {
     else await db.setting.createMany({ data: [{ key: 'sla', value }], skipDuplicates: true });
     rows = await db.setting.findMany();
   }
-  const stored = Object.fromEntries(rows.map((r) => [r.key, r.value]));
+  // Attendance settings (the office location) are read only through the attendance service, for Admin and the
+  // punch check; they are not part of the settings every signed-in person receives.
+  const stored = Object.fromEntries(rows.filter((r) => !r.key.startsWith('attendance.')).map((r) => [r.key, r.value]));
   return { ...DEFAULT_SETTINGS, ...stored, sla: slaFrom(stored.sla) } as AppSettings;
 }

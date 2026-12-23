@@ -152,6 +152,10 @@ model User {
   convertedLeads          Lead[]                   @relation("leadConverter")
   leadActivities          LeadActivity[]
   salesTargets            SalesTarget[]
+  attendance              Attendance[]
+  leaveRequests           LeaveRequest[]           @relation("leaveRequester")
+  leaveDecisions          LeaveRequest[]           @relation("leaveDecider")
+  earlyCheckoutsDecided   EarlyCheckout[]
 
   @@index([roleId])
 }
@@ -958,4 +962,135 @@ model WorkerHeartbeat {
   lastSeenAt DateTime @default(now())
   processed  Int      @default(0)
   failed     Int      @default(0)
+}
+
+// ---------- Attendance and leave (Sales Executives) ----------
+
+/// Punch in, or punch out.
+enum PunchKind {
+  IN
+  OUT
+}
+
+enum LeaveType {
+  CASUAL
+  SICK
+  EARNED
+  UNPAID
+  OTHER
+}
+
+enum LeaveStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+/// One working day of a Sales Executive. Punch times are the server's clock, never the device's.
+model Attendance {
+  id            String            @id @default(uuid())
+  userId        String
+  /// The working day, in the time zone the person punched in from.
+  date          DateTime          @db.Date
+  timeZone      String
+  punchInAt     DateTime
+  punchOutAt    DateTime?
+  /// How the punch-in compares with the time rule, and that rule's times ("09:05"), kept with the day so a later
+  /// change to the rules leaves it alone. Null for days recorded before time rules existed.
+  timing        AttendanceTiming?
+  onTimeUntil   String?
+  lateUntil     String?
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+  user          User              @relation(fields: [userId], references: [id])
+  punches       AttendancePunch[]
+  earlyCheckout EarlyCheckout?
+
+  @@unique([userId, date])
+  @@index([date])
+}
+
+enum AttendanceTiming {
+  ON_TIME
+  LATE
+  HALF_DAY
+}
+
+/// Punch-in times set by Admin. The rule in force on a day is the one with the latest startDate up to that day.
+model AttendanceRule {
+  id          String   @id @default(uuid())
+  startDate   DateTime @unique @db.Date
+  /// "HH:MM", 24-hour, in timeZone. Punching in by this minute is on time.
+  onTimeUntil String
+  /// After onTimeUntil and by this minute is late; later is a half day.
+  lateUntil   String
+  timeZone    String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+}
+
+/// A request to punch out before the working hours end. One for each day; Admin approves or rejects it.
+model EarlyCheckout {
+  id              String      @id @default(uuid())
+  attendanceId    String      @unique
+  /// The checkout time asked for. Once approved, punching out is allowed from then.
+  leaveAt         DateTime
+  reason          String
+  status          LeaveStatus @default(PENDING)
+  decidedById     String?
+  decidedAt       DateTime?
+  decisionComment String      @default("")
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  attendance      Attendance  @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
+  decidedBy       User?       @relation(fields: [decidedById], references: [id])
+
+  @@index([status])
+}
+
+/// What was captured at a punch: a live camera photo (encrypted on disk) and, if the device allowed it, the location.
+model AttendancePunch {
+  id            String     @id @default(uuid())
+  attendanceId  String
+  kind          PunchKind
+  /// File name in the upload folder; the content is encrypted with ENCRYPTION_KEY.
+  photoKey      String     @unique
+  photoSize     Int
+  photoSha256   String
+  latitude      Float?
+  longitude     Float?
+  /// Metres, as reported by the device.
+  accuracy      Float?
+  /// When the device took the location reading.
+  locatedAt     DateTime?
+  /// Why there is no location: denied, unavailable, timeout or unsupported.
+  locationError String?
+  ip            String?
+  userAgent     String?
+  createdAt     DateTime   @default(now())
+  attendance    Attendance @relation(fields: [attendanceId], references: [id], onDelete: Cascade)
+
+  @@unique([attendanceId, kind])
+}
+
+/// A leave request: whole days from startDate to endDate, both included.
+model LeaveRequest {
+  id              String      @id @default(uuid())
+  userId          String
+  type            LeaveType
+  startDate       DateTime    @db.Date
+  endDate         DateTime    @db.Date
+  days            Int
+  reason          String
+  status          LeaveStatus @default(PENDING)
+  decidedById     String?
+  decidedAt       DateTime?
+  decisionComment String      @default("")
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  user            User        @relation("leaveRequester", fields: [userId], references: [id])
+  decidedBy       User?       @relation("leaveDecider", fields: [decidedById], references: [id])
+
+  @@index([userId, startDate])
+  @@index([status, startDate])
 }

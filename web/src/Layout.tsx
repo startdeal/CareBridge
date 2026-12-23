@@ -1,29 +1,33 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
-import { Bell, Blocks, ChartNoAxesColumn, FileClock, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, Moon, Plus, Search, Settings, Sun, Target, UserCog, Users, X, type LucideIcon } from 'lucide-react';
-import type { Permission } from '@sscc/shared';
-import { api, queryClient, useAction, useGet, type Notice, type Page } from './api.ts';
+import { Bell, Blocks, CalendarCheck, ChartNoAxesColumn, FileClock, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, Moon, Plus, Search, Settings, Sun, Target, UserCog, Users, X, type LucideIcon } from 'lucide-react';
+import { isAttendanceRole, type Permission } from '@sscc/shared';
+import { api, queryClient, useAction, useGet, type Me, type Notice, type Page } from './api.ts';
 import { NoticeList } from './pages/Notifications.tsx';
 import { useCan, useMe, useSignOut } from './session.tsx';
 import { Avatar, Button, cx, Load } from './ui.tsx';
 import { useLive, useNotificationStream } from './live.ts';
 
-interface NavItem { to: string; label: string; icon: LucideIcon; p: Permission; /** Also needs one of these, or the page would have nothing on it. */ any?: Permission[]; admin?: boolean }
+interface NavItem { to: string; label: string; icon: LucideIcon; p?: Permission; /** Instead of a permission: who the page is for. */ who?: (me: Me) => boolean; /** Also needs one of these, or the page would have nothing on it. */ any?: Permission[]; admin?: boolean }
 export const NAV: NavItem[] = [
   { to: '/dashboard', label: 'Dashboard', icon: LayoutDashboard, p: 'dashboard.view' },
   { to: '/tickets', label: 'Tickets', icon: Inbox, p: 'tickets.view' },
   { to: '/customers', label: 'Customers', icon: Users, p: 'customers.view' },
   { to: '/leads', label: 'Leads', icon: Target, p: 'leads.view' },
   { to: '/services', label: 'Services', icon: Blocks, p: 'services.view' },
+  { to: '/attendance', label: 'Attendance', icon: CalendarCheck, who: (me) => keepsAttendance(me) },
   { to: '/reports', label: 'Reports', icon: ChartNoAxesColumn, p: 'reports.view', any: ['tickets.view', 'customers.view'] },
   { to: '/users', label: 'Team', icon: UserCog, p: 'users.view', admin: true },
+  { to: '/attendance', label: 'Attendance', icon: CalendarCheck, who: (me) => me.isAdmin, admin: true },
   { to: '/roles', label: 'Roles', icon: KeyRound, p: 'roles.manage', admin: true },
   { to: '/audit', label: 'Audit log', icon: FileClock, p: 'audit.view', admin: true },
   { to: '/settings', label: 'Settings', icon: Settings, p: 'settings.manage', admin: true },
 ];
 
 /** The pages this person has. Routes and the start page use the same list as the menu. */
-export const opens = (n: NavItem, can: (p: Permission) => boolean) => can(n.p) && (!n.any || n.any.some(can));
+export const opens = (n: NavItem, can: (p: Permission) => boolean, me: Me) => (n.who ? n.who(me) : !!n.p && can(n.p)) && (!n.any || n.any.some(can));
+/** Attendance and leave are kept for people with a Sales or Developer role; Admin manages everyone's. The server checks the same. */
+export const keepsAttendance = (me: Me) => !me.isAdmin && isAttendanceRole(me.roleType);
 
 /** The wordmark takes the colour of the text around it. */
 export const Logo = ({ className }: { className?: string }) => (
@@ -127,7 +131,7 @@ export function Layout() {
   const { pathname } = useLocation();
   const queues = useGet<{ open: number }>(can('tickets.view') ? '/tickets/queues' : null, { poll: 30_000 }).data;
   useEffect(() => { window.scrollTo(0, 0); setMenu(false); }, [pathname]);
-  const items = NAV.filter((n) => opens(n, can));
+  const items = NAV.filter((n) => opens(n, can, me));
   const main = items.filter((n) => !n.admin), admin = items.filter((n) => n.admin);
   const newTicket = can('tickets.create') && can('customers.view'); // a ticket is raised for a customer
   // These pages have their own "New ticket" button.

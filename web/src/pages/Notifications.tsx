@@ -14,6 +14,8 @@ const target = (n: Notice, can: (p: Permission) => boolean) =>
     : n.ticket && can('tickets.view') ? `/tickets/${n.ticket.number}`
       : n.type === 'TICKETS_BULK_ASSIGNED' && can('tickets.view') ? '/tickets?open=1&assignee=me'
       : n.type === 'LEADS_BULK_ASSIGNED' && can('leads.view') ? '/leads?owner=me'
+        : n.type === 'LEAVE_REQUESTED' || n.type === 'LEAVE_DECIDED' ? '/attendance?tab=leave'
+        : n.type === 'CHECKOUT_REQUESTED' ? '/attendance?tab=rules' : n.type === 'CHECKOUT_DECIDED' ? '/attendance'
         : n.proposal && can('services.view') ? `/services?proposal=${n.proposal.id}`
           : n.customer && can('customers.view') ? `/customers/${n.customer.id}` : null;
 
