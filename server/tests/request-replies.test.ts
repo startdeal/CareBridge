@@ -78,6 +78,7 @@ describe('ticket.reply.created', () => {
     // Staff see it in the conversation through the API.
     const shown = (await admin.get(`/tickets/${(await ticketOf(acme, 'REQ-2')).number}`)).body;
     expect(shown.replies.map((x: { body: string }) => x.body)).toContain(r.body);
+    expect(shown.replies.map((x: { recordedBy: unknown }) => x.recordedBy)).toEqual([null]); // the customer's own
     expect((await prisma.activity.findFirst({ where: { ticketId: r.ticketId, type: 'CUSTOMER_REPLIED' } }))?.actorType).toBe('CUSTOMER');
   });
 

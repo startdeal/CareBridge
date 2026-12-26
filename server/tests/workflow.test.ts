@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { PRIORITIES, TICKET_STATUSES } from '@sscc/shared';
+import { transaction } from '../src/lib/prisma.ts';
+import { addReply } from '../src/services/tickets.ts';
 import { Client, makeRole, makeUser, prisma, reset, signIn } from './helpers.ts';
 
 let admin: Client, manager: Client, other: Client;
@@ -146,6 +148,60 @@ describe('tickets', () => {
   });
 });
 
+describe('customer messages recorded by staff', () => {
+  type R = { id: string; body: string; authorType: string; authorName: string; createdAt: string; delivery: string | null; recordedBy: { id: string | null; name: string } | null };
+  const log = async (c: Client, id: string, body: string) => { const r = await c.post(`/tickets/${id}/replies`, { body, fromCustomer: true }); expect(r.status, r.text).toBe(201); return r.body.id as string; };
+  const open = async (c: Client, id: string) => (await c.get(`/tickets/${id}`)).body as { status: string; reopenCount: number; replies: R[]; activity: { summary: string }[] };
+
+  it('name who recorded them, apart from staff replies, and keep their time', async () => {
+    const t = await newTicket(admin, { assigneeId: U.manager.id });
+    const start = Date.now();
+    await manager.post(`/tickets/${t.id}/replies`, { body: 'Hello' });
+    await log(manager, t.id, 'They called');
+    await log(admin, t.id, 'They called again');
+    const d = await open(manager, t.id);
+    expect(d.replies.map((r) => [r.body, r.authorType, r.authorName, r.recordedBy, r.body === 'Hello' ? 'any' : r.delivery])).toEqual([
+      ['Hello', 'USER', 'Max Manager', null, 'any'],
+      ['They called', 'CUSTOMER', 'Acme Owner', { id: U.manager.id, name: 'Max Manager' }, null],
+      ['They called again', 'CUSTOMER', 'Acme Owner', { id: U.admin.id, name: 'Ada Admin' }, null],
+    ]);
+    for (const r of d.replies) expect(Date.parse(r.createdAt)).toBeGreaterThanOrEqual(start - 1000);
+    expect(d.status).toBe('ASSIGNED'); // nothing to resume or reopen
+    expect(d.activity.map((a) => a.summary)).toContain(`Customer message on ${t.number} recorded by Max Manager`);
+    expect((await prisma.notification.findMany({ where: { ticketId: t.id, type: 'CUSTOMER_REPLIED' } })).map((n) => [n.userId, n.title])).toEqual([[U.manager.id, 'Ada Admin recorded a customer message']]);
+  });
+
+  it('are recognised when recorded before the name was kept with them, without changing them', async () => {
+    const t = await newTicket(admin, { assigneeId: U.manager.id });
+    const mine = await log(manager, t.id, 'Old one'), hers = await log(admin, t.id, 'Old two');
+    // As older versions stored them. And one the customer sent through the older API, which gives no message ID.
+    await prisma.ticketReply.updateMany({ where: { ticketId: t.id }, data: { authorId: null } });
+    await transaction((tx) => addReply(tx, { type: 'CUSTOMER', id: null, name: 'Acme Owner' }, t.id, { body: 'Really mine', fromCustomer: true }));
+    const stored = () => prisma.ticketReply.findMany({ where: { ticketId: t.id }, orderBy: { createdAt: 'asc' } }), was = await stored();
+    const d = await open(admin, t.id);
+    expect(d.replies.map((r) => [r.body, r.recordedBy?.name ?? null])).toEqual([['Old one', 'Max Manager'], ['Old two', 'Ada Admin'], ['Really mine', null]]);
+    expect(d.replies.slice(0, 2).map((r) => r.id)).toEqual([mine, hers]);
+    expect(await stored()).toEqual(was);
+    // Without a record of who entered it, nothing is claimed.
+    await prisma.auditLog.deleteMany({ where: { entityId: t.id, action: 'ticket.customer_reply' } });
+    expect((await open(admin, t.id)).replies.map((r) => r.recordedBy)).toEqual([null, null, null]);
+  });
+
+  it('reopen a completed ticket and tell the others; a staff reply does not', async () => {
+    const t = await newTicket(admin, { assigneeId: U.manager.id });
+    await manager.put(`/tickets/${t.id}/status`, { status: 'IN_PROGRESS' });
+    await manager.put(`/tickets/${t.id}/status`, { status: 'COMPLETED', resolution: 'Done' });
+    await manager.post(`/tickets/${t.id}/replies`, { body: 'Anything else?' });
+    expect((await open(admin, t.id)).status).toBe('COMPLETED');
+    await prisma.notification.deleteMany({ where: { ticketId: t.id } });
+    await log(manager, t.id, 'Still broken');
+    expect(await open(admin, t.id)).toMatchObject({ status: 'REOPENED', reopenCount: 1 });
+    expect((await prisma.notification.findMany({ where: { ticketId: t.id } })).map((n) => [n.userId, n.title])).toEqual([[U.admin.id, 'Ticket reopened']]);
+    await admin.put(`/tickets/${t.id}/status`, { status: 'CLOSED', resolution: 'Done' });
+    expect((await manager.post(`/tickets/${t.id}/replies`, { body: 'x', fromCustomer: true })).body.error.code).toBe('TICKET_CLOSED');
+  });
+});
+
 describe('internal notes and files', () => {
   it('shows notes only to people with the permission', async () => {
     const t = await newTicket(admin);
@@ -255,15 +311,17 @@ describe('notifications', () => {
     await admin.post(`/tickets/${t.id}/reopen`);
     await admin.put(`/tickets/${t.id}/assignee`, { assigneeId: U.other.id });
     const types = async (id: string) => new Set((await prisma.notification.findMany({ where: { userId: id } })).map((n) => n.type));
-    expect(await types(U.manager.id)).toEqual(new Set(['TICKET_ASSIGNED', 'PRIORITY_CHANGED', 'STATUS_CHANGED', 'TICKET_REASSIGNED']));
+    expect(await types(U.manager.id)).toEqual(new Set(['TICKET_ASSIGNED', 'PRIORITY_CHANGED', 'STATUS_CHANGED'])); // not that it went to someone else: they can no longer open it
     expect(await types(U.admin.id)).toEqual(new Set(['MANAGER_REPLIED', 'STATUS_CHANGED', 'TICKET_COMPLETED']));
     expect(await types(U.other.id)).toEqual(new Set(['TICKET_REASSIGNED']));
   });
   it('can be read, unread and counted, but only your own', async () => {
     const l = (await manager.get('/notifications')).body;
     const n = l.items[0];
-    expect(n.ticket.number).toMatch(/^SS-/);
-    expect(n.customer.id).toBe(customerId);
+    expect(n.ticket).toBeNull(); // it is Olga's now
+    const hers = (await other.get('/notifications')).body.items[0];
+    expect(hers.ticket.number).toMatch(/^SS-/);
+    expect(hers.customer.id).toBe(customerId);
     await other.patch(`/notifications/${n.id}`, { read: true });
     expect((await manager.get('/notifications/unread-count')).body.count).toBe(l.total);
     await manager.patch(`/notifications/${n.id}`, { read: true });

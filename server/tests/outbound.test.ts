@@ -118,6 +118,58 @@ describe('what is sent', () => {
     expect((await deliveries()).every((d) => d.status === 'DELIVERED' && d.attempts === 1 && d.responseStatus === 200)).toBe(true);
   });
 
+  it('says what became of each staff reply: queued, delivered, given up on, or only saved here', async () => {
+    const reply = async (id: string, o: object = {}) => { const r = await admin.post(`/tickets/${id}/replies`, { body: 'On it', ...o }); expect(r.status, r.text).toBe(201); return r.body as { id: string; delivery: string | null }; };
+    const shown = async (id: string) => (await admin.get(`/tickets/${id}`)).body as { replies: { id: string; delivery: string | null }[]; activity: { type: string; summary: string }[] };
+    const states = async (id: string) => (await shown(id)).replies.map((r) => r.delivery);
+
+    // From SocialSell: queued, then delivered. A customer's message logged by staff goes nowhere, so nothing is claimed for it.
+    const t = await ticketFrom(acme, 'A-110');
+    expect((await reply(t.id)).delivery).toBe('QUEUED');
+    expect((await reply(t.id, { fromCustomer: true })).delivery).toBeNull();
+    expect(await states(t.id)).toEqual(['QUEUED', null]);
+    await deliver();
+    expect(await states(t.id)).toEqual(['DELIVERED', null]);
+    expect(acmeIn.got.filter((g) => g.body.type === 'ticket.reply.created')).toHaveLength(1);
+    expect((await shown(t.id)).activity.find((a) => a.type === 'MANAGER_REPLIED')!.summary).toBe(`Reply queued for SocialSell on ${t.number}`);
+    // Refused: still queued while it is retried, then given up on. Each reply has its own state.
+    acmeIn.respond = (_q, s) => { s.writeHead(500); s.end(); };
+    const second = await reply(t.id);
+    await deliver();
+    expect(await states(t.id)).toEqual(['DELIVERED', null, 'QUEUED']);
+    await prisma.webhookDelivery.updateMany({ where: { status: 'PENDING', event: { ticketId: t.id } }, data: { status: 'FAILED' } });
+    expect((await shown(t.id)).replies.find((r) => r.id === second.id)!.delivery).toBe('FAILED');
+
+    // No update address: nothing is queued, and nothing says it was.
+    await setUrl(acme, null);
+    try { expect((await reply(t.id)).delivery).toBe('NOT_SENT'); } finally { await setUrl(acme, acmeIn.url); }
+    expect(await states(t.id)).toEqual(['DELIVERED', null, 'FAILED', 'NOT_SENT']);
+
+    // A manual ticket: saved only, even where an older webhook is told of it, since SocialSell does not know this customer.
+    const older = await receiver();
+    try {
+      expect((await admin.post('/settings/webhooks', { name: 'Older', url: older.url, events: ['ticket.reply_added'] })).status).toBe(201);
+      const make = async (socialSellAccountId: string | null) => {
+        const c = await prisma.customer.create({ data: { name: 'Walk In', company: '', email: `walk${++n}@in.test`, socialSellAccountId } });
+        const m = await admin.post('/tickets', { customerId: c.id, subject: 'Phone call', description: 'Called us', category: 'SUPPORT', priority: 'NORMAL' });
+        expect(m.status, m.text).toBe(201);
+        return m.body.id as string;
+      };
+      const manual = await make(null);
+      expect((await reply(manual)).delivery).toBe('NOT_SENT');
+      expect((await reply(manual, { fromCustomer: true })).delivery).toBeNull();
+      const d = await shown(manual);
+      expect(d.replies.map((r) => r.delivery)).toEqual(['NOT_SENT', null]);
+      expect(d.activity.find((a) => a.type === 'MANAGER_REPLIED')!.summary).toMatch(/^Reply saved on .+; the customer was not notified$/);
+      expect(JSON.stringify(d.activity)).not.toMatch(/reply sent/i);
+      // One linked to an older SocialSell account does reach it that way.
+      expect((await reply(await make('old-account-1'))).delivery).toBe('QUEUED');
+    } finally {
+      await prisma.webhookEndpoint.deleteMany();
+      await older.close();
+    }
+  });
+
   it('sends nothing for internal notes, priority, new tickets or the customer’s own replies', async () => {
     const t = await ticketFrom(acme, 'A-101');
     await admin.post(`/tickets/${t.id}/notes`, { body: 'Internal: customer is on the old plan' });

@@ -19,7 +19,7 @@ export interface Auth {
 export interface Actor { type: 'USER' | 'CUSTOMER' | 'SYSTEM'; id: string | null; name: string; ip?: string }
 
 export const actorOf = (a: Auth): Actor => ({ type: 'USER', id: a.userId, name: a.name, ip: a.ip });
-export const can = (a: Auth, p: Permission) => a.permissions.has(p);
+export const can = (a: Pick<Auth, 'permissions'>, p: Permission) => a.permissions.has(p);
 export function need(a: Auth, ...perms: Permission[]) { for (const p of perms) if (!can(a, p)) throw forbidden(); }
 
 declare global { namespace Express { interface Request { auth: Auth } } }

@@ -50,6 +50,24 @@ export async function queueForInstallation(tx: Tx, type: OutboundEventType, tick
   }
 }
 
+/** Where a staff reply got to: waiting to be sent to SocialSell, received by it, given up on, or never sent because nothing could receive it. */
+export type ReplyDelivery = 'QUEUED' | 'DELIVERED' | 'FAILED' | 'NOT_SENT';
+/**
+ * What became of each staff reply on a ticket, read from the deliveries queued for it. An older webhook endpoint also
+ * receives replies for customers it does not know (added in CareBridge itself); that reaches nobody, so it is not counted.
+ */
+export async function replyDeliveries(db: Tx, ticketId: string): Promise<(replyId: string) => ReplyDelivery> {
+  const rows = await db.$queryRaw<{ id: string; status: 'PENDING' | 'DELIVERED' | 'FAILED' }[]>`
+    SELECT e."payload"->'reply'->>'id' AS "id", d."status"::text AS "status"
+    FROM "OutboundEvent" e JOIN "WebhookDelivery" d ON d."eventId" = e."id" JOIN "Customer" c ON c."id" = e."customerId"
+    WHERE e."ticketId" = ${ticketId} AND e."type" IN ('ticket.reply.created', 'ticket.reply_added')
+      AND (d."installationId" IS NOT NULL OR c."socialSellAccountId" IS NOT NULL)`;
+  return (replyId) => {
+    const got = new Set(rows.filter((r) => r.id === replyId).map((r) => r.status));
+    return got.has('DELIVERED') ? 'DELIVERED' : got.has('PENDING') ? 'QUEUED' : got.has('FAILED') ? 'FAILED' : 'NOT_SENT';
+  };
+}
+
 /**
  * Sends the corrected resolution of a finished ticket: `ticket.closed` again, with the time it was finished.
  * SocialSell replaces the resolution it shows; the ticket's status does not change there.

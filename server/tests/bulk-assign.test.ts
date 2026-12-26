@@ -77,9 +77,9 @@ describe('bulk assignment by an Admin', () => {
     expect([await assigneeOf(a.id), await assigneeOf(b.id)]).toEqual([mia.id, mia.id]);
     expect((await prisma.ticket.findUniqueOrThrow({ where: { id: a.id } })).status).toBe('ASSIGNED');
     expect(await prisma.activity.count({ where: { ticketId: b.id, type: 'TICKET_REASSIGNED' } })).toBe(1);
-    // Mia hears once for the batch; Max, who had ticket Two, is still told it moved, as for a single reassignment.
+    // Mia hears once for the batch; Max, who had ticket Two, can no longer open it and is not told about it.
     expect(await prisma.notification.count({ where: { userId: mia.id, type: 'TICKETS_BULK_ASSIGNED', title: '2 new tickets have been assigned to you by Ada Admin' } })).toBe(1);
-    expect(await prisma.notification.count({ where: { userId: max.id, ticketId: b.id, type: 'TICKET_REASSIGNED' } })).toBe(1);
+    expect(await prisma.notification.count({ where: { userId: max.id, ticketId: b.id, type: 'TICKET_REASSIGNED' } })).toBe(0);
     // The list shows the new assignee.
     const listed = (await admin.get(`/tickets?assignee=${mia.id}&open=1`)).body.items.map((x: { number: string }) => x.number);
     expect(listed).toEqual(expect.arrayContaining([a.number, b.number]));
@@ -299,5 +299,69 @@ describe('bulk assignment by a Developer', () => {
     expect(await prisma.notification.count({ where: { userId: dev2.id, ticketId: one.id, type: 'TICKET_REASSIGNED', title: 'Ticket reassigned to you' } })).toBe(1);
     // An Admin can still move anything, to anyone.
     expect((await assign(admin, [one.id], max.id)).body.assigned).toBe(1);
+  });
+});
+
+describe('who is notified about a ticket', () => {
+  type N = { type: string; title: string; ticket: { number: string } | null; customer: { id: string } | null };
+  const perms = ['dashboard.view', 'tickets.view', 'tickets.reply', 'tickets.edit', 'tickets.change_status', 'tickets.change_priority', 'tickets.assign'] as const;
+  let one: U, two: U, seller: U, c1: Client, c2: Client, account: string;
+  const inbox = async (c: Client) => { const r = await c.get('/notifications?pageSize=100'); expect(r.status, r.text).toBe(200); return r.body.items as N[]; };
+  const told = async (u: U, ticketId: string) => (await prisma.notification.findMany({ where: { userId: u.id, ticketId }, orderBy: { createdAt: 'asc' } })).map((n) => n.type);
+  beforeAll(async () => {
+    const role = await makeRole('Developer of tickets', [...perms]);
+    const sales = await makeRole('Sales with accounts', ['leads.view']);
+    one = await makeUser('Dev One', role.id); two = await makeUser('Dev Two', role.id); seller = await makeUser('Sal Seller', sales.id);
+    [c1, c2] = await Promise.all([signIn(one), signIn(two)]);
+    account = (await admin.post('/customers', { name: 'Beta Owner', company: 'Beta', email: 'owner@beta.test' })).body.id;
+  });
+
+  it('tells no other Developer about replies, logged customer messages, status or priority', async () => {
+    const t = await ticket('Only for One', one.id);
+    expect((await c1.post(`/tickets/${t.id}/replies`, { body: 'On it' })).status).toBe(201);
+    expect((await c1.post(`/tickets/${t.id}/replies`, { body: 'They called', fromCustomer: true })).status).toBe(201);
+    expect((await admin.post(`/tickets/${t.id}/replies`, { body: 'They called again', fromCustomer: true })).status).toBe(201);
+    expect((await c1.put(`/tickets/${t.id}/priority`, { priority: 'HIGH' })).status).toBe(200);
+    expect((await c1.put(`/tickets/${t.id}/status`, { status: 'IN_PROGRESS' })).status).toBe(200);
+    expect(await told(two, t.id)).toEqual([]);
+    expect(await told(one, t.id)).toEqual(['TICKET_ASSIGNED', 'CUSTOMER_REPLIED']);
+    expect(await told(ada, t.id)).toEqual(expect.arrayContaining(['MANAGER_REPLIED', 'PRIORITY_CHANGED', 'STATUS_CHANGED']));
+  });
+
+  it('leaves nobody with a link to a ticket that was handed to someone else', async () => {
+    const t = await ticket('Moves on', two.id);
+    expect((await inbox(c2)).find((n) => n.ticket?.number === t.number)).toMatchObject({ type: 'TICKET_ASSIGNED' });
+    expect((await c2.get(`/tickets/${t.number}`)).status).toBe(200); // the link works while it is theirs
+    expect((await admin.put(`/tickets/${t.id}/assignee`, { assigneeId: one.id })).status).toBe(200);
+    expect(await told(two, t.id)).toEqual(['TICKET_ASSIGNED']); // nothing new about a ticket they can no longer open
+    expect((await c1.post(`/tickets/${t.id}/replies`, { body: 'Mine now', fromCustomer: true })).status).toBe(201);
+    expect(await told(two, t.id)).toEqual(['TICKET_ASSIGNED']);
+
+    // The ticket itself stays closed to them; the earlier notice is kept, but no longer leads there.
+    expect((await c2.get(`/tickets/${t.number}`)).body.error).toMatchObject({ code: 'NOT_FOUND', message: 'Ticket not found.' });
+    const mine = await inbox(c2);
+    expect(mine.length).toBeGreaterThan(0);
+    for (const n of mine) if (n.ticket) expect((await c2.get(`/tickets/${n.ticket.number}`)).status, n.title).toBe(200);
+    expect(mine.some((n) => n.ticket?.number === t.number)).toBe(false);
+    expect(mine.every((n) => n.customer === null)).toBe(true); // nor to a customer they cannot open
+    // Everyone who may open it has the right link, and it returns with the ticket.
+    for (const c of [c1, admin]) for (const n of await inbox(c)) if (n.ticket) expect((await c.get(`/tickets/${n.ticket.number}`)).status, n.title).toBe(200);
+    expect((await inbox(c1)).find((n) => n.ticket?.number === t.number)).toMatchObject({ type: 'TICKET_REASSIGNED', title: 'Ticket reassigned to you' });
+    expect((await admin.put(`/tickets/${t.id}/assignee`, { assigneeId: two.id })).status).toBe(200);
+    expect((await inbox(c2)).filter((n) => n.ticket?.number === t.number)).toHaveLength(2);
+  });
+
+  it('still tells a former assignee who may open the ticket anyway, and skips an account manager who may not', async () => {
+    await prisma.customer.update({ where: { id: account }, data: { accountManagerId: seller.id } });
+    const r = await admin.post('/tickets', { customerId: account, subject: 'For Beta', description: 'Details', assigneeId: leo.id });
+    expect(r.status, r.text).toBe(201);
+    expect((await admin.put(`/tickets/${r.body.id}/assignee`, { assigneeId: one.id })).status).toBe(200);
+    expect(await told(leo, r.body.id)).toEqual(['TICKET_ASSIGNED', 'TICKET_REASSIGNED']); // sees every ticket
+    expect((await c1.post(`/tickets/${r.body.id}/replies`, { body: 'Hi', fromCustomer: true })).status).toBe(201);
+    expect(await told(seller, r.body.id)).toEqual([]); // their role opens no tickets
+    // An account manager whose role opens tickets is told, as before.
+    await prisma.customer.update({ where: { id: account }, data: { accountManagerId: mia.id } });
+    expect((await c1.post(`/tickets/${r.body.id}/replies`, { body: 'Hi again', fromCustomer: true })).status).toBe(201);
+    expect(await told(mia, r.body.id)).toEqual(['CUSTOMER_REPLIED']);
   });
 });

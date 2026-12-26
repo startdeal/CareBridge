@@ -5,11 +5,12 @@ import { publicReply, publicTicket, publicTicketSelect } from '../integration/se
 import { AppError, badRequest, conflict } from '../lib/errors.ts';
 import { Prisma, type Tx } from '../lib/prisma.ts';
 import { removeStored, type StoredFile } from '../lib/uploads.ts';
+import { ticketReaders } from './access.ts';
 import type { Actor } from './context.ts';
 import { signalTicket } from './live.ts';
 import { addActivity, audit, diff, emitEvent, nextNumber, notify } from './records.ts';
 import { usersWith } from './roles.ts';
-import { queueResolutionForInstallation, queueTicketEstimate } from '../webhooks/outbound.ts';
+import { queueResolutionForInstallation, queueTicketEstimate, replyDeliveries } from '../webhooks/outbound.ts';
 
 const include = { customer: { select: { id: true, name: true, accountManagerId: true } }, assignee: { select: { id: true, name: true } } } satisfies Prisma.TicketInclude;
 export type LoadedTicket = Prisma.TicketGetPayload<{ include: typeof include }>;
@@ -37,8 +38,9 @@ export async function workingAssignee(tx: Tx, assigneeId: string | null) {
   return assigneeId && (await usersWith(tx, 'tickets.view')).some((u) => u.id === assigneeId) ? assigneeId : null;
 }
 
+/** Only people who may open the ticket are told about it. */
 async function tell(tx: Tx, actor: Actor, t: LoadedTicket, to: (string | null | undefined)[], type: NotificationType, title: string) {
-  await notify(tx, actor, to, { type, title, body: `${t.number} · ${t.subject} · ${t.customer.name}`, ...ids(t) });
+  await notify(tx, actor, await ticketReaders(tx, t.id, to), { type, title, body: `${t.number} · ${t.subject} · ${t.customer.name}`, ...ids(t) });
 }
 async function publish(tx: Tx, actor: Actor, type: OutboundEventType, t: { id: string; customerId: string }, extra: Record<string, unknown> = {}) {
   const fresh = await tx.ticket.findUniqueOrThrow({ where: { id: t.id }, select: publicTicketSelect });
@@ -212,7 +214,8 @@ export async function reopenTicket(tx: Tx, actor: Actor, id: string) {
 
 /**
  * Adds to the customer-visible conversation. `fromCustomer` is set when the message is the customer's own,
- * either received through SocialSell or logged by a team member.
+ * either received through SocialSell or logged by a team member, who is then kept in `authorId` (see recorders).
+ * For a staff reply, `delivery` says whether it was queued for SocialSell or only saved here (NOT_SENT: a manual ticket, or no update address); otherwise it is null.
  */
 export async function addReply(tx: Tx, actor: Actor, id: string, m: { body: string; files?: StoredFile[]; fromCustomer?: boolean; externalRef?: string; /** When it was written elsewhere; never later than now. */ writtenAt?: Date }) {
   const t = await lockTicket(tx, id);
@@ -220,25 +223,46 @@ export async function addReply(tx: Tx, actor: Actor, id: string, m: { body: stri
   const customer = !!m.fromCustomer;
   const createdAt = m.writtenAt && m.writtenAt < new Date() ? m.writtenAt : undefined;
   const reply = await tx.ticketReply.create({
-    data: { ticketId: id, body: m.body, externalRef: m.externalRef, authorType: customer ? 'CUSTOMER' : 'USER', authorId: customer ? null : actor.id, authorName: customer ? t.customer.name : actor.name, createdAt },
+    data: { ticketId: id, body: m.body, externalRef: m.externalRef, authorType: customer ? 'CUSTOMER' : 'USER', authorId: actor.type === 'USER' ? actor.id : null, authorName: customer ? t.customer.name : actor.name, createdAt },
   });
   await attach(tx, actor, id, m.files ?? [], { replyId: reply.id });
   await tx.ticket.update({ where: { id }, data: { ...now(), ...(!customer && !t.firstResponseAt ? { firstResponseAt: new Date() } : {}) } });
-  const logged = customer && actor.type === 'USER' ? ` (logged by ${actor.name})` : '';
-  await addActivity(tx, actor, { ...ids(t), type: customer ? 'CUSTOMER_REPLIED' : 'MANAGER_REPLIED', summary: customer ? `Customer replied on ${t.number}${logged}` : `Reply sent to customer on ${t.number}` });
+  const recorded = customer && actor.type === 'USER';
+  if (customer) await addActivity(tx, actor, { ...ids(t), type: 'CUSTOMER_REPLIED', summary: recorded ? `Customer message on ${t.number} recorded by ${actor.name}` : `Customer replied on ${t.number}` });
   await audit(tx, actor, customer ? 'ticket.customer_reply' : 'ticket.reply', 'Ticket', entity(t));
   if (customer) {
     // A ticket still with someone who can no longer answer it is treated as unassigned, so the reply is not missed.
-    await tell(tx, actor, t, (await workingAssignee(tx, t.assigneeId)) ? [t.assigneeId, t.customer.accountManagerId] : await followers(tx, t), 'CUSTOMER_REPLIED', 'Customer replied');
+    await tell(tx, actor, t, (await workingAssignee(tx, t.assigneeId)) ? [t.assigneeId, t.customer.accountManagerId] : await followers(tx, t), 'CUSTOMER_REPLIED', recorded ? `${actor.name} recorded a customer message` : 'Customer replied');
     const back: TicketStatus = t.assigneeId ? 'IN_PROGRESS' : 'UNDER_REVIEW';
     if (t.status === 'WAITING_FOR_CUSTOMER') await applyStatus(tx, actor, t, back, { quiet: true });
     else if (t.status === 'COMPLETED') await applyStatus(tx, actor, t, 'REOPENED', { reopen: true });
-  } else {
-    await tell(tx, actor, t, await followers(tx, t), 'MANAGER_REPLIED', `${actor.name} replied to the customer`);
-    const full = await tx.ticketReply.findUniqueOrThrow({ where: { id: reply.id }, include: { attachments: true } });
-    await publish(tx, actor, 'ticket.reply_added', t, { reply: publicReply(full) });
+    return { ...reply, delivery: null };
   }
-  return reply;
+  const full = await tx.ticketReply.findUniqueOrThrow({ where: { id: reply.id }, include: { attachments: true } });
+  await publish(tx, actor, 'ticket.reply_added', t, { reply: publicReply(full) });
+  const delivery = (await replyDeliveries(tx, id))(reply.id), saved = delivery === 'NOT_SENT';
+  await addActivity(tx, actor, { ...ids(t), type: 'MANAGER_REPLIED', summary: saved ? `Reply saved on ${t.number}; the customer was not notified` : `Reply queued for SocialSell on ${t.number}` });
+  await tell(tx, actor, t, await followers(tx, t), 'MANAGER_REPLIED', saved ? `${actor.name} saved a reply; the customer was not notified` : `${actor.name} replied to the customer`);
+  return { ...reply, delivery };
+}
+
+/**
+ * Who on the team recorded each customer message, by reply ID. Messages the customer sent are left out. Those recorded
+ * before `authorId` was kept for them are found through the audit entry written with each, moments after the message.
+ */
+export async function recorders(db: Tx, ticketId: string, replies: { id: string; authorType: string; authorId: string | null; externalRef: string | null; createdAt: Date }[]) {
+  const customer = replies.filter((r) => r.authorType === 'CUSTOMER'), out = new Map<string, { id: string | null; name: string }>();
+  const known = customer.flatMap((r) => r.authorId ?? []), older = customer.filter((r) => !r.authorId && !r.externalRef);
+  const [people, log] = await Promise.all([
+    known.length ? db.user.findMany({ where: { id: { in: known } }, select: { id: true, name: true } }) : [],
+    older.length ? db.auditLog.findMany({ where: { entityType: 'Ticket', entityId: ticketId, action: 'ticket.customer_reply' }, orderBy: { createdAt: 'asc' }, select: { actorType: true, actorId: true, actorName: true, createdAt: true } }) : [],
+  ]);
+  for (const r of customer) { const p = people.find((x) => x.id === r.authorId); if (p) out.set(r.id, p); }
+  for (const r of older) {
+    const x = log.find((l) => l.createdAt >= r.createdAt);
+    if (x?.actorType === 'USER' && x.createdAt.getTime() - r.createdAt.getTime() < 60_000) out.set(r.id, { id: x.actorId, name: x.actorName });
+  }
+  return out;
 }
 
 /** Private to the team: no outbound event is ever produced here. */

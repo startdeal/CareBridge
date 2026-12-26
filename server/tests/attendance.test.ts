@@ -4,8 +4,9 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { leaveDays, PAST_LEAVE, pastLeave, type Permission } from '@sscc/shared';
 import { config } from '../src/config.ts';
-import { adminRows, decideLeave, addDays, asDate, captureToken, createRule, dayIn, decideEarlyCheckout, distanceMetres, myToday, punch, requestEarlyCheckout, requestLeave, setHours, updateLeave } from '../src/services/attendance.ts';
-import { Client, makeUser, prisma, reset, signIn } from './helpers.ts';
+import { adminRows, decideLeave, addDays, asDate, cancelLeave, captureToken, createRule, dayIn, decideEarlyCheckout, distanceMetres, myToday, punch, requestEarlyCheckout, requestLeave, setHours, updateLeave } from '../src/services/attendance.ts';
+import request from 'supertest';
+import { app, Client, makeUser, prisma, reset, signIn } from './helpers.ts';
 
 const SALES: Permission[] = ['dashboard.view', 'leads.view', 'leads.create', 'leads.edit', 'customers.view'];
 const HOUR = 3_600_000;
@@ -18,20 +19,30 @@ const monday = (n: number) => { let d = addDays(today(), n); while (asDate(d).ge
 let admin: Client, manager: Client, dev: Client, sam: Client, sara: Client;
 let samId = '', saraId = '', devId = '', adminId = '', salesRole = '';
 
-/** A JPEG as a browser canvas makes it (JFIF, no Exif); the server checks structure, not pixels. */
-function jpeg(o: { w?: number; h?: number; exif?: boolean; size?: number } = {}) {
+/** An Exif block as an iPhone writes one: which way up the picture goes, the phone, the place and a small copy of the picture. */
+function exifBlock(orientation: number, order: 'MM' | 'II' = 'MM') {
+  const t = Buffer.alloc(8 + 2 + 2 * 12 + 4), le = order === 'II';
+  const u16 = (v: number, at: number) => (le ? t.writeUInt16LE(v, at) : t.writeUInt16BE(v, at)), u32 = (v: number, at: number) => (le ? t.writeUInt32LE(v, at) : t.writeUInt32BE(v, at));
+  t.write(order, 0, 'latin1'); u16(42, 2); u32(8, 4); u16(2, 8);
+  u16(0x010f, 10); u16(2, 12); u32(6, 14); u32(t.length, 18); // Make
+  u16(0x0112, 22); u16(3, 24); u32(1, 26); u16(orientation, 30);
+  return Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), t, Buffer.from('Apple\0', 'latin1'), Buffer.from('GPS 12.9716,77.5946 iPhone 15 Pro', 'latin1'), Buffer.from('ffd8ffe000104a464946ffd9', 'hex')]);
+}
+/** A JPEG as a browser canvas makes it (JFIF, with Exif as Safari adds it, or without); the server checks structure, not pixels. */
+function jpeg(o: { w?: number; h?: number; exif?: Buffer; extra?: Buffer[]; after?: Buffer; size?: number } = {}) {
   const seg = (marker: number, body: Buffer) => { const h = Buffer.alloc(4); h.writeUInt16BE(0xff00 | marker, 0); h.writeUInt16BE(body.length + 2, 2); return Buffer.concat([h, body]); };
   const sof = Buffer.alloc(15); sof[0] = 8; sof.writeUInt16BE(o.h ?? 480, 1); sof.writeUInt16BE(o.w ?? 640, 3); sof[5] = 3;
   return Buffer.concat([
     Buffer.from([0xff, 0xd8]),
     seg(0xe0, Buffer.from('4a46494600010100000100010000', 'hex')),
-    ...(o.exif ? [seg(0xe1, Buffer.concat([Buffer.from('Exif\0\0', 'latin1'), Buffer.alloc(40, 1)]))] : []),
+    ...(o.exif ? [seg(0xe1, o.exif)] : []), ...(o.extra ?? []),
     seg(0xc0, sof),
     seg(0xda, Buffer.from('03010002110311003f00', 'hex')),
     Buffer.alloc(o.size ?? 6000, 0x55),
-    Buffer.from([0xff, 0xd9]),
+    Buffer.from([0xff, 0xd9]), o.after ?? Buffer.alloc(0),
   ]);
 }
+const segment = (marker: number, text: string) => { const b = Buffer.from(text, 'latin1'), h = Buffer.alloc(4); h.writeUInt16BE(0xff00 | marker, 0); h.writeUInt16BE(b.length + 2, 2); return Buffer.concat([h, b]); };
 const here = { latitude: '12.9716', longitude: '77.5946', accuracy: '18' };
 type PunchOpts = { kind?: 'IN' | 'OUT'; photo?: Buffer | null; token?: string; fields?: Record<string, string>; location?: 'here' | 'denied' | 'none' };
 async function punchAs(c: Client, o: PunchOpts = {}) {
@@ -39,7 +50,7 @@ async function punchAs(c: Client, o: PunchOpts = {}) {
   const token = o.token ?? (await c.post('/attendance/capture', { kind })).body.token;
   let r = c.upload(`/attendance/${kind === 'IN' ? 'punch-in' : 'punch-out'}`).field('token', token).field('tz', 'UTC');
   const loc = o.location ?? 'here';
-  if (loc === 'here') { for (const [k, v] of Object.entries(here)) r = r.field(k, v); r = r.field('locatedAt', new Date().toISOString()); }
+  if (loc === 'here') { for (const [k, v] of Object.entries(here)) r = r.field(k, v); r = r.field('locationAge', '1200'); }
   if (loc === 'denied') r = r.field('locationError', 'denied');
   for (const [k, v] of Object.entries(o.fields ?? {})) r = r.field(k, v);
   if (o.photo !== null) r = r.attach('photo', o.photo ?? jpeg(), { filename: 'punch.jpg', contentType: 'image/jpeg' });
@@ -103,7 +114,7 @@ describe('punch in and out', () => {
     const n = files();
     const code = async (o: PunchOpts) => { const r = await punchAs(sam, o); return `${r.status} ${r.body.error?.code}`; };
     expect(await code({ photo: null })).toBe('422 PHOTO_REQUIRED');
-    expect(await code({ photo: jpeg({ exif: true }) })).toBe('422 PHOTO_INVALID');
+    expect(await code({ photo: jpeg().subarray(0, 4000) })).toBe('422 PHOTO_INVALID'); // cut off on the way
     expect(await code({ photo: Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.alloc(5000)]) })).toBe('422 PHOTO_INVALID');
     expect(await code({ photo: jpeg({ size: 100 }) })).toBe('422 PHOTO_INVALID');
     expect(await code({ photo: jpeg({ w: 40, h: 30 }) })).toBe('422 PHOTO_INVALID');
@@ -114,12 +125,64 @@ describe('punch in and out', () => {
     expect(await code({ token: `${t.split('.')[0]}x.${t.split('.')[1]}` })).toBe('422 CAPTURE_INVALID');
     expect(await code({ location: 'none' })).toBe('400 VALIDATION');
     expect(await code({ location: 'none', fields: { latitude: '12.9' } })).toBe('400 VALIDATION');
-    expect(await code({ location: 'none', fields: { latitude: '95', longitude: '10', locatedAt: new Date().toISOString() } })).toBe('400 VALIDATION');
-    expect(await code({ location: 'none', fields: { ...here, locatedAt: new Date(Date.now() - 20 * 60_000).toISOString() } })).toBe('422 LOCATION_STALE');
+    expect(await code({ location: 'none', fields: { latitude: '95', longitude: '10', locationAge: '0' } })).toBe('400 VALIDATION');
+    expect(await code({ location: 'none', fields: { ...here, locationAge: String(20 * 60_000) } })).toBe('422 LOCATION_STALE');
     expect(await code({ location: 'none', fields: { locationError: 'teleported' } })).toBe('400 VALIDATION');
     expect((await sam.upload('/attendance/punch-in').field('token', t).field('tz', 'Mars/Base').field('locationError', 'denied').attach('photo', jpeg(), 'p.jpg')).status).toBe(400);
     expect(files()).toBe(n);
     expect(await prisma.attendance.count()).toBe(0);
+  });
+
+  it('judges the location by its age, never by the time on the device', async () => {
+    const stale = async (age: unknown) => { const r = await punchAs(sam, { location: 'none', fields: { ...here, locationAge: String(age) } }); await clearDay(); return [r.status, r.body.error?.code ?? null]; };
+    expect(await stale(0)).toEqual([201, null]);
+    expect(await stale(4 * 60_000)).toEqual([201, null]);
+    expect(await stale(5 * 60_000 + 1000)).toEqual([422, 'LOCATION_STALE']);
+    expect(await stale(3 * 24 * HOUR)).toEqual([422, 'LOCATION_STALE']);
+    // A reading cannot come from the future.
+    expect(await stale(-60_000)).toEqual([400, 'VALIDATION']);
+    expect(await stale('soon')).toEqual([400, 'VALIDATION']);
+
+    // The reading's time is kept on the server's clock, and so is the punch.
+    const before = Date.now();
+    const r = await punchAs(sam, { location: 'none', fields: { ...here, locationAge: '30000' } });
+    expect(r.status, r.text).toBe(201);
+    expect(Math.abs(Date.parse(r.body.punches[0].locatedAt) - (before - 30_000))).toBeLessThan(5_000);
+    expect(Math.abs(Date.parse(r.body.punchInAt) - before)).toBeLessThan(5_000);
+    await clearDay();
+
+    // A page opened before the update still sends a time. It is not trusted, whatever it says: reloading is asked for.
+    for (const off of [-20, 0, 20]) {
+      const old = await punchAs(sam, { location: 'none', fields: { ...here, locatedAt: new Date(Date.now() + off * 60_000).toISOString() } });
+      expect([old.status, old.body.error.message]).toEqual([400, 'This page is out of date. Reload it, then try again.']);
+    }
+    expect(await prisma.attendance.count()).toBe(0);
+  });
+
+  it('accepts an iPhone photo and stores it without its metadata, the right way up', async () => {
+    const stored = async (photo: Buffer) => {
+      const r = await punchAs(sam, { photo });
+      expect(r.status, r.text).toBe(201);
+      const shown = await sam.get(r.body.punches[0].photoUrl.replace('/api', '')).buffer(true).parse((res, cb) => { const l: Buffer[] = []; res.on('data', (c: Buffer) => l.push(c)); res.on('end', () => cb(null, Buffer.concat(l))); });
+      expect([shown.status, shown.headers['content-type']]).toEqual([200, 'image/jpeg']);
+      const p = await prisma.attendancePunch.findFirstOrThrow({ where: { attendanceId: r.body.id } });
+      expect(p.photoSize).toBe((shown.body as Buffer).length);
+      await clearDay();
+      return shown.body as Buffer;
+    };
+    // An Android photo (no Exif) is kept byte for byte; an iPhone's upright one becomes the same thing.
+    expect((await stored(jpeg())).equals(jpeg())).toBe(true);
+    expect((await stored(jpeg({ exif: exifBlock(1) }))).equals(jpeg())).toBe(true);
+    // One that must be turned keeps that, in either byte order, and nothing else: no phone, place or small copy.
+    for (const [o, order] of [[6, 'MM'], [3, 'II'], [8, 'MM'], [2, 'II'], [5, 'MM']] as const) {
+      const got = await stored(jpeg({ exif: exifBlock(o, order) }));
+      expect(got.subarray(2, 38).toString('hex')).toBe(`ffe10022457869660000${'4d4d002a0000000800010112000300000001000'}${o}000000000000`);
+      expect(Buffer.concat([got.subarray(0, 2), got.subarray(38)]).equals(jpeg())).toBe(true);
+    }
+    // Damaged Exif, comments, other blocks and pictures added after the end go too; the colour profile stays.
+    const profile = segment(0xe2, 'ICC_PROFILE\0\x01\x01Display P3');
+    const got = await stored(jpeg({ exif: Buffer.concat([Buffer.from('Exif\0\0MM', 'latin1'), Buffer.alloc(40, 0xff)]), extra: [segment(0xe1, 'http://ns.adobe.com/xap/1.0/\0GPS'), segment(0xe2, 'MPF\0GPS'), profile, segment(0xfe, 'GPS')], after: jpeg({ exif: exifBlock(1) }) }));
+    expect(got.equals(jpeg({ extra: [profile] }))).toBe(true);
   });
 
   it('keeps photos encrypted on disk and shows them only to their owner and Admin', async () => {
@@ -173,7 +236,7 @@ describe('office area (geofence)', () => {
   const office = { latitude: 12.9716, longitude: 77.5946 };
   /** A reading at a given place, with a given precision, taken just now. */
   const at = (latitude: number, longitude: number, accuracy: number | null = 15) => ({
-    latitude: String(latitude), longitude: String(longitude), locatedAt: new Date().toISOString(), ...(accuracy === null ? {} : { accuracy: String(accuracy) }),
+    latitude: String(latitude), longitude: String(longitude), locationAge: '0', ...(accuracy === null ? {} : { accuracy: String(accuracy) }),
   });
   const near = at(12.9725, 77.5946); // about 100 m north
   const far = at(12.99, 77.5946); // about 2 km north
@@ -301,9 +364,10 @@ describe('punch-in time rules', () => {
     expect((await sam.get('/attendance/me/history')).body.items[0]).toMatchObject({ timing: 'HALF_DAY', onTimeUntil: '09:05', lateUntil: '09:30' });
   });
 
-  it('uses the newest rule that has started, on the clock Admin set it in', async () => {
+  it('uses the newest rule that has started, on the company\'s clock', async () => {
+    await dayIsOver(IST);
     const now = ist('2026-06-01', '12:00:00');
-    await createRule(adminAuth(), rule('2026-06-01', '10:00', '10:30', IST), now);
+    await createRule(adminAuth(), rule('2026-06-01', '10:00', '10:30', 'America/New_York'), now); // the time zone Admin's own device sends is not used
     await createRule(adminAuth(), rule('2026-06-03', '08:00', '08:15', IST), now);
     expect((await punchAt(samId, ist('2026-06-02', '09:50:00'))).timing).toBe('ON_TIME');
     expect((await punchAt(samId, ist('2026-06-03', '08:10:00'))).timing).toBe('LATE');
@@ -319,7 +383,7 @@ describe('punch-in time rules', () => {
       expect((await c.put('/attendance/rules/x', rule(t))).status).toBe(403);
       expect((await c.delete('/attendance/rules/x?tz=UTC')).status).toBe(403);
     }
-    expect((await admin.get('/attendance/rules?tz=UTC')).body).toEqual({ rules: [], standard: { onTimeUntil: '09:05', lateUntil: '09:30' } });
+    expect((await admin.get('/attendance/rules?tz=UTC')).body).toEqual({ rules: [], standard: { onTimeUntil: '09:05', lateUntil: '09:30' }, today: t, timeZone: 'UTC' });
     const bad = async (body: object, field: string) => { const r = await admin.post('/attendance/rules', body); expect(r.status, r.text).toBe(400); expect(r.body.error.details, r.text).toHaveProperty(field); };
     await bad(rule(t, '09:30', '09:05'), 'lateUntil');
     await bad(rule(t, '09:05', '09:05'), 'lateUntil');
@@ -411,11 +475,11 @@ describe('working hours and early checkout', () => {
 
   it('refuses punching out before 6:00 PM unless Admin says otherwise, and keeps nothing of the attempt', async () => {
     const r = await punchAt(ist('09:00:00'), 'IN'), stored = files();
-    expect(await myToday(authOf(samId), IST, ist('17:59:59'))).toMatchObject({ canPunchOut: false, hours: { start: '09:00', end: '18:00' }, checkout: { endsAt: ist('18:00:00'), from: ist('18:00:00'), canRequest: true } });
+    expect(await myToday(authOf(samId), ist('17:59:59'))).toMatchObject({ canPunchOut: false, hours: { start: '09:00', end: '18:00' }, checkout: { endsAt: ist('18:00:00'), from: ist('18:00:00'), canRequest: true } });
     await expect(punchAt(ist('17:59:59'), 'OUT')).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY', status: 409, message: expect.stringContaining('from 6:00') });
     expect(files()).toBe(stored);
     expect(await prisma.attendance.findUniqueOrThrow({ where: { id: r.id }, include: { punches: true } })).toMatchObject({ punchOutAt: null, punches: [{ kind: 'IN' }] });
-    expect(await myToday(authOf(samId), IST, ist('18:00:00'))).toMatchObject({ canPunchOut: true, checkout: { canRequest: false } });
+    expect(await myToday(authOf(samId), ist('18:00:00'))).toMatchObject({ canPunchOut: true, checkout: { canRequest: false } });
     expect(await punchAt(ist('18:00:00'), 'OUT')).toMatchObject({ state: 'completed', workedMinutes: 540, timing: 'ON_TIME', earlyCheckout: null });
   });
 
@@ -426,7 +490,7 @@ describe('working hours and early checkout', () => {
     await expect(punchAt(ist('16:10:00'), 'OUT')).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY', message: expect.stringContaining('waiting for Admin') });
     await decideEarlyCheckout(boss(), e.id, 'APPROVED', '', ist('14:30:00'));
     await expect(punchAt(ist('15:59:59'), 'OUT')).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY', message: expect.stringContaining('approved from 4:00') });
-    expect(await myToday(authOf(samId), IST, ist('16:00:00'))).toMatchObject({ canPunchOut: true, checkout: { from: ist('16:00:00'), canRequest: false } });
+    expect(await myToday(authOf(samId), ist('16:00:00'))).toMatchObject({ canPunchOut: true, checkout: { from: ist('16:00:00'), canRequest: false } });
     // Neither a half day nor an absence: the punch-in result and the time worked are as they are.
     expect(await punchAt(ist('16:00:00'), 'OUT')).toMatchObject({ state: 'completed', timing: 'ON_TIME', workedMinutes: 420 });
     const want = { reason: 'Doctor appointment', leaveAt: ist('16:00:00').toISOString(), status: 'APPROVED', decidedBy: { id: adminId, name: 'Ada Admin' }, decidedAt: ist('14:30:00').toISOString() };
@@ -486,7 +550,7 @@ describe('working hours and early checkout', () => {
     // Summer time in London (UTC+1): 17:00 there is 16:00 UTC.
     await setHours(boss(), { start: '09:00', end: '17:00', tz: 'Europe/London' });
     await punchAt(new Date('2026-06-15T08:00:00Z'), 'IN', samId, 'Europe/London');
-    expect((await myToday(authOf(samId), 'Europe/London', new Date('2026-06-15T09:00:00Z'))).checkout!.endsAt).toEqual(new Date('2026-06-15T16:00:00Z'));
+    expect((await myToday(authOf(samId), new Date('2026-06-15T09:00:00Z'))).checkout!.endsAt).toEqual(new Date('2026-06-15T16:00:00Z'));
   });
 
   it('counts the working day on the working hours\' clock, whatever the device says', async () => {
@@ -496,7 +560,7 @@ describe('working hours and early checkout', () => {
     expect(r).toMatchObject({ date: D, timing: 'HALF_DAY', timeZone: IST });
     await punchAt(ist('18:06:00'), 'OUT', samId, 'Pacific/Kiritimati');
     expect(await code(punchAt(ist('18:07:00'), 'IN', samId, 'Pacific/Kiritimati'))).toBe('ATTENDANCE_DONE');
-    expect((await myToday(authOf(samId), 'Pacific/Kiritimati', ist('18:10:00')))).toMatchObject({ date: D, state: 'completed', canPunchIn: false });
+    expect((await myToday(authOf(samId), ist('18:10:00')))).toMatchObject({ date: D, state: 'completed', canPunchIn: false });
     // A phone behind India's day gains nothing either.
     expect(await punchAt(ist('09:01:00', '2026-06-02'), 'IN', samId, 'Pacific/Honolulu')).toMatchObject({ date: '2026-06-02', timing: 'ON_TIME' });
   });
@@ -506,9 +570,9 @@ describe('working hours and early checkout', () => {
     const r = await punchAt(ist('13:30:00'), 'IN'), next = '2026-06-02';
     const e = await ask(ist('14:00:00'), ist('16:00:00'));
     // Staying late is fine: it can be punched out until 6:00 the next morning.
-    expect(await myToday(authOf(samId), IST, ist('23:30:00'))).toMatchObject({ state: 'working', canPunchOut: true });
-    expect(await myToday(authOf(samId), IST, ist('06:00:00', next))).toMatchObject({ state: 'working', canPunchOut: true });
-    expect(await myToday(authOf(samId), IST, ist('09:00:00', next))).toMatchObject({ date: next, state: 'not_started', canPunchIn: true, canPunchOut: false, record: null });
+    expect(await myToday(authOf(samId), ist('23:30:00'))).toMatchObject({ state: 'working', canPunchOut: true });
+    expect(await myToday(authOf(samId), ist('06:00:00', next))).toMatchObject({ state: 'working', canPunchOut: true });
+    expect(await myToday(authOf(samId), ist('09:00:00', next))).toMatchObject({ date: next, state: 'not_started', canPunchIn: true, canPunchOut: false, record: null });
     expect(await code(punchAt(ist('08:59:00', next), 'OUT'))).toBe('PUNCH_IN_EXPIRED');
     expect(await code(decideEarlyCheckout(boss(), e.id, 'APPROVED', '', ist('08:59:00', next)))).toBe('EARLY_CHECKOUT_CLOSED');
     expect(await punchAt(ist('09:00:00', next), 'IN')).toMatchObject({ date: next, state: 'working', timing: 'ON_TIME' });
@@ -524,7 +588,10 @@ describe('working hours and early checkout', () => {
       expect((await c.post('/attendance/early-checkouts/x/decision', { decision: 'APPROVED' })).status).toBe(403);
     }
     for (const c of [admin, manager]) expect((await c.post('/attendance/early-checkout', { leaveAt: new Date().toISOString(), reason: 'Unwell' })).status).toBe(403);
-    expect((await admin.get('/attendance/hours')).body).toEqual({ hours: { start: '09:00', end: '18:00', timeZone: null }, standard: { start: '09:00', end: '18:00' } });
+    expect((await admin.get('/attendance/hours')).body).toEqual({ hours: { start: '09:00', end: '18:00', timeZone: 'Asia/Kolkata' }, standard: { start: '09:00', end: '18:00', timeZone: 'Asia/Kolkata' } });
+    // Saved without a time zone: the company's stays.
+    expect((await admin.put('/attendance/hours', { start: '09:00', end: '18:00' })).body.hours).toEqual({ start: '09:00', end: '18:00', timeZone: 'Asia/Kolkata' });
+    expect((await admin.put('/attendance/hours', { start: '09:00', end: '18:00', tz: 'Mars/Base' })).status).toBe(400);
     for (const [b, field] of [[{ start: '18:00', end: '09:00' }, 'end'], [{ start: '09:00', end: '09:00' }, 'end'], [{ start: '9am', end: '18:00' }, 'start'], [{ start: '09:00', end: '24:00' }, 'end']] as const) {
       const r = await admin.put('/attendance/hours', { ...b, tz: 'UTC' }); expect(r.status).toBe(400); expect(r.body.error.details).toHaveProperty(field);
     }
@@ -619,7 +686,7 @@ describe('Admin attendance monitoring', () => {
     expect((await admin.get('/attendance?tz=UTC&status=sleeping')).status).toBe(400);
 
     expect((await admin.get('/attendance/people')).body.map((p: { name: string; isActive: boolean }) => [p.name, p.isActive])).toEqual([['Dev Dana', true], ['Sam Sales', true], ['Sara Sales', true], ['Gus General', false]]);
-    expect((await admin.get('/attendance/summary?tz=UTC')).body).toEqual({ date: today(), people: 3, working: 1, completed: 0, not_started: 2, on_leave: 0, weekly_holiday: 0, incomplete: 0, pendingLeave: 0, pendingCheckouts: 0 });
+    expect((await admin.get('/attendance/summary?tz=UTC')).body).toEqual({ date: today(), timeZone: 'UTC', people: 3, working: 1, completed: 0, not_started: 2, on_leave: 0, weekly_holiday: 0, incomplete: 0, pendingLeave: 0, pendingCheckouts: 0 });
   });
 });
 
@@ -670,7 +737,7 @@ describe('leave requests', () => {
     expect(r.status, r.text).toBe(200);
     expect(r.body).toMatchObject({ id, status: 'PENDING', type: 'EARNED', days: 3, startDate: addDays(t, 61), endDate: addDays(t, 63), reason: 'Longer trip' });
     expect(await notes()).toBe(1);
-    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: 'leave.update', entityId: id } })).details).toEqual({ Type: { from: 'Casual leave', to: 'Earned leave' }, 'First day': { from: addDays(t, 60), to: addDays(t, 61) }, 'Last day': { from: addDays(t, 61), to: addDays(t, 63) }, Reason: 'Changed' });
+    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: 'leave.update', entityId: id } })).details).toEqual({ Type: 'Changed', 'First day': { from: addDays(t, 60), to: addDays(t, 61) }, 'Last day': { from: addDays(t, 61), to: addDays(t, 63) }, Reason: 'Changed' });
     // Saving without a change tells nobody.
     expect((await edit({ type: 'EARNED', startDate: addDays(t, 61), endDate: addDays(t, 63), reason: 'Longer trip' })).status).toBe(200);
     expect(await notes()).toBe(1);
@@ -731,6 +798,62 @@ describe('leave requests', () => {
     expect((await sara.get('/attendance/me?tz=UTC')).body).toMatchObject({ state: 'on_leave', canPunchIn: true, leave: { type: 'OTHER', startDate: today() } });
     expect((await admin.get(`/attendance?tz=UTC&status=on_leave`)).body.items).toEqual([expect.objectContaining({ user: expect.objectContaining({ id: saraId }), leave: expect.objectContaining({ type: 'OTHER' }) })]);
     expect((await admin.get('/attendance/summary?tz=UTC')).body).toMatchObject({ on_leave: 1, pendingLeave: 2 });
+  });
+});
+
+describe('privacy of leave in the audit log', () => {
+  it('records the action without the type, reason or comment, and shows it only to those who may see all leave', async () => {
+    const start = new Date(), day = monday(90), words = ['Knee surgery', 'Get well soon', 'Clinic at four', 'Rest at home', 'Operation moved', 'Sick leave', 'Casual leave'];
+    const ask = async (n: number) => (await sam.post('/leave', { type: 'SICK', startDate: addDays(day, n), endDate: addDays(day, n), reason: 'Knee surgery', tz: 'UTC' })).body.id as string;
+    const [yes, no, mine] = [await ask(0), await ask(1), await ask(2)];
+    expect((await sam.put(`/leave/${mine}`, { type: 'CASUAL', startDate: addDays(day, 2), endDate: addDays(day, 2), reason: 'Operation moved', tz: 'UTC' })).status).toBe(200);
+    expect((await sam.post(`/leave/${mine}/withdraw`)).status).toBe(200);
+    expect((await admin.post(`/leave/${yes}/decision`, { decision: 'APPROVED', comment: 'Get well soon' })).status).toBe(200);
+    expect((await admin.post(`/leave/${no}/decision`, { decision: 'REJECTED', comment: 'Get well soon' })).status).toBe(200);
+    await clearDay();
+    await prisma.setting.deleteMany({ where: { key: 'attendance.hours' } });
+    await admin.put('/attendance/hours', { start: '00:00', end: '23:59', tz: 'UTC' });
+    await punchAs(sam);
+    expect((await sam.post('/attendance/early-checkout', { leaveAt: new Date().toISOString(), reason: 'Clinic at four' })).status).toBe(201);
+    const [early] = (await admin.get('/attendance/early-checkouts')).body;
+    expect((await admin.post(`/attendance/early-checkouts/${early.id}/decision`, { decision: 'APPROVED', comment: 'Rest at home' })).status).toBe(200);
+    await dayIsOver();
+
+    // Who, what, when and which request: yes. Anything about their health: no.
+    const logs = await prisma.auditLog.findMany({ where: { createdAt: { gte: start }, entityType: { in: ['LeaveRequest', 'EarlyCheckout'] } }, orderBy: { createdAt: 'asc' } });
+    expect(logs.map((l) => l.action)).toEqual(['leave.request', 'leave.request', 'leave.request', 'leave.update', 'leave.withdraw', 'leave.approve', 'leave.reject', 'attendance.checkout_request', 'attendance.checkout_approve']);
+    for (const l of logs) expect([l.entityName.startsWith('Sam Sales · '), !!l.entityId, !!l.actorId]).toEqual([true, true, true]);
+    for (const w of words) expect(JSON.stringify(logs), w).not.toContain(w);
+    expect(logs[3]!.details).toEqual({ Type: 'Changed', Reason: 'Changed' });
+    // Nothing is lost: the request has it all, for its owner and Admin.
+    expect((await admin.get('/leave?status=REJECTED')).body.items.find((x: { id: string }) => x.id === no)).toMatchObject({ type: 'SICK', reason: 'Knee surgery', decisionComment: 'Get well soon' });
+
+    // An entry from before, with the type and comment in it, is kept as it was; Admin alone reads it.
+    const old = await prisma.auditLog.create({ data: { actorType: 'USER', actorId: samId, actorName: 'Sam Sales', action: 'leave.reject', entityType: 'LeaveRequest', entityName: 'Sam Sales · old', details: { Type: 'Sick leave', Comment: 'Old comment' } } });
+    const role = await admin.post('/roles', { name: 'Auditor', description: '', type: 'GENERAL', permissions: ['audit.view', 'users.view'] });
+    expect(role.status, role.text).toBe(201);
+    const auditor = await signIn(await makeUser('Audrey Auditor', role.body.id));
+    type Log = { total: number; items: { id: string; entityType: string }[] };
+    const read = async (c: Client, url: string) => { const r = await c.get(url); expect(r.status, url).toBe(200); return r.body as Log; };
+    const kinds = ['LeaveRequest', 'EarlyCheckout', 'Attendance'];
+    for (const k of kinds) {
+      expect((await read(admin, `/audit?entityType=${k}`)).total, k).toBeGreaterThan(0);
+      expect(await read(auditor, `/audit?entityType=${k}`), k).toMatchObject({ total: 0, items: [] });
+    }
+    expect((await read(admin, '/audit?q=Sam%20Sales%20%C2%B7%20old')).items.map((x) => x.id)).toEqual([old.id]);
+    for (const q of ['leave.', 'Sam%20Sales%20%C2%B7']) expect((await read(auditor, `/audit?q=${q}`)).total, q).toBe(0);
+    for (const url of ['/audit?pageSize=100', `/audit?pageSize=100&actorId=${samId}`, `/users/${samId}/activity?pageSize=100`]) {
+      expect((await read(admin, url)).items.some((x) => kinds.includes(x.entityType)), url).toBe(true);
+      expect((await read(auditor, url)).items.filter((x) => kinds.includes(x.entityType)), url).toEqual([]);
+    }
+    expect((await read(auditor, '/audit')).total).toBeGreaterThan(0); // the rest of the log is there as before
+    // Nor do these permissions open leave itself, and without them there is no log at all.
+    expect([(await auditor.get('/leave')).status, (await auditor.post(`/leave/${yes}/decision`, { decision: 'REJECTED', comment: 'x' })).status]).toEqual([403, 403]);
+    for (const c of [sam, dev, manager]) expect((await c.get('/audit')).status).toBe(403);
+    expect((await request(app).get('/api/audit')).status).toBe(401);
+    expect(await prisma.auditLog.findUniqueOrThrow({ where: { id: old.id } })).toEqual(old);
+    await prisma.leaveRequest.deleteMany({ where: { id: { in: [yes, no, mine] } } });
+    await clearDay();
   });
 });
 
@@ -882,15 +1005,15 @@ describe('half-day leave', () => {
     await expect(punchAt(ist('13:30:00'), 'OUT')).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY', message: expect.stringContaining('from 6:00') });
     await decideLeave(boss(), l.id, 'APPROVED', '');
     await expect(punchAt(ist('13:29:59'), 'OUT')).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY', message: expect.stringMatching(/from 1:30.*half-day leave starts/) });
-    expect(await myToday(sales(), IST, ist('13:00:00'))).toMatchObject({ state: 'working', canPunchOut: false, leave: { half: 'SECOND' }, checkout: { from: ist('13:30:00') } });
-    expect(await myToday(sales(), IST, ist('13:30:00'))).toMatchObject({ canPunchOut: true, checkout: { canRequest: false } });
+    expect(await myToday(sales(), ist('13:00:00'))).toMatchObject({ state: 'working', canPunchOut: false, leave: { half: 'SECOND' }, checkout: { from: ist('13:30:00') } });
+    expect(await myToday(sales(), ist('13:30:00'))).toMatchObject({ canPunchOut: true, checkout: { canRequest: false } });
     await expect(requestEarlyCheckout(sales(), { leaveAt: ist('15:00:00'), reason: 'Earlier' }, ist('12:00:00'))).rejects.toMatchObject({ code: 'VALIDATION' });
     expect(await punchAt(ist('13:30:00'), 'OUT')).toMatchObject({ state: 'completed', workedMinutes: 270, timing: 'ON_TIME' });
   });
 
   it('first half off, or rejected: the normal end of the day still applies', async () => {
     await off('FIRST'); await off('SECOND', 'REJECTED');
-    expect(await myToday(sales(), IST, ist('10:00:00'))).toMatchObject({ state: 'not_started', canPunchIn: true, leave: { half: 'FIRST' } });
+    expect(await myToday(sales(), ist('10:00:00'))).toMatchObject({ state: 'not_started', canPunchIn: true, leave: { half: 'FIRST' } });
     // Half a day later than usual is on time.
     expect(await punchAt(ist('13:30:00'), 'IN')).toMatchObject({ timing: 'ON_TIME', onTimeUntil: '13:35', lateUntil: '14:00' });
     await expect(punchAt(ist('17:59:00'), 'OUT')).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY' });
@@ -905,13 +1028,14 @@ describe('half-day leave', () => {
     expect(await prisma.attendance.findUniqueOrThrow({ where: { id: r.id } })).toMatchObject({ timing: 'LATE', onTimeUntil: '13:35', lateUntil: '14:00', punchInAt: ist('13:40:00') });
     expect(await prisma.attendance.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ timing: 'HALF_DAY', onTimeUntil: '09:05' }); // someone else's day
     // Changed rules keep it so.
-    await createRule(boss(), { startDate: D, onTimeUntil: '09:15', lateUntil: '09:45', tz: IST }, ist('15:00:00'));
+    await createRule(boss(), { startDate: D, onTimeUntil: '09:15', lateUntil: '09:45' }, ist('15:00:00'));
     expect(await prisma.attendance.findUniqueOrThrow({ where: { id: r.id } })).toMatchObject({ timing: 'ON_TIME', onTimeUntil: '13:45', lateUntil: '14:15' });
     expect(await prisma.attendance.findUniqueOrThrow({ where: { id: other.id } })).toMatchObject({ timing: 'HALF_DAY', onTimeUntil: '09:15' });
     await prisma.attendanceRule.deleteMany({});
   });
 
   it('does not count as a day on leave for Admin, and is noted on the day; whole days are as before', async () => {
+    await admin.put('/attendance/hours', { start: '09:00', end: '18:00', tz: 'UTC' });
     const l = await off('FIRST');
     await prisma.leaveRequest.update({ where: { id: l.id }, data: { startDate: new Date(today()), endDate: new Date(today()) } });
     const row = async () => (await admin.get(`/attendance?tz=UTC&userId=${samId}`)).body;
@@ -990,6 +1114,106 @@ describe('withdrawing a leave request', () => {
   });
 });
 
+describe('cancelling approved leave', () => {
+  const D = '2026-06-01', ist = (time: string, day = D) => new Date(`${day}T${time}+05:30`);
+  const sales = () => ({ userId: samId, name: 'Sam Sales', roleKey: null, roleType: 'SALES' }) as unknown as Parameters<typeof punch>[0];
+  const boss = () => ({ userId: adminId, name: 'Ada Admin', roleKey: 'ADMIN', roleType: 'GENERAL' }) as unknown as Parameters<typeof cancelLeave>[0];
+  const punchAt = (now: Date, kind: 'IN' | 'OUT') => punch(sales(), kind, { token: captureToken(samId, kind, now).token, tz: 'Asia/Kolkata', location: null, locationError: 'denied' }, jpeg(), now);
+  const clear = async () => { await clearDay(); await prisma.leaveRequest.deleteMany({}); await prisma.notification.deleteMany({}); await prisma.auditLog.deleteMany({ where: { entityType: 'LeaveRequest' } }); await prisma.attendanceRule.deleteMany({}); await prisma.setting.deleteMany({ where: { key: 'attendance.hours' } }); };
+  beforeEach(clear);
+  afterAll(clear);
+  const make = (o: object = {}) => prisma.leaveRequest.create({ data: { userId: samId, type: 'SICK', startDate: asDate(monday(1)), endDate: asDate(monday(1)), days: 1, reason: 'Knee surgery', status: 'APPROVED', decidedById: adminId, decidedAt: new Date('2026-01-01T10:00:00Z'), decisionComment: 'Enjoy', ...o } });
+  const cancel = (id: string, body: object = {}, who = admin) => who.post(`/leave/${id}/cancel`, body);
+
+  it('keeps the request and its approval, says who, when and why, and tells the employee', async () => {
+    const l = await make(), start = Date.now();
+    const r = await cancel(l.id, { reason: ' Client visit moved ' });
+    expect(r.status, r.text).toBe(200);
+    expect(r.body).toMatchObject({ status: 'CANCELLED', cancelledBy: { id: adminId, name: 'Ada Admin' }, cancelReason: 'Client visit moved', decidedBy: { id: adminId }, decisionComment: 'Enjoy' });
+    expect(Date.parse(r.body.cancelledAt)).toBeGreaterThanOrEqual(start - 1000);
+    expect(await prisma.leaveRequest.findUniqueOrThrow({ where: { id: l.id } })).toEqual({ ...l, status: 'CANCELLED', cancelledById: adminId, cancelledAt: expect.any(Date), cancelReason: 'Client visit moved', updatedAt: expect.any(Date) });
+    expect((await sam.get('/leave/me')).body.items).toEqual([expect.objectContaining({ id: l.id, status: 'CANCELLED', cancelReason: 'Client visit moved', cancelledBy: { id: adminId, name: 'Ada Admin' } })]);
+    expect([(await admin.get('/leave?status=CANCELLED')).body.total, (await admin.get('/leave?status=APPROVED')).body.total]).toEqual([1, 0]);
+    const notes = await prisma.notification.findMany({ where: { type: 'LEAVE_DECIDED' } });
+    expect(notes.map((n) => [n.userId, n.title])).toEqual([[samId, 'Your approved leave was cancelled']]);
+    expect(notes[0]!.body).toContain('Ada Admin: Client visit moved');
+    // The audit log says who and when, never the kind of leave or the reasons.
+    const log = await prisma.auditLog.findMany({ where: { entityId: l.id } });
+    expect(log.map((x) => [x.action, x.actorId])).toEqual([['leave.cancel', adminId]]);
+    expect(JSON.stringify(log)).not.toMatch(/sick|knee|client visit/i);
+  });
+
+  it('needs no reason, and frees the dates', async () => {
+    const l = await make(), body = { type: 'CASUAL', startDate: monday(1), endDate: monday(1), reason: 'Family' };
+    expect((await sam.post('/leave', body)).body.error.code).toBe('LEAVE_OVERLAP');
+    expect((await cancel(l.id)).body).toMatchObject({ status: 'CANCELLED', cancelReason: '' });
+    expect((await sam.post('/leave', body)).status).toBe(201);
+    expect((await cancel((await make({ startDate: asDate(monday(8)), endDate: asDate(monday(8)) })).id, { reason: 'x'.repeat(5000) })).status).toBe(400);
+  });
+
+  it('is only for Admin, and only for approved leave, once', async () => {
+    const l = await make();
+    for (const c of [sam, sara, dev, manager]) expect((await cancel(l.id, {}, c)).status).toBe(403);
+    expect((await new Client().post(`/leave/${l.id}/cancel`, {})).status).toBe(401);
+    expect((await prisma.leaveRequest.findUniqueOrThrow({ where: { id: l.id } })).status).toBe('APPROVED');
+    expect((await cancel('missing')).status).toBe(404);
+    for (const status of ['PENDING', 'REJECTED', 'WITHDRAWN'] as const) {
+      const x = await make({ status }), r = await cancel(x.id);
+      expect([r.status, r.body.error.code]).toEqual([409, 'LEAVE_NOT_APPROVED']);
+      expect((await prisma.leaveRequest.findUniqueOrThrow({ where: { id: x.id } })).status).toBe(status);
+    }
+    const both = await Promise.all([cancel(l.id), cancel(l.id)]);
+    expect(both.map((r) => r.body.error?.code ?? r.status).sort()).toEqual([200, 'LEAVE_CANCELLED']);
+    expect(await prisma.notification.count({ where: { type: 'LEAVE_DECIDED' } })).toBe(1);
+    // It stays cancelled.
+    for (const r of [await admin.post(`/leave/${l.id}/decision`, { decision: 'APPROVED' }), await sam.post(`/leave/${l.id}/withdraw`, {}), await sam.put(`/leave/${l.id}`, { type: 'CASUAL', startDate: monday(1), endDate: monday(1), reason: 'Back' })]) expect(r.status).toBe(409);
+    expect((await prisma.leaveRequest.findUniqueOrThrow({ where: { id: l.id } })).status).toBe('CANCELLED');
+  });
+
+  it('makes whole days working days again, everywhere they count', async () => {
+    const day = monday(1), now = ist('10:00:00', day), l = await make({ endDate: asDate(addDays(day, 6)), days: 6 });
+    const seen = async () => [(await myToday(sales(), now)).state, ...(await adminRows({ from: day, to: day, userId: samId }, now)).rows.map((x) => x.state)];
+    expect(await seen()).toEqual(['on_leave', 'on_leave']);
+    expect((await cancel(l.id)).body.days).toBe(6); // the count it was approved with
+    expect(await seen()).toEqual(['not_started', 'not_started']);
+    expect((await adminRows({ from: day, to: day, userId: samId }, now)).counts).toMatchObject({ on_leave: 0, not_started: 1 });
+    expect((await myToday(sales(), ist('10:00:00', addDays(day, 6)))).state).toBe('weekly_holiday');
+  });
+
+  it('second half: punching out waits for the end of the working hours again; a day already over stays', async () => {
+    const l = await make({ startDate: asDate(D), endDate: asDate(D), half: 'SECOND' });
+    await punchAt(ist('09:00:00'), 'IN');
+    await cancelLeave(boss(), l.id, '', ist('12:00:00'));
+    await expect(punchAt(ist('13:30:00'), 'OUT')).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY', message: expect.stringContaining('from 6:00') });
+    expect(await punchAt(ist('18:00:00'), 'OUT')).toMatchObject({ state: 'completed' });
+    await clear();
+    const l2 = await make({ startDate: asDate(D), endDate: asDate(D), half: 'SECOND' });
+    await punchAt(ist('09:00:00'), 'IN'); const out = await punchAt(ist('13:30:00'), 'OUT');
+    const was = await prisma.attendance.findUniqueOrThrow({ where: { id: out.id } });
+    await cancelLeave(boss(), l2.id, '', ist('15:00:00'));
+    expect(await prisma.attendance.findUniqueOrThrow({ where: { id: out.id } })).toEqual(was);
+  });
+
+  it('first half: the day is judged from its start again, that day or later, and nobody else\'s', async () => {
+    for (const now of [ist('15:00:00'), ist('15:00:00', addDays(D, 3))]) {
+      await clear();
+      const l = await make({ startDate: asDate(D), endDate: asDate(D), half: 'FIRST' }), r = await punchAt(ist('13:30:00'), 'IN');
+      expect(r).toMatchObject({ timing: 'ON_TIME', onTimeUntil: '13:35', lateUntil: '14:00' });
+      const other = await prisma.attendance.create({ data: { userId: saraId, date: asDate(D), timeZone: 'Asia/Kolkata', punchInAt: ist('13:40:00'), timing: 'LATE', onTimeUntil: '13:35', lateUntil: '14:00' } });
+      await cancelLeave(boss(), l.id, '', now);
+      expect(await prisma.attendance.findUniqueOrThrow({ where: { id: r.id } })).toMatchObject({ timing: 'HALF_DAY', onTimeUntil: '09:05', lateUntil: '09:30', punchInAt: ist('13:30:00') });
+      expect(await prisma.attendance.findUniqueOrThrow({ where: { id: other.id } })).toEqual(other);
+    }
+  });
+
+  it('first half, the same day after the working hours changed: goes back to the times in force', async () => {
+    const l = await make({ startDate: asDate(D), endDate: asDate(D), half: 'FIRST' }), r = await punchAt(ist('13:30:00'), 'IN');
+    await prisma.setting.create({ data: { key: 'attendance.hours', value: { start: '09:00', end: '17:00', timeZone: 'Asia/Kolkata' } } });
+    await cancelLeave(boss(), l.id, '', ist('15:00:00'));
+    expect(await prisma.attendance.findUniqueOrThrow({ where: { id: r.id } })).toMatchObject({ timing: 'HALF_DAY', onTimeUntil: '09:05', lateUntil: '09:30' });
+  });
+});
+
 describe('Sundays and leave', () => {
   const SUNDAY = 'Sunday is a weekly holiday. Leave is not required for this day.';
   const clear = async () => { await clearDay(); await prisma.leaveRequest.deleteMany({}); await prisma.notification.deleteMany({}); };
@@ -1043,6 +1267,69 @@ describe('Sundays and leave', () => {
   });
 });
 
+describe('the company\'s time zone', () => {
+  const IST = 'Asia/Kolkata', at = (d: string, time: string) => new Date(`${d}T${time}+05:30`);
+  const person = (userId: string, name = 'Sam Sales') => ({ userId, name, roleKey: null, roleType: 'SALES' }) as unknown as Parameters<typeof punch>[0];
+  const boss = () => ({ userId: adminId, name: 'Ada Admin', roleKey: 'ADMIN', roleType: 'GENERAL' }) as unknown as Parameters<typeof setHours>[0];
+  const punchAt = (userId: string, now: Date, tz: string, kind: 'IN' | 'OUT' = 'IN') => punch(person(userId), kind, { token: captureToken(userId, kind, now).token, tz, location: null, locationError: 'denied' }, jpeg(), now);
+  const clear = async () => { await clearDay(); await prisma.leaveRequest.deleteMany({}); await prisma.attendanceRule.deleteMany({}); await prisma.setting.deleteMany({ where: { key: 'attendance.hours' } }); };
+  beforeEach(clear);
+  afterAll(async () => { await clear(); await dayIsOver(); });
+
+  it('decides the day and the result for everyone before any hours are saved, whatever their phones say', async () => {
+    // Monday 8 June 2026, 11:00 in India: 06:30 in London, and still Sunday evening in Honolulu.
+    const now = at('2026-06-08', '11:00:00');
+    for (const [userId, tz] of [[samId, IST], [saraId, 'Europe/London'], [devId, 'Pacific/Honolulu']] as const) {
+      expect(await myToday(person(userId), now), tz).toMatchObject({ date: '2026-06-08', state: 'not_started', hours: { start: '09:00', end: '18:00', timeZone: IST } });
+      expect(await punchAt(userId, now, tz), tz).toMatchObject({ date: '2026-06-08', timing: 'HALF_DAY', timeZone: IST });
+      await expect(punchAt(userId, at('2026-06-08', '17:59:00'), tz, 'OUT'), tz).rejects.toMatchObject({ code: 'CHECKOUT_TOO_EARLY', message: expect.stringContaining('6:00') });
+      expect(await punchAt(userId, at('2026-06-08', '18:00:00'), tz, 'OUT'), tz).toMatchObject({ state: 'completed', workedMinutes: 420 });
+    }
+    // The device's zone is noted only when it shows another time; the older name of the same zone does not.
+    await clearDay();
+    const noted = async () => (await prisma.auditLog.findFirstOrThrow({ where: { action: 'attendance.punch_in' }, orderBy: { createdAt: 'desc' } })).details;
+    await punchAt(samId, now, 'Asia/Calcutta'); expect(await noted()).not.toHaveProperty('Time zone of the device');
+    await punchAt(saraId, now, 'Europe/London'); expect(await noted()).toMatchObject({ 'Time zone of the device': 'Europe/London' });
+  });
+
+  it('starts and ends the Sunday holiday at midnight in the company, in attendance, the report and leave', async () => {
+    const sat = at('2026-06-06', '23:59:00'), sun = at('2026-06-07', '00:01:00'), last = at('2026-06-07', '23:59:00'), mon = at('2026-06-08', '00:01:00');
+    const states = await Promise.all([sat, sun, last, mon].map(async (now) => { const d = await myToday(person(samId), now); return [d.date, d.state]; }));
+    expect(states).toEqual([['2026-06-06', 'not_started'], ['2026-06-07', 'weekly_holiday'], ['2026-06-07', 'weekly_holiday'], ['2026-06-08', 'not_started']]);
+    const was = await prisma.user.findUniqueOrThrow({ where: { id: samId }, select: { createdAt: true } });
+    await prisma.user.update({ where: { id: samId }, data: { createdAt: new Date('2026-05-01') } });
+    // A whole week: six working days and Sunday. The report has no row for a day that has not started in the company.
+    const report = async (now: Date) => (await adminRows({ from: '2026-06-01', to: '2026-06-08', userId: samId }, now)).rows.map((r) => [r.date.slice(8), r.state]);
+    expect(await report(last)).toEqual([['07', 'weekly_holiday'], ...['06', '05', '04', '03', '02', '01'].map((d) => [d, 'not_started'])]);
+    expect((await report(mon))[0]).toEqual(['08', 'not_started']);
+    await prisma.user.update({ where: { id: samId }, data: was });
+    // Leave: Saturday is still today at 23:59 in India, and the past two minutes later. Friday to Monday is three days.
+    const ask = (startDate: string, endDate: string, now: Date) => requestLeave(person(samId), { type: 'CASUAL', startDate, endDate, half: null, reason: 'Trip' }, now);
+    expect((await ask('2026-06-06', '2026-06-06', sat)).days).toBe(1);
+    await prisma.leaveRequest.deleteMany({});
+    await expect(ask('2026-06-06', '2026-06-06', sun)).rejects.toMatchObject({ details: { startDate: PAST_LEAVE } });
+    expect((await ask('2026-06-12', '2026-06-15', mon)).days).toBe(3);
+  });
+
+  it('is changed only on purpose, judging today again and leaving earlier days', async () => {
+    const before = await punchAt(samId, at('2026-06-08', '10:00:00'), IST); // half day
+    await punchAt(samId, at('2026-06-08', '18:00:00'), IST, 'OUT');
+    const today = await punchAt(samId, at('2026-06-09', '10:00:00'), IST);
+    const row = async (id: string) => { const r = await prisma.attendance.findUniqueOrThrow({ where: { id } }); return [r.timing, r.timeZone, dayIn(r.date, 'UTC')]; };
+    // New hours alone move no clock.
+    await setHours(boss(), { start: '09:00', end: '17:30' }, at('2026-06-09', '11:00:00'));
+    expect([await row(before.id), await row(today.id)]).toEqual([['HALF_DAY', IST, '2026-06-08'], ['HALF_DAY', IST, '2026-06-09']]);
+    // 10:00 in India is 08:30 in Dubai.
+    await setHours(boss(), { start: '09:00', end: '17:30', tz: 'Asia/Dubai' }, at('2026-06-09', '11:00:00'));
+    expect([await row(before.id), await row(today.id)]).toEqual([['HALF_DAY', IST, '2026-06-08'], ['ON_TIME', 'Asia/Dubai', '2026-06-09']]);
+    expect((await prisma.auditLog.findFirstOrThrow({ where: { action: 'attendance.hours' }, orderBy: { createdAt: 'desc' } })).details).toEqual({ 'Time zone': { from: IST, to: 'Asia/Dubai' } });
+    // Rules follow the same clock, so hours and rules cannot disagree.
+    const r = await createRule(boss(), { startDate: '2026-06-09', onTimeUntil: '08:00', lateUntil: '08:15' }, at('2026-06-09', '11:00:00'));
+    expect(r).toMatchObject({ today: '2026-06-09', timeZone: 'Asia/Dubai', rules: [{ timeZone: 'Asia/Dubai' }] });
+    expect(await row(today.id)).toEqual(['HALF_DAY', 'Asia/Dubai', '2026-06-09']);
+  });
+});
+
 describe('Sundays in attendance', () => {
   // 7 June 2026 is a Sunday.
   const IST = 'Asia/Kolkata', SAT = '2026-06-06', SUN = '2026-06-07', MON = '2026-06-08', at = (d: string, time: string) => new Date(`${d}T${time}+05:30`);
@@ -1050,7 +1337,7 @@ describe('Sundays in attendance', () => {
   const punchAt = (now: Date, kind: 'IN' | 'OUT') => punch(sales(), kind, { token: captureToken(samId, kind, now).token, tz: IST, location: null, locationError: 'denied' }, jpeg(), now);
   const clear = async () => { await clearDay(); await prisma.leaveRequest.deleteMany({}); await prisma.setting.deleteMany({ where: { key: 'attendance.hours' } }); };
   const made: { id: string; createdAt: Date }[] = [];
-  const list = (more: object = {}) => adminRows({ from: SAT, to: MON, userId: samId, tz: IST, ...more }, at(MON, '20:00:00'));
+  const list = (more: object = {}) => adminRows({ from: SAT, to: MON, userId: samId, ...more }, at(MON, '20:00:00'));
   beforeAll(async () => {
     made.push(...await prisma.user.findMany({ where: { id: { in: [samId, saraId, devId] } }, select: { id: true, createdAt: true } }));
     await prisma.user.updateMany({ where: { id: { in: made.map((u) => u.id) } }, data: { createdAt: new Date('2026-05-01') } });
@@ -1065,14 +1352,14 @@ describe('Sundays in attendance', () => {
     expect(r.rows.map((x) => [x.date, x.state, x.leave?.type ?? null])).toEqual([[MON, 'on_leave', 'CASUAL'], [SUN, 'weekly_holiday', null], [SAT, 'on_leave', 'CASUAL']]);
     expect(r.counts).toEqual({ not_started: 0, working: 0, completed: 0, incomplete: 0, on_leave: 2, weekly_holiday: 1 }); // as many days on leave as the request has
     expect((await list({ status: 'weekly_holiday' })).rows.map((x) => x.date)).toEqual([SUN]);
-    expect(await myToday(sales(), IST, at(SUN, '10:00:00'))).toMatchObject({ date: SUN, state: 'weekly_holiday', leave: null, record: null, canPunchIn: true });
-    expect(await myToday(sales(), IST, at(MON, '10:00:00'))).toMatchObject({ date: MON, state: 'on_leave', leave: { type: 'CASUAL' } });
+    expect(await myToday(sales(), at(SUN, '10:00:00'))).toMatchObject({ date: SUN, state: 'weekly_holiday', leave: null, record: null, canPunchIn: true });
+    expect(await myToday(sales(), at(MON, '10:00:00'))).toMatchObject({ date: MON, state: 'on_leave', leave: { type: 'CASUAL' } });
     expect((await admin.get('/attendance?tz=UTC&status=weekly_holiday')).status).toBe(200);
   });
 
   it('count as worked for someone who does punch in', async () => {
     await punchAt(at(SUN, '09:00:00'), 'IN');
-    expect(await myToday(sales(), IST, at(SUN, '12:00:00'))).toMatchObject({ state: 'working', record: { timing: 'ON_TIME' } });
+    expect(await myToday(sales(), at(SUN, '12:00:00'))).toMatchObject({ state: 'working', record: { timing: 'ON_TIME' } });
     await punchAt(at(SUN, '18:00:00'), 'OUT');
     const r = await list();
     expect(r.rows.map((x) => [x.date, x.state])).toEqual([[MON, 'not_started'], [SUN, 'completed'], [SAT, 'not_started']]);

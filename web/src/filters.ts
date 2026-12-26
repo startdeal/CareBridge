@@ -1,5 +1,6 @@
 import { useCallback } from 'react';
 import { useSearchParams } from 'react-router';
+import { clockIn, dayIn } from '@sscc/shared';
 
 /** Filters live in the address bar, so they survive a refresh and can be shared. */
 export function useFilters() {
@@ -21,6 +22,10 @@ export const dayStart = (d: string) => (validDay(d) ? new Date(`${d}T00:00:00`).
 export const dayEnd = (d: string) => (validDay(d) ? new Date(`${d}T23:59:59.999`).toISOString() : '');
 export const isoDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 export const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+/** Attendance is kept, and shown, on the company's clock wherever the viewer is: "9:05 AM". */
+export const clockTime = (d: string, tz: string) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: tz }).format(new Date(d));
+/** Names the company's time zone to someone whose device shows another time; nothing for everyone else. */
+export const otherClock = (tz: string) => { const d = new Date(); return isoDay(d) === dayIn(d, tz) && clockIn(d, timeZone()) === clockIn(d, tz) ? '' : ` (${tz} time)`; };
 /** "2026-12" for this month, or `ahead` months from it, in the viewer's time zone. */
 export const monthKey = (ahead = 0) => { const d = new Date(); return isoDay(new Date(d.getFullYear(), d.getMonth() + ahead, 1)).slice(0, 7); };
 const monthStart = (key: string, ahead = 0) => { const [y, m] = key.split('-').map(Number) as [number, number]; return new Date(y, m - 1 + ahead, 1); };

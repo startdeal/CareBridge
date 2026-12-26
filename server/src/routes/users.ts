@@ -6,6 +6,7 @@ import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/erro
 import { emailField, idField, pageFields, paged, paging, param, parse, required, text } from '../lib/http.ts';
 import { isUniqueViolation, prisma, transaction, type Tx } from '../lib/prisma.ts';
 import { requirePermission } from '../middleware/auth.ts';
+import { auditScope } from '../services/access.ts';
 import { actorOf, can, type Auth } from '../services/context.ts';
 import { audit, diff } from '../services/records.ts';
 import { permissionList, reviewPermissions } from '../services/permissions.ts';
@@ -96,7 +97,7 @@ usersRouter.get('/:id', async (req, res) => {
 
 usersRouter.get('/:id/activity', async (req, res) => {
   const q = parse(z.object(pageFields), req.query);
-  const where = { actorId: param(req, 'id') };
+  const where = { AND: [auditScope(req.auth), { actorId: param(req, 'id') }] };
   const [items, total] = await Promise.all([prisma.auditLog.findMany({ where, ...paging(q), orderBy: { createdAt: 'desc' }, select: { id: true, action: true, entityType: true, entityName: true, actorName: true, details: true, createdAt: true } }), prisma.auditLog.count({ where })]);
   // Details only to name what happened (e.g. who a lead was assigned to): the stored fields are not sent.
   res.json(paged((await describeAudit(items)).map(({ details: _, people: __, ...x }) => x), total, q));

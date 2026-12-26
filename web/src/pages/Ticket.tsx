@@ -1,14 +1,14 @@
 import { useId, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { Building2, CircleCheckBig, UserRound, FilePlus2, Lock, Mail, MessageSquare, Pencil, Phone, Play, Plus, RotateCcw, Trash2, Wrench } from 'lucide-react';
+import { Building2, CircleCheckBig, ClipboardPen, UserRound, FilePlus2, Lock, Mail, MessageSquare, Pencil, Phone, Play, Plus, RotateCcw, Trash2, Wrench } from 'lucide-react';
 import { CATEGORY_LABEL, isFinished, nextStatuses, PRIORITY_HELP, PROPOSAL_TICKET_STATUSES, STATUS_LABEL, TICKET_CATEGORIES, type Permission, type Priority, type TicketStatus } from '@sscc/shared';
-import { api, ApiError, useAction, useGet, type Note, type Person, type Reply, type SupportFee, type Ticket, type TicketFee } from '../api.ts';
+import { api, ApiError, useAction, useGet, type Note, type Person, type Reply, type ReplyDelivery, type SupportFee, type Ticket, type TicketFee } from '../api.ts';
 import { Expandable } from '../components/Expandable.tsx';
 import { FileList, FilePicker, withFiles } from '../components/Files.tsx';
 import { PrioritySwitch } from '../components/PrioritySwitch.tsx';
 import { Timeline } from '../components/Timeline.tsx';
 import { useCan, useMe } from '../session.tsx';
-import { Ago, Avatar, Button, CurrencySelect, cx, DueBadge, Field, fmtTime, FormDialog, Load, money, PageHeader, PriorityBadge, ProposalBadge, StatusBadge, Tabs, Tag, useConfirm } from '../ui.tsx';
+import { Ago, Avatar, Button, CurrencySelect, cx, DueBadge, Field, fmtTime, FormDialog, Load, money, PageHeader, PriorityBadge, ProposalBadge, StatusBadge, Tabs, Tag, toast, useConfirm } from '../ui.tsx';
 import { PaymentList, ProposalForm, ProposalView } from './Services.tsx';
 
 export function TicketPage() {
@@ -327,14 +327,25 @@ function Proposals({ t }: { t: Ticket }) {
 }
 
 // ---------- Conversation ----------
+/** What happened to a staff reply after it was saved. Delivered means SocialSell has it, not that the customer read it. */
+const DELIVERY: Record<ReplyDelivery, { text: string; className: string }> = {
+  QUEUED: { text: 'Queued for SocialSell', className: 'text-muted' },
+  DELIVERED: { text: 'Delivered to SocialSell', className: 'text-good' },
+  FAILED: { text: 'Could not be delivered to SocialSell. The customer has not received it.', className: 'text-urgent-text' },
+  NOT_SENT: { text: 'Saved in CareBridge only. The customer was not notified.', className: 'text-wait' },
+};
+
 function Message({ r, t }: { r: Reply; t: Ticket }) {
   const customer = r.authorType === 'CUSTOMER';
   return (
     <li className="border-b border-line py-5">
-      <p className="mb-1.5 flex flex-wrap items-baseline gap-x-2"><span className="font-medium break-words">{r.authorName}</span><span className={cx('text-sm', customer ? 'text-muted' : 'text-accent')}>{customer ? 'Customer' : 'Support'}</span><Ago d={r.createdAt} className="ml-auto text-sm text-muted" /></p>
+      <p className="mb-1.5 flex flex-wrap items-baseline gap-x-2">{r.recordedBy
+        ? <><span className="font-medium break-words"><ClipboardPen size={15} className="mr-1.5 inline align-[-2px] text-muted" aria-hidden />Recorded by {r.recordedBy.name}</span><span className="text-sm break-words text-muted">Customer message from {r.authorName}</span></>
+        : <><span className="font-medium break-words">{r.authorName}</span><span className={cx('text-sm', customer ? 'text-muted' : 'text-accent')}>{customer ? 'Customer' : 'Support'}</span></>}<Ago d={r.createdAt} className="ml-auto text-sm text-muted" /></p>
       <div className="min-w-0">
         <Expandable text={r.body} className="max-w-[70ch] leading-relaxed" />
         {r.attachments.length > 0 && <div className="mt-3"><FileList files={r.attachments} ticketId={t.id} /></div>}
+        {r.delivery && <p className={cx('mt-2 text-sm', DELIVERY[r.delivery].className)}>{DELIVERY[r.delivery].text}</p>}
       </div>
     </li>
   );
@@ -346,6 +357,12 @@ const NoteItem = ({ n, t }: { n: Note; t: Ticket }) => (
     {n.attachments.length > 0 && <div className="mt-3"><FileList files={n.attachments} ticketId={t.id} /></div>}
   </li>
 );
+
+/** What recording a customer's message does besides adding it, said before it is done (addReply in the API). */
+const recordingEffect = (t: Ticket) => `The message will show as recorded by you and is not sent to ${t.customer.name}. ${
+  t.status === 'COMPLETED' ? 'This ticket is completed: recording the message reopens it.'
+    : t.status === 'WAITING_FOR_CUSTOMER' ? `The ticket stops waiting for the customer and moves to ${STATUS_LABEL[t.assignee ? 'IN_PROGRESS' : 'UNDER_REVIEW']}.`
+      : 'The ticket status stays as it is.'}${t.sourceTicketId && (t.status === 'COMPLETED' || t.status === 'WAITING_FOR_CUSTOMER') ? ' SocialSell gets the new status if this ticket sends updates there.' : ''} Others following the ticket are notified.`;
 
 /** Closed or rejected: the conversation continues only after reopening it. */
 const isEnded = (t: Ticket) => t.status === 'CLOSED' || t.status === 'REJECTED';
@@ -359,8 +376,14 @@ function Composer({ t, kind }: { t: Ticket; kind: 'reply' | 'note' }) {
   // Files on replies reach no one in SocialSell, so SocialSell tickets take them only on internal notes. Manual tickets
   // keep them: staff log files the customer sent by email.
   const filesAllowed = note || !t.sourceTicketId;
-  const send = useAction(() => api.post(`/tickets/${t.id}/${note ? 'notes' : 'replies'}`, withFiles({ body, ...(!note && { fromCustomer: String(fromCustomer) }) }, files)), {
-    done: note ? 'Note added' : fromCustomer ? 'Customer message logged' : 'Reply sent', onDone: () => { setBody(''); setFiles([]); setFromCustomer(false); },
+  const send = useAction(() => api.post<{ delivery?: ReplyDelivery | null }>(`/tickets/${t.id}/${note ? 'notes' : 'replies'}`, withFiles({ body, ...(!note && { fromCustomer: String(fromCustomer) }) }, files)), {
+    done: note ? 'Note added' : fromCustomer ? (t.status === 'COMPLETED' ? 'Customer message recorded and ticket reopened' : 'Customer message recorded') : undefined,
+    onDone: ({ delivery }) => {
+      setBody(''); setFiles([]); setFromCustomer(false);
+      // The server says whether the reply is on its way to SocialSell, or only saved here with nobody to receive it.
+      if (delivery === 'NOT_SENT') toast.warn('Reply saved in CareBridge only. The customer was not notified, because this ticket has no SocialSell address to send it to.');
+      else if (delivery) toast.success('Reply queued for SocialSell');
+    },
   });
   const ready = !!body.trim() && !send.isPending;
   return (
@@ -369,9 +392,10 @@ function Composer({ t, kind }: { t: Ticket; kind: 'reply' | 'note' }) {
       <textarea id={id} rows={4} value={body} onChange={(e) => setBody(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && ready) send.mutate(); }} className={cx('input mb-2', note && 'note')} placeholder={note ? 'Write a note for your team' : fromCustomer ? `What did ${t.customer.name} say?` : `Reply to ${t.customer.name}`} />
       <MaybeFiles allowed={filesAllowed} files={files} onChange={setFiles}>
         <div className="flex flex-wrap items-center gap-3">
-          {!note && <label className="flex items-center gap-2 text-sm text-muted"><input type="checkbox" className="size-4" checked={fromCustomer} onChange={(e) => setFromCustomer(e.target.checked)} />This is a message from the customer</label>}
+          {!note && <label className="flex items-center gap-2 text-sm text-muted"><input type="checkbox" className="size-4" checked={fromCustomer} onChange={(e) => setFromCustomer(e.target.checked)} aria-describedby={fromCustomer ? `${id}-effect` : undefined} />Log customer message</label>}
           <Button kind="primary" type="submit" icon={note ? Lock : MessageSquare} busy={send.isPending} disabled={!body.trim()}>{note ? 'Add note' : fromCustomer ? 'Log message' : 'Send reply'}</Button>
         </div>
+        {!note && fromCustomer && <p id={`${id}-effect`} className="mt-2 max-w-[70ch] text-sm text-muted">{recordingEffect(t)}</p>}
       </MaybeFiles>
     </form>
   );

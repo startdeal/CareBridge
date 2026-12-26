@@ -3,6 +3,7 @@ import { FileClock } from 'lucide-react';
 import { permissionLabel } from '@sscc/shared';
 import { useGet, withQuery, type Page } from '../api.ts';
 import { dayEnd, dayStart, useFilters } from '../filters.ts';
+import { useCan } from '../session.tsx';
 import { DateFilter, Empty, fmtTime, Load, PageHeader, Pager, SearchBox, useLastPage } from '../ui.tsx';
 
 interface Entry {
@@ -17,7 +18,7 @@ const LABELS: Record<string, string> = {
   'proposal.create': 'Created proposal', 'proposal.update': 'Edited proposal', 'proposal.status': 'Moved proposal', 'proposal.resend': 'Sent proposal to SocialSell again', 'proposal.delete': 'Deleted proposal', 'proposal.sync_socialsell': 'Synced proposals to SocialSell', 'payment.received': 'Payment received', 'payment.refunded': 'Payment refunded', 'payment.refund': 'Refunded a payment', 'ticket.estimate': 'Changed cost estimate', 'ticket.fee.apply': 'Applied a fee to a ticket', 'ticket.fee.cancel': 'Cancelled a ticket fee', 'fee.create': 'Added a fee', 'fee.update': 'Edited a fee', 'service.create': 'Added service', 'service.update': 'Edited service', 'service.delete': 'Deleted service',
   'user.create': 'Added user', 'user.update': 'Edited user', 'user.update_self': 'Updated own name', 'user.activate': 'Activated user', 'user.deactivate': 'Deactivated user', 'user.reset_password': 'Reset password of',
   'lead.create': 'Added lead', 'lead.update': 'Edited lead', 'lead.stage': 'Moved lead', 'lead.assign': 'Assigned lead', 'lead.bulk_assign': 'Assigned leads in bulk:', 'lead.convert': 'Converted lead', 'sales.target': 'Changed sales target of', 'customer.follow_up': 'Changed a follow-up with',
-  'attendance.punch_in': 'Punched in:', 'attendance.punch_out': 'Punched out:', 'leave.request': 'Asked for leave:', 'leave.update': 'Edited leave request:', 'leave.withdraw': 'Withdrew leave request:', 'leave.approve': 'Approved leave of', 'leave.reject': 'Rejected leave of',
+  'attendance.punch_in': 'Punched in:', 'attendance.punch_out': 'Punched out:', 'leave.request': 'Asked for leave:', 'leave.update': 'Edited leave request:', 'leave.withdraw': 'Withdrew leave request:', 'leave.approve': 'Approved leave of', 'leave.reject': 'Rejected leave of', 'leave.cancel': 'Cancelled approved leave of',
   'attendance.hours': 'Changed:', 'attendance.checkout_request': 'Asked for early checkout:', 'attendance.checkout_approve': 'Approved early checkout of', 'attendance.checkout_reject': 'Rejected early checkout of',
   'attendance.office': 'Changed:', 'attendance.rule_create': 'Added time rule:', 'attendance.rule_update': 'Edited time rule:', 'attendance.rule_delete': 'Deleted time rule:',
   'role.create': 'Created role', 'role.update': 'Edited role', 'role.delete': 'Deleted role', 'permission.sync': 'Updated the', 'permission.review': 'Marked as seen: new', 'settings.update': 'Changed settings', 'report.export': 'Exported report',
@@ -49,6 +50,7 @@ const Details = ({ x }: { x: Entry }) => {
 };
 
 export function Audit() {
+  const can = useCan();
   const f = useFilters();
   const q = useGet<Page<Entry>>(withQuery('/audit', { page: f.get('page') || 1, pageSize: 50, q: f.get('q'), entityType: f.get('type'), from: dayStart(f.get('from')), to: dayEnd(f.get('to')) }), { keep: true });
   useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
@@ -59,7 +61,7 @@ export function Audit() {
       <section className="min-w-0">
         <div className="filters grid grid-cols-2 gap-2 !pt-0 sm:flex">
           <SearchBox className="col-span-2 sm:flex-1" value={f.get('q')} onChange={setQ} placeholder="Search by person, action or record" />
-          <select aria-label="Records" className="input max-sm:col-span-2 sm:!w-36" value={f.get('type')} onChange={(e) => f.set({ type: e.target.value })}><option value="">Everything</option>{['Ticket', 'Customer', 'Lead', 'SalesTarget', 'Proposal', 'TicketFee', 'SupportFee', 'Service', 'User', 'Role', 'Settings', 'Company', 'Installation', 'ApiKey', 'Webhook', 'Report', 'Attendance', 'EarlyCheckout', 'LeaveRequest', 'AttendanceRule'].map((t) => <option key={t} value={t}>{RECORD[t] ?? t}</option>)}</select>
+          <select aria-label="Records" className="input max-sm:col-span-2 sm:!w-36" value={f.get('type')} onChange={(e) => f.set({ type: e.target.value })}><option value="">Everything</option>{['Ticket', 'Customer', 'Lead', 'SalesTarget', 'Proposal', 'TicketFee', 'SupportFee', 'Service', 'User', 'Role', 'Settings', 'Company', 'Installation', 'ApiKey', 'Webhook', 'Report', ...(can('attendance.view_all') ? ['Attendance', 'EarlyCheckout', 'LeaveRequest'] : []), 'AttendanceRule'].map((t) => <option key={t} value={t}>{RECORD[t] ?? t}</option>)}</select>
           <DateFilter aria-label="From" className="input sm:!w-38" value={f.get('from')} onChange={(from) => f.set({ from })} />
           <DateFilter aria-label="To" className="input sm:!w-38" value={f.get('to')} onChange={(to) => f.set({ to })} />
         </div>

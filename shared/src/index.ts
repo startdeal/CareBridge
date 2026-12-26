@@ -253,9 +253,9 @@ export function leaveDays(from: string, to: string) {
   const total = b - a + 1, sundays = sundaysUpTo(b) - sundaysUpTo(a - 1);
   return { total, sundays, leave: total - sundays };
 }
-export const LEAVE_STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN'] as const;
+export const LEAVE_STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN', 'CANCELLED'] as const;
 export type LeaveStatus = (typeof LEAVE_STATUSES)[number];
-export const LEAVE_STATUS_LABEL: Record<LeaveStatus, string> = { PENDING: 'Pending', APPROVED: 'Approved', REJECTED: 'Rejected', WITHDRAWN: 'Withdrawn' };
+export const LEAVE_STATUS_LABEL: Record<LeaveStatus, string> = { PENDING: 'Pending', APPROVED: 'Approved', REJECTED: 'Rejected', WITHDRAWN: 'Withdrawn', CANCELLED: 'Cancelled' };
 /** Why a punch has no location. */
 export const LOCATION_ERRORS = ['denied', 'unavailable', 'timeout', 'unsupported'] as const;
 export type LocationError = (typeof LOCATION_ERRORS)[number];
@@ -266,8 +266,22 @@ export type AttendanceTiming = (typeof ATTENDANCE_TIMINGS)[number];
 export const ATTENDANCE_TIMING_LABEL: Record<AttendanceTiming, string> = { ON_TIME: 'Present / On Time', LATE: 'Late Coming', HALF_DAY: 'Half Day' };
 /** The punch-in times used on days no rule set by Admin covers ("HH:MM", 24-hour). */
 export const STANDARD_PUNCH_TIMES = { onTimeUntil: '09:05', lateUntil: '09:30' } as const;
-/** The working hours used until Admin saves their own. Punching out before the end needs an approved request. */
-export const STANDARD_WORKING_HOURS = { start: '09:00', end: '18:00' } as const;
+/**
+ * The working hours, and the company's time zone, used until Admin saves their own. Punching out before the end needs an
+ * approved request. The time zone decides which day it is and what the clock says for everyone's attendance and leave.
+ */
+export const STANDARD_WORKING_HOURS = { start: '09:00', end: '18:00', timeZone: 'Asia/Kolkata' } as const;
+/** "YYYY-MM-DD" of an instant, in a time zone. */
+export const dayIn = (d: Date, tz: string) => new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+/** "HH:MM", 24-hour, of an instant, in a time zone. */
+export const clockIn = (d: Date, tz: string) => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(d);
+/** The moment a clock in `tz` shows this day and time. Twice, for a clock change between the first guess and the answer. */
+export function instantAt(day: string, time: string, tz: string) {
+  const want = Date.parse(`${day}T${time}:00Z`);
+  let t = want;
+  for (let i = 0; i < 2; i++) t += want - Date.parse(`${dayIn(new Date(t), tz)}T${clockIn(new Date(t), tz)}:00Z`);
+  return new Date(t);
+}
 export const PAST_LEAVE = 'You cannot apply for leave on past dates.';
 /** Which of the dates asks for leave before today, if either. A request being changed (`was`) may keep the days it already has. */
 export function pastLeave(today: string, next: { startDate: string; endDate: string }, was?: { startDate: string; endDate: string }): 'startDate' | 'endDate' | null {

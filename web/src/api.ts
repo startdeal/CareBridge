@@ -90,7 +90,9 @@ export interface TicketRow {
   /** The ticket's deadline; staff only. */
   sla: TicketSla | null;
 }
-export interface Reply { id: string; authorType: 'USER' | 'CUSTOMER'; authorName: string; body: string; createdAt: string; attachments: FileInfo[] }
+/** Where a staff reply got to; NOT_SENT: only saved here, nothing could receive it. */
+export type ReplyDelivery = 'QUEUED' | 'DELIVERED' | 'FAILED' | 'NOT_SENT';
+export interface Reply { id: string; authorType: 'USER' | 'CUSTOMER'; authorName: string; /** The team member who recorded a customer's message; null when the customer sent it, and for staff replies. */ recordedBy: { id: string | null; name: string } | null; body: string; createdAt: string; attachments: FileInfo[]; /** Null for the customer's own message. */ delivery: ReplyDelivery | null }
 export interface Note { id: string; author: Person; body: string; createdAt: string; attachments: FileInfo[] }
 export interface ProposalBrief { id: string; number: string; title: string; status: ProposalStatus; estimatedPrice: string | null; currency: string; estimatedDays?: number | null; createdAt: string }
 export interface Ticket extends Omit<TicketRow, 'customer' | '_count'> {
@@ -184,9 +186,10 @@ export interface PaymentRow extends PaymentInfo {
 export interface Punch { id: string; kind: 'IN' | 'OUT'; latitude: number | null; longitude: number | null; accuracy: number | null; locatedAt: string | null; locationError: LocationError | null; createdAt: string; photoUrl: string }
 /** A request to punch out before the working hours end; one for each day. */
 export interface EarlyCheckout { id: string; leaveAt: string; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; decidedBy: Person | null }
-export interface EarlyCheckoutRequest extends EarlyCheckout { date: string; punchInAt: string; user: Pick<Employee, 'id' | 'name' | 'role'> }
-/** Working hours (Admin only). timeZone is null while the standard ones apply. */
-export interface WorkingHours { hours: { start: string; end: string; timeZone: string | null }; standard: { start: string; end: string } }
+export interface EarlyCheckoutRequest extends EarlyCheckout { date: string; timeZone: string; punchInAt: string; user: Pick<Employee, 'id' | 'name' | 'role'> }
+/** Working hours, with the company's time zone: the one used for all attendance and leave. */
+export interface Hours { start: string; end: string; timeZone: string }
+export interface WorkingHours { hours: Hours; standard: Hours }
 /** Someone attendance is kept for, with their role. */
 export interface Employee extends Person { email: string; isActive: boolean; role: { name: string; type: RoleType } }
 export interface AttendanceRecord {
@@ -198,15 +201,15 @@ export interface AttendanceRecord {
   earlyCheckout: EarlyCheckout | null;
   user: Employee; punches: Punch[];
 }
-export interface MyDay { date: string; state: AttendanceState; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; half: LeaveHalf | null; startDate: string; endDate: string } | null; canPunchIn: boolean; canPunchOut: boolean; hours: { start: string; end: string }; checkout: { endsAt: string; from: string; canRequest: boolean } | null; pendingLeave: number; geofence: { radius: number; maxAccuracy: number } | null }
-/** Punch-in times (Admin only). "HH:MM", in the rule's time zone; newest start first. */
+export interface MyDay { date: string; state: AttendanceState; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; half: LeaveHalf | null; startDate: string; endDate: string } | null; canPunchIn: boolean; canPunchOut: boolean; hours: Hours; checkout: { endsAt: string; from: string; canRequest: boolean } | null; pendingLeave: number; geofence: { radius: number; maxAccuracy: number } | null }
+/** Punch-in times (Admin only). "HH:MM", in the company's time zone (`timeZone` of the list, as is `today`); newest start first. */
 export interface AttendanceRule { id: string; startDate: string; onTimeUntil: string; lateUntil: string; timeZone: string; state: 'in_force' | 'upcoming' | 'ended' }
-export interface AttendanceRules { rules: AttendanceRule[]; standard: { onTimeUntil: string; lateUntil: string } }
+export interface AttendanceRules { rules: AttendanceRule[]; standard: { onTimeUntil: string; lateUntil: string }; today: string; timeZone: string }
 /** The office area punches must be made in (Admin only). */
 export interface OfficeSettings { office: { latitude: number; longitude: number; radius: number; updatedAt: string | null; updatedBy: { name: string } | null } | null; limits: { radiusMin: number; radiusMax: number; maxAccuracy: number } }
 /** Whether a location reading would be accepted at the office; the office's own position is not sent. */
 export type LocationCheck = { required: false } | { required: true; inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number };
 export interface AttendanceRow { key: string; date: string; state: AttendanceState; user: Employee; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; half: LeaveHalf | null } | null }
 /** `half` is set for half a day off, and `days` is then 0.5. */
-export interface LeaveRequest { id: string; type: LeaveType; startDate: string; endDate: string; half: LeaveHalf | null; days: number; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; updatedAt: string; user: Employee; decidedBy: Person | null }
-export interface AttendanceSummary { date: string; people: number; working: number; completed: number; not_started: number; on_leave: number; weekly_holiday: number; incomplete: number; pendingLeave: number; pendingCheckouts: number }
+export interface LeaveRequest { id: string; type: LeaveType; startDate: string; endDate: string; half: LeaveHalf | null; days: number; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; updatedAt: string; user: Employee; decidedBy: Person | null; /** Set once Admin cancelled the approved leave; the decision stays as it was. */ cancelledAt: string | null; cancelledBy: Person | null; cancelReason: string }
+export interface AttendanceSummary { date: string; timeZone: string; people: number; working: number; completed: number; not_started: number; on_leave: number; weekly_holiday: number; incomplete: number; pendingLeave: number; pendingCheckouts: number }

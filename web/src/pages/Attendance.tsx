@@ -5,11 +5,11 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
 import { CalendarCheck, CalendarPlus, CircleCheckBig, Clock, ExternalLink, Hourglass, ImageOff, LogIn, LogOut, MapPin, MapPinOff, Pencil, RefreshCw, TimerOff, Undo2, UserX, type LucideIcon } from 'lucide-react';
 import {
-  ATTENDANCE_LIMITS, ATTENDANCE_ROLE_LABEL, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_STATE_LABEL, ATTENDANCE_TIMINGS, ATTENDANCE_TIMING_LABEL, isSunday, LEAVE_HALF_LABEL, LEAVE_HALVES, leaveDays, leaveLength, LEAVE_STATUSES, LEAVE_STATUS_LABEL, LEAVE_TYPES, LEAVE_TYPE_LABEL, PAST_LEAVE, pastLeave, LOCATION_ERROR_LABEL, SUNDAY_HOLIDAY,
+  ATTENDANCE_LIMITS, ATTENDANCE_ROLE_LABEL, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_STATE_LABEL, ATTENDANCE_TIMINGS, ATTENDANCE_TIMING_LABEL, clockIn, dayIn, instantAt, isSunday, LEAVE_HALF_LABEL, LEAVE_HALVES, leaveDays, leaveLength, LEAVE_STATUSES, LEAVE_STATUS_LABEL, LEAVE_TYPES, LEAVE_TYPE_LABEL, PAST_LEAVE, pastLeave, LOCATION_ERROR_LABEL, SUNDAY_HOLIDAY,
   type AttendanceState, type AttendanceTiming, type LeaveHalf, type LeaveType, type LocationError,
 } from '@sscc/shared';
 import { api, ApiError, queryClient, useAction, useGet, withQuery, type AttendanceRecord, type AttendanceRow, type AttendanceSummary as Summary, type EarlyCheckout, type Employee, type LeaveRequest, type LocationCheck, type MyDay, type Page, type Person, type Punch } from '../api.ts';
-import { isoDay, timeZone, useFilters, validDay } from '../filters.ts';
+import { clockTime, isoDay, otherClock, timeZone, useFilters, validDay } from '../filters.ts';
 import { keepsAttendance } from '../Layout.tsx';
 import { useLive } from '../live.ts';
 import { aboutDistance, mapLink, useMapConfig } from '../map.tsx';
@@ -20,15 +20,15 @@ import { AttendanceSettings, timeLabel } from './AttendanceRules.tsx';
 import { Cards, Heading } from './Dashboard.tsx';
 
 // ---------- Formatting ----------
-const clockFmt = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' });
-const clock = (d: string | null) => (d ? clockFmt.format(new Date(d)) : '–');
+/** A time of a day's record, on the clock that day was kept on. */
+const clock = (d: string | null, tz: string) => (d ? clockTime(d, tz) : '–');
 const worked = (min: number | null) => (min === null ? '–' : min < 60 ? `${min}m` : `${Math.floor(min / 60)}h ${String(min % 60).padStart(2, '0')}m`);
 const daySpan = (a: string, b: string) => (a === b ? fmtDay(a) : `${fmtDay(a)} – ${fmtDay(b)}`);
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 /** Minutes worked so far, ticking while the person is punched in. */
-function liveMinutes(r: AttendanceRecord | null, now: number) {
-  if (!r) return null;
-  return r.state === 'working' ? Math.max(0, Math.floor((now - Date.parse(r.punchInAt)) / 60_000)) : r.workedMinutes;
+function liveMinutes(r: AttendanceRecord | null, now: number, loadedAt: number) {
+  // The server's count plus the time since it was loaded, so a phone whose clock is wrong still shows the right time.
+  return r?.state === 'working' ? (r.workedMinutes ?? 0) + Math.max(0, Math.floor((now - loadedAt) / 60_000)) : r?.workedMinutes ?? null;
 }
 function useNow(every = 30_000) {
   const [now, set] = useState(Date.now());
@@ -44,7 +44,7 @@ export function Attendance() {
 // ---------- The employee's day ----------
 /** Today's status with the Punch In or Punch Out button. On the Sales and Developer dashboards too (compact). */
 export function TodayCard({ compact }: { compact?: boolean }) {
-  const q = useGet<MyDay>(withQuery('/attendance/me', { tz: timeZone() }), { poll: 60_000 });
+  const q = useGet<MyDay>('/attendance/me', { poll: 60_000 });
   const [punching, setPunching] = useState<'IN' | 'OUT' | null>(null);
   const [leave, setLeave] = useState(false);
   const [early, setEarly] = useState(false);
@@ -54,27 +54,27 @@ export function TodayCard({ compact }: { compact?: boolean }) {
   useEffect(() => {
     const wait = from ? Date.parse(from) - Date.now() : 0;
     if (wait <= 0) return;
-    const t = setTimeout(() => void queryClient.invalidateQueries({ queryKey: [withQuery('/attendance/me', { tz: timeZone() })] }), wait + 500);
+    const t = setTimeout(() => void queryClient.invalidateQueries({ queryKey: ['/attendance/me'] }), wait + 500);
     return () => clearTimeout(t);
   }, [from]);
   return (
     <section aria-label="Attendance today" className="rounded-lg border border-line bg-surface px-4 py-4 sm:px-5">
       <Load q={q} rows={2}>{(d) => {
-        const r = d.record, mins = liveMinutes(r, now), c = d.checkout, asked = r?.earlyCheckout;
+        const r = d.record, mins = liveMinutes(r, now, q.dataUpdatedAt), c = d.checkout, asked = r?.earlyCheckout;
         return (
           <div className="flex flex-wrap items-center justify-between gap-x-8 gap-y-4">
             <div className="min-w-0 space-y-1">
               <p className="flex flex-wrap items-center gap-x-3 gap-y-1"><span className="font-medium">Attendance today</span><AttendanceBadge s={d.state} />{r?.timing && <TimingBadge t={r.timing} />}</p>
               <p className="text-sm text-muted">
                 {fmtDay(d.date)}
-                {r ? <> · In {clock(r.punchInAt)}{r.punchOutAt && <> · Out {clock(r.punchOutAt)}</>}{r.date !== d.date && <> (started {fmtDay(r.date)})</>}</>
+                {r ? <> · In {clock(r.punchInAt, r.timeZone)}{r.punchOutAt && <> · Out {clock(r.punchOutAt, r.timeZone)}</>}{r.date !== d.date && <> (started {fmtDay(r.date)})</>}</>
                   : d.leave && !d.leave.half ? <> · {LEAVE_TYPE_LABEL[d.leave.type]} approved{d.leave.startDate !== d.leave.endDate && ` (${daySpan(d.leave.startDate, d.leave.endDate)})`}</> : d.state === 'weekly_holiday' ? ' · Sunday, no work expected' : ' · Not punched in yet'}
               </p>
               {d.leave?.half && <p className="text-sm text-muted"><CalendarCheck size={14} className="mr-1 inline align-[-2px]" />{LEAVE_TYPE_LABEL[d.leave.type]} approved · {LEAVE_HALF_LABEL[d.leave.half]} off</p>}
               {r && r.verification === 'location_missing' && <p className="text-sm text-wait"><MapPinOff size={14} className="mr-1 inline align-[-2px]" />Recorded without a location</p>}
               {d.geofence && (d.canPunchIn || c) && <p className="text-sm text-muted"><MapPin size={14} className="mr-1 inline align-[-2px]" />Punch within {d.geofence.radius.toLocaleString()} m of the office, with location turned on</p>}
-              {(d.canPunchIn || c) && <p className="text-sm text-muted"><Clock size={14} className="mr-1 inline align-[-2px]" />Working hours {timeLabel(d.hours.start)} – {timeLabel(d.hours.end)}{c && !d.canPunchOut && <> · Punch out from {clock(c.from)}</>}</p>}
-              {asked && <p className="flex flex-wrap items-center gap-x-2 text-sm"><span className="text-muted">Early checkout at {clock(asked.leaveAt)}</span><EarlyBadge r={r} />{asked.decisionComment && <span className="min-w-0 break-words text-muted">{asked.decidedBy?.name ?? 'Admin'}: {asked.decisionComment}</span>}</p>}
+              {(d.canPunchIn || c) && <p className="text-sm text-muted"><Clock size={14} className="mr-1 inline align-[-2px]" />Working hours {timeLabel(d.hours.start)} – {timeLabel(d.hours.end)}{otherClock(d.hours.timeZone)}{c && !d.canPunchOut && <> · Punch out from {clock(c.from, d.hours.timeZone)}</>}</p>}
+              {asked && <p className="flex flex-wrap items-center gap-x-2 text-sm"><span className="text-muted">Early checkout at {clock(asked.leaveAt, d.hours.timeZone)}</span><EarlyBadge r={r} />{asked.decisionComment && <span className="min-w-0 break-words text-muted">{asked.decidedBy?.name ?? 'Admin'}: {asked.decisionComment}</span>}</p>}
             </div>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
               {r && <p className="sm:text-right"><span className="block text-sm text-muted">{r.state === 'working' ? 'Working for' : 'Worked'}</span><span className="num text-xl font-semibold">{worked(mins)}</span></p>}
@@ -91,13 +91,38 @@ export function TodayCard({ compact }: { compact?: boolean }) {
       }}</Load>
       {punching && <PunchDialog kind={punching} geofence={q.data?.geofence ?? null} onClose={() => setPunching(null)} />}
       {leave && <LeaveForm onClose={() => setLeave(false)} />}
-      {early && q.data?.checkout && <EarlyForm endsAt={q.data.checkout.endsAt} half={q.data.leave?.half === 'SECOND'} onClose={() => setEarly(false)} />}
+      {early && q.data?.checkout && <EarlyForm endsAt={q.data.checkout.endsAt} half={q.data.leave?.half === 'SECOND'} tz={q.data.hours.timeZone} onClose={() => setEarly(false)} />}
     </section>
   );
 }
 
 type Cam = 'starting' | 'ready' | 'denied' | 'missing' | 'insecure' | 'error';
-type Loc = { s: 'finding' } | { s: 'ok'; latitude: number; longitude: number; accuracy: number; at: number } | { s: 'error'; error: LocationError };
+type Loc = { s: 'finding' } | { s: 'ok'; latitude: number; longitude: number; accuracy: number; /** How old the reading is by now, in milliseconds. */ age: () => number } | { s: 'error'; error: LocationError };
+
+/**
+ * One fresh location reading and its age. The age is measured on this device alone, so it does not matter whether its
+ * clock agrees with the server's. A phone whose clock is wrong may still stamp readings with satellite time; those look
+ * old, or from the future, without being so. Reading again then tells: when they are live, the stamp has moved on and the
+ * difference has not. Otherwise the device is repeating an old reading, which keeps its age and is refused if too old.
+ */
+async function readLocation() {
+  const read = () => new Promise<GeolocationPosition>((ok, fail) => navigator.geolocation.getCurrentPosition(ok, fail, { enableHighAccuracy: true, timeout: 15_000, maximumAge: 0 }));
+  const SAME = 60_000, behind = (p: GeolocationPosition) => (p.timestamp ? Date.now() - p.timestamp : 0);
+  let p = await read(), off = behind(p), live = false;
+  for (let again = 0; again < 3 && !live && Math.abs(off) > SAME; again++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const next = await read().catch(() => null);
+    if (!next) break;
+    const was = off;
+    off = behind(next);
+    live = next.timestamp > p.timestamp && Math.abs(off - was) < 5_000;
+    p = next;
+  }
+  const age = live ? 0 : Math.abs(off) <= SAME ? Math.max(0, off) : Math.abs(off);
+  // Two clocks: the wall clock can be corrected meanwhile, and the other one stops on some phones while they sleep.
+  const wall = Date.now(), tick = performance.now();
+  return { coords: p.coords, age: () => Math.round(age + Math.max(0, Date.now() - wall, performance.now() - tick)) };
+}
 const CAMERA_HELP: Record<Exclude<Cam, 'starting' | 'ready'>, string> = {
   denied: 'Camera access is blocked. Allow the camera for this site in your browser (usually the camera icon in the address bar, or the site settings), then try again.',
   missing: 'No camera was found. A live photo is needed to punch, so use a phone or a computer with a camera.',
@@ -138,16 +163,15 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
   const locate = () => {
     if (!navigator.geolocation) { setLoc({ s: 'error', error: 'unsupported' }); return; }
     setLoc({ s: 'finding' }); setCheck(null);
-    navigator.geolocation.getCurrentPosition(
+    readLocation().then(
       (p) => {
-        setLoc({ s: 'ok', latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy, at: p.timestamp || Date.now() });
+        setLoc({ s: 'ok', latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy, age: p.age });
         if (geofence) {
           api.post<LocationCheck>('/attendance/location-check', { latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) })
             .then((c) => setCheck(c.required ? c : 'not_needed'), () => setCheck('failed'));
         }
       },
-      (e) => setLoc({ s: 'error', error: e.code === e.PERMISSION_DENIED ? 'denied' : e.code === e.TIMEOUT ? 'timeout' : 'unavailable' }),
-      { enableHighAccuracy: true, timeout: 15_000, maximumAge: 0 },
+      (e: GeolocationPositionError) => setLoc({ s: 'error', error: e.code === e.PERMISSION_DENIED ? 'denied' : e.code === e.TIMEOUT ? 'timeout' : 'unavailable' }),
     );
   };
   useEffect(locate, []);
@@ -183,12 +207,12 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
     form.set('token', photo.token); form.set('tz', timeZone());
     if (loc.s === 'ok') {
       form.set('latitude', String(loc.latitude)); form.set('longitude', String(loc.longitude));
-      form.set('accuracy', String(Math.round(loc.accuracy))); form.set('locatedAt', new Date(loc.at).toISOString());
+      form.set('accuracy', String(Math.round(loc.accuracy))); form.set('locationAge', String(loc.age()));
     } else form.set('locationError', loc.error);
     form.set('photo', photo.blob, 'punch.jpg');
     try {
       const r = await api.post<AttendanceRecord>(`/attendance/${kind === 'IN' ? 'punch-in' : 'punch-out'}`, form);
-      toast.success(kind === 'IN' ? `Punched in at ${clock(r.punchInAt)}` : `Punched out at ${clock(r.punchOutAt)} · worked ${worked(r.workedMinutes)}`);
+      toast.success(kind === 'IN' ? `Punched in at ${clock(r.punchInAt, r.timeZone)}` : `Punched out at ${clock(r.punchOutAt, r.timeZone)} · worked ${worked(r.workedMinutes)}`);
       void queryClient.invalidateQueries();
       onClose();
     } catch (e) {
@@ -197,7 +221,7 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
       if (err && ['CAPTURE_EXPIRED', 'CAPTURE_INVALID', 'PHOTO_INVALID'].includes(err.code)) setPhoto(null);
       if (err && ['LOCATION_STALE', 'LOCATION_REQUIRED', 'LOCATION_INACCURATE', 'OUTSIDE_OFFICE'].includes(err.code)) locate();
       // The office area may have been set since this screen loaded: refresh it so the next reading is checked too.
-      if (err && ['LOCATION_REQUIRED', 'LOCATION_INACCURATE', 'OUTSIDE_OFFICE'].includes(err.code)) void queryClient.invalidateQueries({ queryKey: [withQuery('/attendance/me', { tz: timeZone() })] });
+      if (err && ['LOCATION_REQUIRED', 'LOCATION_INACCURATE', 'OUTSIDE_OFFICE'].includes(err.code)) void queryClient.invalidateQueries({ queryKey: ['/attendance/me'] });
       if (err?.status === 409) void queryClient.invalidateQueries();
     } finally { setBusy(false); }
   };
@@ -264,7 +288,7 @@ const reloadOnConflict = (e: unknown): never => { if (e instanceof ApiError && e
 /** A new request, or (with `r`) a change to one that Admin has not decided yet. */
 function LeaveForm({ r, onClose }: { r?: LeaveRequest; onClose: () => void }) {
   // Today as the server counts it; the card on this page has already loaded it.
-  const today = useGet<MyDay>(withQuery('/attendance/me', { tz: timeZone() })).data?.date ?? isoDay(new Date());
+  const today = useGet<MyDay>('/attendance/me').data?.date ?? isoDay(new Date());
   const [v, set] = useState({ type: (r?.type ?? '') as LeaveType | '', startDate: r?.startDate ?? today, endDate: r?.endDate ?? today, span: (r?.half ? 'half' : r && r.startDate !== r.endDate ? 'several' : 'one') as 'one' | 'half' | 'several', half: (r?.half ?? 'FIRST') as LeaveHalf, reason: r?.reason ?? '' });
   const multi = v.span === 'several', end = multi ? v.endDate : v.startDate;
   const n = v.startDate && end >= v.startDate ? leaveDays(v.startDate, end) : null;
@@ -273,7 +297,7 @@ function LeaveForm({ r, onClose }: { r?: LeaveRequest; onClose: () => void }) {
   const holiday = !!n && !n.leave, [tried, setTried] = useState(false);
   const refused: Record<string, string> | null = past ? { [past]: PAST_LEAVE } : holiday ? { startDate: SUNDAY_HOLIDAY } : null;
   const sunday = (day: string) => (day && isSunday(day) ? SUNDAY_HOLIDAY : undefined);
-  const body = { type: v.type, startDate: v.startDate, endDate: end, half: v.span === 'half' ? v.half : null, reason: v.reason, tz: timeZone() };
+  const body = { type: v.type, startDate: v.startDate, endDate: end, half: v.span === 'half' ? v.half : null, reason: v.reason };
   const save = useAction(() => (r ? api.put(`/leave/${r.id}`, body).catch(reloadOnConflict) : api.post('/leave', body)), { done: r ? 'Leave request updated' : 'Leave request sent', quiet: true, onDone: onClose });
   const e: Record<string, string> = { ...save.error?.fields, ...(tried && refused) };
   return (
@@ -299,13 +323,13 @@ function LeaveForm({ r, onClose }: { r?: LeaveRequest; onClose: () => void }) {
 }
 
 /** Asks Admin to allow punching out before the working hours end. */
-function EarlyForm({ endsAt, half, onClose }: { endsAt: string; half: boolean; onClose: () => void }) {
-  const [v, set] = useState(() => { const d = new Date(); return { time: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`, reason: '' }; });
-  const save = useAction(() => api.post('/attendance/early-checkout', { leaveAt: v.time ? new Date(`${isoDay(new Date())}T${v.time}`).toISOString() : '', reason: v.reason }), { done: 'Early checkout request sent', quiet: true, onDone: onClose });
+function EarlyForm({ endsAt, half, tz, onClose }: { endsAt: string; half: boolean; tz: string; onClose: () => void }) {
+  const [v, set] = useState(() => ({ time: clockIn(new Date(), tz), reason: '' }));
+  const save = useAction(() => api.post('/attendance/early-checkout', { leaveAt: v.time ? instantAt(dayIn(new Date(), tz), v.time, tz).toISOString() : '', reason: v.reason }), { done: 'Early checkout request sent', quiet: true, onDone: onClose });
   const e = save.error?.fields ?? {};
   return (
     <FormDialog title="Request early checkout" onClose={onClose} onSubmit={() => save.mutate()} submit="Send request" busy={save.isPending}>
-      <p className="text-sm text-muted">{half ? 'Your half-day leave starts' : 'The working hours end'} at {clock(endsAt)}. Once Admin approves, you can punch out from the time you choose. You can ask once a day.</p>
+      <p className="text-sm text-muted">{half ? 'Your half-day leave starts' : 'The working hours end'} at {clock(endsAt, tz)}{otherClock(tz)}. Once Admin approves, you can punch out from the time you choose. You can ask once a day.</p>
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <Field label="Checkout time" required error={e.leaveAt}>{(p) => <input {...p} type="time" className="input num" value={v.time} onChange={(x) => set({ ...v, time: x.target.value })} />}</Field>
       <Field label="Reason" required hint="Admin will see it." error={e.reason}>{(p) => <textarea {...p} className="input" rows={3} maxLength={ATTENDANCE_LIMITS.reasonMax} value={v.reason} onChange={(x) => set({ ...v, reason: x.target.value })} />}</Field>
@@ -318,9 +342,9 @@ const EarlyBadge = ({ r }: { r: AttendanceRecord }) => (r.earlyCheckout!.status 
 function EarlyDetail({ r, x }: { r: AttendanceRecord; x: EarlyCheckout }) {
   return (
     <section aria-label="Early checkout" className="space-y-1 text-sm">
-      <h3 className="flex flex-wrap items-center gap-x-3 text-base font-medium">Early checkout at {clock(x.leaveAt)} <EarlyBadge r={r} /></h3>
+      <h3 className="flex flex-wrap items-center gap-x-3 text-base font-medium">Early checkout at {clock(x.leaveAt, r.timeZone)} <EarlyBadge r={r} /></h3>
       <p className="break-words whitespace-pre-line">{x.reason}</p>
-      <p className="text-muted">Asked {fmtTime(x.createdAt)}{x.decidedAt && <> · {x.status === 'APPROVED' ? 'Approved' : 'Rejected'} by {x.decidedBy?.name ?? 'a removed user'} {fmtTime(x.decidedAt)}</>}</p>
+      <p className="text-muted">Asked {fmtTime(x.createdAt, r.timeZone)}{x.decidedAt && <> · {x.status === 'APPROVED' ? 'Approved' : 'Rejected'} by {x.decidedBy?.name ?? 'a removed user'} {fmtTime(x.decidedAt, r.timeZone)}</>}</p>
       {x.decisionComment && <p className="break-words"><span className="text-muted">Comment: </span>{x.decisionComment}</p>}
     </section>
   );
@@ -402,8 +426,8 @@ function RecordTable({ rows, onOpen, people }: { rows: AttendanceRow[]; onOpen: 
           <tr key={x.key} className={cx(r && 'row-link')} onClick={() => r && onOpen(r)}>
             {people && <td className="td"><span className="block font-medium whitespace-nowrap">{x.user.name}</span><span className="text-sm whitespace-nowrap text-muted">{x.user.role.name}{!x.user.isActive && ' · Inactive'}</span></td>}
             <td className="td whitespace-nowrap">{r ? <button type="button" className="link !font-normal" onClick={(e) => { e.stopPropagation(); onOpen(r); }}>{fmtDay(x.date)}</button> : fmtDay(x.date)}</td>
-            <td className="td num whitespace-nowrap">{clock(r?.punchInAt ?? null)}</td>
-            <td className="td num whitespace-nowrap">{clock(r?.punchOutAt ?? null)}</td>
+            <td className="td num whitespace-nowrap">{r ? clock(r.punchInAt, r.timeZone) : '–'}</td>
+            <td className="td num whitespace-nowrap">{r ? clock(r.punchOutAt, r.timeZone) : '–'}</td>
             <td className="td num whitespace-nowrap">{worked(r?.workedMinutes ?? null)}</td>
             <td className="td"><AttendanceBadge s={x.state} />{r?.timing && <span className="block"><TimingBadge t={r.timing} /></span>}{r?.earlyCheckout && <span className="block text-sm whitespace-nowrap"><span className="text-muted">Early checkout:</span> <EarlyBadge r={r} /></span>}{x.leave && <span className="block text-sm text-muted">{LEAVE_TYPE_LABEL[x.leave.type]}{x.leave.half && ` · ${LEAVE_HALF_LABEL[x.leave.half]} off`}</span>}</td>
             <td className="td hidden md:table-cell">{r ? <Verification r={r} /> : <span className="text-faint">–</span>}</td>
@@ -414,7 +438,7 @@ function RecordTable({ rows, onOpen, people }: { rows: AttendanceRow[]; onOpen: 
   );
 }
 
-function PunchDetail({ p }: { p: Punch | undefined; }) {
+function PunchDetail({ p, tz }: { p: Punch | undefined; tz: string }) {
   const [broken, setBroken] = useState(false);
   const mapConfig = useMapConfig();
   if (!p) return <div className="min-w-0"><h3 className="mb-2 font-medium">Punch out</h3><p className="text-muted">Not punched out.</p></div>;
@@ -422,7 +446,7 @@ function PunchDetail({ p }: { p: Punch | undefined; }) {
   const map = located ? mapLink(mapConfig, p.latitude!, p.longitude!) : null;
   return (
     <div className="min-w-0 space-y-2">
-      <h3 className="font-medium">{p.kind === 'IN' ? 'Punch in' : 'Punch out'} · {clock(p.createdAt)}</h3>
+      <h3 className="font-medium">{p.kind === 'IN' ? 'Punch in' : 'Punch out'} · {clock(p.createdAt, tz)}</h3>
       <div className="aspect-[4/3] w-full overflow-hidden rounded-lg bg-sunken">
         {broken ? <p className="grid size-full place-items-center text-sm text-muted"><span><ImageOff size={16} className="mr-1.5 inline align-[-3px]" />Photo not available</span></p>
           : <img src={p.photoUrl} alt={`Photo taken at ${p.kind === 'IN' ? 'punch in' : 'punch out'}`} loading="lazy" onError={() => setBroken(true)} className="size-full object-cover" />}
@@ -430,7 +454,7 @@ function PunchDetail({ p }: { p: Punch | undefined; }) {
       {located ? (
         <p className="text-sm">
           <span className="num block">{p.latitude!.toFixed(5)}, {p.longitude!.toFixed(5)}{p.accuracy !== null && <span className="text-muted"> · within {Math.round(p.accuracy).toLocaleString()} m</span>}</span>
-          {p.locatedAt && <span className="block text-muted">Read at {fmtTime(p.locatedAt)}</span>}
+          {p.locatedAt && <span className="block text-muted">Read at {fmtTime(p.locatedAt, tz)}</span>}
           {map && <a className="link inline-flex items-center gap-1" href={map} target="_blank" rel="noopener">Open in map<ExternalLink size={13} aria-hidden /></a>}
         </p>
       ) : <p className="text-sm text-wait"><MapPinOff size={14} className="mr-1 inline align-[-2px]" />{p.locationError ? LOCATION_ERROR_LABEL[p.locationError] : 'No location'}</p>}
@@ -451,8 +475,8 @@ function RecordDialog({ r, onClose }: { r: AttendanceRecord; onClose: () => void
           <div><dt className="text-muted">Time zone</dt><dd>{r.timeZone}</dd></div>
         </dl>
         <div className="grid gap-6 sm:grid-cols-2">
-          <PunchDetail p={r.punches.find((p) => p.kind === 'IN')} />
-          <PunchDetail p={r.punches.find((p) => p.kind === 'OUT')} />
+          <PunchDetail p={r.punches.find((p) => p.kind === 'IN')} tz={r.timeZone} />
+          <PunchDetail p={r.punches.find((p) => p.kind === 'OUT')} tz={r.timeZone} />
         </div>
         {r.earlyCheckout && <EarlyDetail r={r} x={r.earlyCheckout} />}
         {r.state === 'incomplete' && <p className="text-sm text-muted">This day was never punched out, so no working time is counted for it.</p>}
@@ -461,7 +485,7 @@ function RecordDialog({ r, onClose }: { r: AttendanceRecord; onClose: () => void
   );
 }
 
-function LeaveList({ items, decide, edit, withdraw }: { items: LeaveRequest[]; decide?: (r: LeaveRequest, d: 'APPROVED' | 'REJECTED') => void; edit?: (r: LeaveRequest) => void; withdraw?: (r: LeaveRequest) => void }) {
+function LeaveList({ items, decide, cancel, edit, withdraw }: { items: LeaveRequest[]; decide?: (r: LeaveRequest, d: 'APPROVED' | 'REJECTED') => void; cancel?: (r: LeaveRequest) => void; edit?: (r: LeaveRequest) => void; withdraw?: (r: LeaveRequest) => void }) {
   return (
     <ul className="ledger">{items.map((r) => (
       <li key={r.id} className="grid gap-x-6 gap-y-2 border-b border-line py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
@@ -473,10 +497,12 @@ function LeaveList({ items, decide, edit, withdraw }: { items: LeaveRequest[]; d
             <LeaveBadge s={r.status} />
           </p>
           <p className="break-words whitespace-pre-line">{r.reason}</p>
-          <p className="text-sm text-muted">Asked {fmtTime(r.createdAt)}{r.status === 'PENDING' && Date.parse(r.updatedAt) - Date.parse(r.createdAt) > 1000 && <> · Edited {fmtTime(r.updatedAt)}</>}{r.status === 'WITHDRAWN' && <> · Withdrawn {fmtTime(r.updatedAt)}</>}{r.decidedAt && <> · {r.status === 'APPROVED' ? 'Approved' : 'Rejected'} by {r.decidedBy?.name ?? 'a removed user'} {fmtTime(r.decidedAt)}</>}</p>
+          <p className="text-sm text-muted">Asked {fmtTime(r.createdAt)}{r.status === 'PENDING' && Date.parse(r.updatedAt) - Date.parse(r.createdAt) > 1000 && <> · Edited {fmtTime(r.updatedAt)}</>}{r.status === 'WITHDRAWN' && <> · Withdrawn {fmtTime(r.updatedAt)}</>}{r.decidedAt && <> · {r.status === 'REJECTED' ? 'Rejected' : 'Approved'} by {r.decidedBy?.name ?? 'a removed user'} {fmtTime(r.decidedAt)}</>}{r.cancelledAt && <> · Cancelled by {r.cancelledBy?.name ?? 'a removed user'} {fmtTime(r.cancelledAt)}</>}</p>
           {r.decisionComment && <p className="text-sm break-words"><span className="text-muted">Comment: </span>{r.decisionComment}</p>}
+          {r.cancelReason && <p className="text-sm break-words"><span className="text-muted">Reason for cancelling: </span>{r.cancelReason}</p>}
         </div>
         {decide && r.status === 'PENDING' && <div className="flex gap-2 sm:justify-end"><Button sm kind="primary" onClick={() => decide(r, 'APPROVED')}>Approve</Button><Button sm onClick={() => decide(r, 'REJECTED')}>Reject</Button></div>}
+        {cancel && r.status === 'APPROVED' && <div className="flex gap-2 sm:justify-end"><Button sm icon={Undo2} onClick={() => cancel(r)}>Cancel leave</Button></div>}
         {edit && r.status === 'PENDING' && <div className="flex gap-2 sm:justify-end"><Button sm icon={Pencil} onClick={() => edit(r)}>Edit</Button><Button sm icon={Undo2} disabled={!withdraw} onClick={() => withdraw?.(r)}>Withdraw</Button></div>}
       </li>
     ))}</ul>
@@ -487,7 +513,7 @@ function LeaveList({ items, decide, edit, withdraw }: { items: LeaveRequest[]; d
 function AdminAttendance() {
   const f = useFilters();
   const tab = f.get('tab') === 'leave' ? 'leave' : f.get('tab') === 'office' ? 'office' : f.get('tab') === 'rules' ? 'rules' : 'records';
-  const s = useGet<Summary>(withQuery('/attendance/summary', { tz: timeZone() }), { poll: 60_000 }).data;
+  const s = useGet<Summary>('/attendance/summary', { poll: 60_000 }).data;
   return (
     <div>
       <PageHeader title="Attendance" sub="Working days, punch photos and locations, and leave of Sales Executives and Developers" />
@@ -517,12 +543,13 @@ function WhoFilter() {
 
 function AdminRecords() {
   const f = useFilters();
-  const today = isoDay(new Date());
+  // Today as the company counts it; the page has already loaded it.
+  const company = useGet<Summary>('/attendance/summary').data, today = company?.date ?? isoDay(new Date());
   const from = validDay(f.get('from')) || today, to = validDay(f.get('to')) || from;
   const status = f.get('status') as AttendanceState | '', timing = f.get('timing') as AttendanceTiming | '';
   // Reloaded when someone punches in or out (live.ts); polled only while live updates are not arriving.
   const q = useGet<Page<AttendanceRow> & { from: string; to: string; counts: Record<AttendanceState, number>; timings: Record<AttendanceTiming, number> }>(
-    withQuery('/attendance', { tz: timeZone(), from, to, userId: f.get('user'), role: f.get('role'), status, timing, page: f.get('page') }), { keep: true, poll: useLive() ? undefined : 20_000 });
+    withQuery('/attendance', { from, to, userId: f.get('user'), role: f.get('role'), status, timing, page: f.get('page') }), { keep: true, poll: useLive() ? undefined : 20_000 });
   useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
   const [open, setOpen] = useState<AttendanceRecord | null>(null);
   const latest = open && (q.data?.items.find((x) => x.record?.id === open.id)?.record ?? open);
@@ -542,7 +569,7 @@ function AdminRecords() {
       </div>
       <Load q={q}>{(d) => (
         <>
-          <p className="mb-2 text-sm text-muted">{from === to ? fmtDay(from) : daySpan(from, to)} · {ATTENDANCE_STATES.filter((x) => d.counts[x]).map((x) => `${ATTENDANCE_STATE_LABEL[x]} ${d.counts[x]}`).join(' · ') || (status || timing || f.get('role') || f.get('user') ? 'None' : 'No Sales Executives or Developers yet')}{ATTENDANCE_TIMINGS.some((x) => d.timings[x]) && <span className="block">{ATTENDANCE_TIMINGS.filter((x) => d.timings[x]).map((x) => `${ATTENDANCE_TIMING_LABEL[x]} ${d.timings[x]}`).join(' · ')}</span>}</p>
+          <p className="mb-2 text-sm text-muted">{from === to ? fmtDay(from) : daySpan(from, to)}{company && otherClock(company.timeZone)} · {ATTENDANCE_STATES.filter((x) => d.counts[x]).map((x) => `${ATTENDANCE_STATE_LABEL[x]} ${d.counts[x]}`).join(' · ') || (status || timing || f.get('role') || f.get('user') ? 'None' : 'No Sales Executives or Developers yet')}{ATTENDANCE_TIMINGS.some((x) => d.timings[x]) && <span className="block">{ATTENDANCE_TIMINGS.filter((x) => d.timings[x]).map((x) => `${ATTENDANCE_TIMING_LABEL[x]} ${d.timings[x]}`).join(' · ')}</span>}</p>
           {!d.items.length ? <Empty icon={UserX} title="Nothing matches these filters" />
             : <><RecordTable people rows={d.items} onOpen={setOpen} /><Pager page={d.page} pageSize={d.pageSize} total={d.total} onPage={(p) => f.set({ page: String(p) }, true)} /></>}
         </>
@@ -558,6 +585,7 @@ function AdminLeave() {
   const q = useGet<Page<LeaveRequest>>(withQuery('/leave', { status, userId: f.get('user'), role: f.get('role'), page: f.get('page') }), { keep: true });
   useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
   const [deciding, setDeciding] = useState<{ r: LeaveRequest; d: 'APPROVED' | 'REJECTED' } | null>(null);
+  const [cancelling, setCancelling] = useState<LeaveRequest | null>(null);
   return (
     <>
       <div className="filters flex flex-wrap gap-2">
@@ -567,10 +595,25 @@ function AdminLeave() {
         <WhoFilter />
       </div>
       <Load q={q}>{(d) => !d.items.length ? <Empty icon={status === 'PENDING' ? CircleCheckBig : CalendarPlus} title={status === 'PENDING' ? 'No leave requests waiting' : 'No leave requests'} /> : (
-        <><LeaveList items={d.items} decide={(r, x) => setDeciding({ r, d: x })} /><Pager page={d.page} pageSize={d.pageSize} total={d.total} onPage={(p) => f.set({ page: String(p) }, true)} /></>
+        <><LeaveList items={d.items} decide={(r, x) => setDeciding({ r, d: x })} cancel={setCancelling} /><Pager page={d.page} pageSize={d.pageSize} total={d.total} onPage={(p) => f.set({ page: String(p) }, true)} /></>
       )}</Load>
       {deciding && <Decision {...deciding} onClose={() => setDeciding(null)} />}
+      {cancelling && <CancelLeave r={cancelling} onClose={() => setCancelling(null)} />}
     </>
+  );
+}
+
+function CancelLeave({ r, onClose }: { r: LeaveRequest; onClose: () => void }) {
+  const [reason, setReason] = useState('');
+  const save = useAction(() => api.post(`/leave/${r.id}/cancel`, { reason }).catch(reloadOnConflict), { done: 'Leave cancelled', quiet: true, onDone: onClose });
+  const e = save.error?.fields ?? {};
+  return (
+    <FormDialog title={`Cancel approved leave for ${r.user.name}?`} onClose={onClose} onSubmit={() => save.mutate()} submit="Cancel leave" dismiss="Keep leave" busy={save.isPending}>
+      <p>{LEAVE_TYPE_LABEL[r.type]} · {daySpan(r.startDate, r.endDate)} ({leaveLength(r)})</p>
+      <p className="text-muted">{r.half ? 'The normal working hours and punch-in times apply to this day again.' : r.startDate === r.endDate ? 'This becomes a working day again. Without a punch-in it shows as Not started, even if it has already passed.' : 'These become working days again. Any of them without a punch-in shows as Not started, including days already past.'} The request stays in the list as Cancelled. This cannot be undone.</p>
+      {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
+      <Field label="Reason (optional)" hint={`${r.user.name} is notified and will see it.`} error={e.reason}>{(p) => <textarea {...p} className="input" rows={3} maxLength={ATTENDANCE_LIMITS.commentMax} value={reason} onChange={(x) => setReason(x.target.value)} />}</Field>
+    </FormDialog>
   );
 }
 
@@ -590,7 +633,7 @@ function Decision({ r, d, onClose }: { r: LeaveRequest; d: 'APPROVED' | 'REJECTE
 
 /** Today's attendance on the Admin dashboard; hidden while there is nobody to keep it for and no requests. */
 export function AttendanceSummary() {
-  const s = useGet<Summary>(withQuery('/attendance/summary', { tz: timeZone() }), { poll: 60_000 }).data;
+  const s = useGet<Summary>('/attendance/summary', { poll: 60_000 }).data;
   if (!s || (!s.people && !s.pendingLeave)) return null;
   const card = (label: string, value: number, hint: string, to: string, icon: LucideIcon, tone?: string) => ({ label, value, hint, to, icon, tone });
   return (

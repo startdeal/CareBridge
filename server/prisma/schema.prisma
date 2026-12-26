@@ -174,6 +174,7 @@ model User {
   attendance              Attendance[]
   leaveRequests           LeaveRequest[]           @relation("leaveRequester")
   leaveDecisions          LeaveRequest[]           @relation("leaveDecider")
+  leaveCancellations      LeaveRequest[]           @relation("leaveCanceller")
   earlyCheckoutsDecided   EarlyCheckout[]
 
   @@index([roleId])
@@ -1011,6 +1012,8 @@ enum LeaveStatus {
   REJECTED
   /// Leave only: taken back by the employee before it was decided. Kept as history.
   WITHDRAWN
+  /// Leave only: approved, then cancelled by Admin. Kept as history, with the approval.
+  CANCELLED
 }
 
 /// One working day of a Sales Executive. Punch times are the server's clock, never the device's.
@@ -1117,10 +1120,15 @@ model LeaveRequest {
   decidedById     String?
   decidedAt       DateTime?
   decisionComment String      @default("")
+  /// Who cancelled the leave after it was approved, and when; the decision above stays as it was.
+  cancelledById   String?
+  cancelledAt     DateTime?
+  cancelReason    String      @default("")
   createdAt       DateTime    @default(now())
   updatedAt       DateTime    @updatedAt
   user            User        @relation("leaveRequester", fields: [userId], references: [id])
   decidedBy       User?       @relation("leaveDecider", fields: [decidedById], references: [id])
+  cancelledBy     User?       @relation("leaveCanceller", fields: [cancelledById], references: [id])
 
   @@index([userId, startDate])
   @@index([status, startDate])

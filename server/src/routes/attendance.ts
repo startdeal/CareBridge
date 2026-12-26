@@ -11,7 +11,7 @@ import { prisma } from '../lib/prisma.ts';
 import { requirePermission } from '../middleware/auth.ts';
 import { can } from '../services/context.ts';
 import {
-  addDays, adminRows, attendancePeople, captureToken, checkAgainst, countPendingEarly, createRule, dayIn, decideEarlyCheckout, decideLeave, deleteRule, getOffice, hoursView, keepsAttendance, leaveSelect, leaveView, listPeople, listRules, myHistory, myToday, officeView, pendingEarlyCheckouts, punch, readPhoto, requestEarlyCheckout, requestLeave, setHours, setOffice, updateLeave, updateRule, withdrawLeave, workClock,
+  addDays, adminRows, attendancePeople, cancelLeave, captureToken, checkAgainst, countPendingEarly, createRule, dayIn, decideEarlyCheckout, decideLeave, deleteRule, getHours, getOffice, hoursView, keepsAttendance, leaveSelect, leaveView, listPeople, listRules, myHistory, myToday, officeView, pendingEarlyCheckouts, punch, readPhoto, requestEarlyCheckout, requestLeave, setHours, setOffice, updateLeave, updateRule, withdrawLeave,
 } from '../services/attendance.ts';
 
 const employeeOnly = (req: Request, _res: Response, next: NextFunction) => { if (!keepsAttendance(req.auth)) throw forbidden('Attendance and leave are for Sales Executives and Developers.'); next(); };
@@ -19,10 +19,13 @@ const seesAll = (a: Request['auth']) => can(a, 'attendance.view_all');
 
 /** One camera photo, kept in memory (it is encrypted before it touches the disk). */
 const photoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: L.photoMaxBytes, files: 1, fields: 12, fieldSize: 4_000 } }).single('photo');
-const receivePhoto = (req: Request, res: Response, next: NextFunction) => photoUpload(req, res, (e: unknown) => {
-  if (e instanceof multer.MulterError) return next(new AppError(422, 'PHOTO_INVALID', e.code === 'LIMIT_FILE_SIZE' ? 'The photo is too large. Take it again.' : 'Send one photo from the camera.'));
-  next(e);
-});
+const receivePhoto = (req: Request, res: Response, next: NextFunction) => {
+  res.locals.arrivedAt = Date.now(); // before the upload, so a slow one adds to the age of the location reading
+  photoUpload(req, res, (e: unknown) => {
+    if (e instanceof multer.MulterError) return next(new AppError(422, 'PHOTO_INVALID', e.code === 'LIMIT_FILE_SIZE' ? 'The photo is too large. Take it again.' : 'Send one photo from the camera.'));
+    next(e);
+  });
+};
 
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a date like 2026-01-31').refine((d) => !Number.isNaN(new Date(`${d}T00:00:00Z`).getTime()) && new Date(`${d}T00:00:00Z`).toISOString().startsWith(d), 'Not a real date');
 const reasonField = required(L.reasonMax, 'A reason').refine((s) => s.length >= 3, 'Give a short reason');
@@ -34,22 +37,25 @@ const punchFields = z.object({
   token: z.string().min(10).max(1000),
   tz: timezone,
   latitude: num(-90, 90).optional(), longitude: num(-180, 180).optional(), accuracy: num(0, 1_000_000).optional(),
-  locatedAt: z.coerce.date().optional(),
+  /**
+   * How old the reading is, in milliseconds, as measured on the device. An age, not a time: phone clocks are often a few
+   * minutes out, so a time from one cannot be compared with the server's.
+   */
+  locationAge: num(0, Number.MAX_SAFE_INTEGER).optional(),
+  locatedAt: z.string().optional(), // sent by pages opened before locationAge existed; never used as a time
   locationError: z.enum(LOCATION_ERRORS).optional(),
 }).superRefine((v, ctx) => {
-  const some = v.latitude !== undefined || v.longitude !== undefined || v.locatedAt !== undefined;
-  const all = v.latitude !== undefined && v.longitude !== undefined && v.locatedAt !== undefined && !Number.isNaN(v.locatedAt.getTime());
-  if (some && !all) ctx.addIssue({ code: 'custom', path: ['location'], message: 'Send latitude, longitude and the time of the reading together' });
+  if (v.locatedAt !== undefined && v.locationAge === undefined) { ctx.addIssue({ code: 'custom', path: [], message: 'This page is out of date. Reload it, then try again.' }); return; }
+  const some = v.latitude !== undefined || v.longitude !== undefined || v.locationAge !== undefined;
+  const all = v.latitude !== undefined && v.longitude !== undefined && v.locationAge !== undefined;
+  if (some && !all) ctx.addIssue({ code: 'custom', path: ['location'], message: 'Send latitude, longitude and the age of the reading together' });
   if (!some && !v.locationError) ctx.addIssue({ code: 'custom', path: ['location'], message: 'Send the location, or why it is not available' });
 });
 
 export const attendanceRouter = Router();
 
 // ---------- The employee's own ----------
-attendanceRouter.get('/me', employeeOnly, async (req, res) => {
-  const { tz } = parse(z.object({ tz: timezone }), req.query);
-  res.json(await myToday(req.auth, tz));
-});
+attendanceRouter.get('/me', employeeOnly, async (req, res) => { res.json(await myToday(req.auth)); });
 attendanceRouter.get('/me/history', employeeOnly, async (req, res) => {
   const q = parse(z.object(pageFields), req.query);
   const { items, total } = await myHistory(req.auth, paging(q));
@@ -65,7 +71,8 @@ for (const [path, kind] of [['/punch-in', 'IN'], ['/punch-out', 'OUT']] as const
     const photo = req.file?.buffer;
     if (!photo) throw new AppError(422, 'PHOTO_REQUIRED', 'Take a photo with the camera first.');
     const f = parse(punchFields, req.body);
-    const location = f.latitude !== undefined && f.longitude !== undefined && f.locatedAt ? { latitude: f.latitude, longitude: f.longitude, accuracy: f.accuracy ?? null, locatedAt: f.locatedAt } : null;
+    const location = f.latitude !== undefined && f.longitude !== undefined && f.locationAge !== undefined
+      ? { latitude: f.latitude, longitude: f.longitude, accuracy: f.accuracy ?? null, locatedAt: new Date(Math.max(0, (res.locals.arrivedAt as number) - f.locationAge)) } : null;
     res.status(kind === 'IN' ? 201 : 200).json(await punch(req.auth, kind, { token: f.token, tz: f.tz, location, locationError: location ? null : f.locationError!, userAgent: req.get('user-agent') }, photo));
   });
 }
@@ -122,21 +129,23 @@ attendanceRouter.put('/office', requirePermission('attendance.manage'), async (r
 
 /** Punch-in times: on time, late, and half day after that. Only Admin reads or changes them. */
 const clock = z.string({ error: 'Enter a time' }).regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Enter a time like 09:05');
+// Days and times are always in the company's time zone. `tz` is still accepted, as pages opened earlier send it, but not used.
 const ruleBody = z.object({ startDate: day, onTimeUntil: clock, lateUntil: clock, tz: timezone }).strict()
   .refine((r) => r.onTimeUntil < r.lateUntil, { path: ['lateUntil'], message: 'Must be later than the on-time limit' });
-attendanceRouter.get('/rules', requirePermission('attendance.manage'), async (req, res) => {
-  res.json(await listRules(parse(z.object({ tz: timezone }), req.query).tz));
-});
+attendanceRouter.get('/rules', requirePermission('attendance.manage'), async (_req, res) => { res.json(await listRules()); });
 attendanceRouter.post('/rules', requirePermission('attendance.manage'), async (req, res) => { res.status(201).json(await createRule(req.auth, parse(ruleBody, req.body))); });
 attendanceRouter.put('/rules/:id', requirePermission('attendance.manage'), async (req, res) => { res.json(await updateRule(req.auth, param(req, 'id'), parse(ruleBody, req.body))); });
 attendanceRouter.delete('/rules/:id', requirePermission('attendance.manage'), async (req, res) => {
-  res.json(await deleteRule(req.auth, param(req, 'id'), parse(z.object({ tz: timezone }), req.query).tz));
+  res.json(await deleteRule(req.auth, param(req, 'id')));
 });
 
-/** Working hours: punching out before the end needs an early checkout request that Admin approved. */
+/**
+ * Working hours: punching out before the end needs an early checkout request that Admin approved. `tz` is the company's
+ * time zone, for all attendance and leave; without it the present one stays.
+ */
 attendanceRouter.get('/hours', requirePermission('attendance.manage'), async (_req, res) => { res.json(await hoursView()); });
 attendanceRouter.put('/hours', requirePermission('attendance.manage'), async (req, res) => {
-  res.json(await setHours(req.auth, parse(z.object({ start: clock, end: clock, tz: timezone }).strict().refine((h) => h.start < h.end, { path: ['end'], message: 'Must be later than the start time' }), req.body)));
+  res.json(await setHours(req.auth, parse(z.object({ start: clock, end: clock, tz: timezone.unwrap().optional() }).strict().refine((h) => h.start < h.end, { path: ['end'], message: 'Must be later than the start time' }), req.body)));
 });
 attendanceRouter.get('/early-checkouts', requirePermission('attendance.view_all'), async (_req, res) => { res.json(await pendingEarlyCheckouts()); });
 attendanceRouter.post('/early-checkouts/:id/decision', requirePermission('attendance.approve'), async (req, res) => {
@@ -148,26 +157,25 @@ attendanceRouter.get('/people', requirePermission('attendance.view_all'), async 
   res.json((await listPeople()).map(({ createdAt: _, ...p }) => p));
 });
 attendanceRouter.get('/', requirePermission('attendance.view_all'), async (req, res) => {
-  const q = parse(z.object({ ...pageFields, tz: timezone, from: day.optional(), to: day.optional(), userId: idField.optional(), role: z.enum(ATTENDANCE_ROLE_TYPES).optional(), status: z.enum(ATTENDANCE_STATES).optional(), timing: z.enum(ATTENDANCE_TIMINGS).optional() }), req.query);
-  const today = dayIn(new Date(), await workClock(q.tz));
+  const q = parse(z.object({ ...pageFields, from: day.optional(), to: day.optional(), userId: idField.optional(), role: z.enum(ATTENDANCE_ROLE_TYPES).optional(), status: z.enum(ATTENDANCE_STATES).optional(), timing: z.enum(ATTENDANCE_TIMINGS).optional() }), req.query);
+  const today = dayIn(new Date(), (await getHours()).timeZone);
   const from = q.from ?? q.to ?? today, to = q.to ?? q.from ?? today;
   if (to < from) throw new AppError(400, 'VALIDATION', 'The end date must be on or after the start date', { to: 'The end date must be on or after the start date' });
   if (from < addDays(to, -92)) throw new AppError(400, 'VALIDATION', 'Choose at most 93 days at a time', { from: 'Choose at most 93 days at a time' });
-  const { rows, counts, timings } = await adminRows({ from, to, userId: q.userId, role: q.role, status: q.status, timing: q.timing, tz: q.tz });
+  const { rows, counts, timings } = await adminRows({ from, to, userId: q.userId, role: q.role, status: q.status, timing: q.timing });
   const { skip, take } = paging(q);
   res.json({ ...paged(rows.slice(skip, skip + take), rows.length, q), from, to, counts, timings });
 });
 /** Today's figures for the Admin dashboard. */
-attendanceRouter.get('/summary', requirePermission('attendance.view_all'), async (req, res) => {
-  const { tz } = parse(z.object({ tz: timezone }), req.query);
-  const today = dayIn(new Date(), await workClock(tz));
+attendanceRouter.get('/summary', requirePermission('attendance.view_all'), async (_req, res) => {
+  const { timeZone } = await getHours(), today = dayIn(new Date(), timeZone);
   const [{ counts }, people, pendingLeave, pendingCheckouts] = await Promise.all([
-    adminRows({ from: today, to: today, tz }),
+    adminRows({ from: today, to: today }),
     prisma.user.count({ where: { isActive: true, ...attendancePeople } }),
     prisma.leaveRequest.count({ where: { status: 'PENDING' } }),
     countPendingEarly(),
   ]);
-  res.json({ date: today, people, ...counts, pendingLeave, pendingCheckouts });
+  res.json({ date: today, timeZone, people, ...counts, pendingLeave, pendingCheckouts });
 });
 
 export const leaveRouter = Router();
@@ -176,7 +184,6 @@ const leaveBody = z.object({
   startDate: day, endDate: day,
   half: z.enum(LEAVE_HALVES, 'Choose the first or second half').nullable().default(null),
   reason: reasonField,
-  tz: timezone,
 }).refine((l) => !l.half || l.startDate === l.endDate, { path: ['endDate'], message: 'A half day is on one day only' });
 leaveRouter.get('/me', employeeOnly, async (req, res) => {
   const q = parse(z.object(pageFields), req.query);
@@ -206,4 +213,7 @@ leaveRouter.get('/', requirePermission('attendance.view_all'), async (req, res) 
 leaveRouter.post('/:id/decision', requirePermission('attendance.approve'), async (req, res) => {
   const b = parse(decisionBody, req.body);
   res.json(await decideLeave(req.auth, param(req, 'id'), b.decision, b.comment, b.seen));
+});
+leaveRouter.post('/:id/cancel', requirePermission('attendance.approve'), async (req, res) => {
+  res.json(await cancelLeave(req.auth, param(req, 'id'), parse(z.object({ reason: text(L.commentMax).default('') }), req.body ?? {}).reason));
 });

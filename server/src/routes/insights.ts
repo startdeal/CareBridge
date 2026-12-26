@@ -5,7 +5,7 @@ import { dateFilter, dateRange, idField, pageFields, paged, paging, parse, text,
 import { AppError } from '../lib/errors.ts';
 import { Prisma, prisma } from '../lib/prisma.ts';
 import { requirePermission } from '../middleware/auth.ts';
-import { customerScope, feedScope, leadScope, openableCustomers, proposalScope, ticketScope, ticketScopeSql } from '../services/access.ts';
+import { auditScope, customerScope, feedScope, leadScope, openableCustomers, proposalScope, ticketScope, ticketScopeSql } from '../services/access.ts';
 import { feePaymentWhere, proposalPaymentWhere } from '../services/payments.ts';
 import { REPORT_LIMIT } from '../services/payment-report.ts';
 import { actorOf, can, type Auth } from '../services/context.ts';
@@ -308,7 +308,7 @@ auditRouter.get('/', requirePermission('audit.view'), async (req, res) => {
   const q = parse(z.object({ ...pageFields, q: text(200).optional(), entityType: text(40).optional(), actorId: idField.optional() }), req.query);
   const created = dateFilter(parse(dateRange, req.query));
   const contains = q.q ? { contains: q.q, mode: 'insensitive' as const } : undefined;
-  const where: Prisma.AuditLogWhereInput = { AND: [q.entityType ? { entityType: q.entityType === 'Settings' ? { in: ['Settings', 'Setting'] } : q.entityType } : {}, q.actorId ? { actorId: q.actorId } : {}, created ? { createdAt: created } : {}, contains ? { OR: [{ action: contains }, { actorName: contains }, { entityName: contains }] } : {}] };
+  const where: Prisma.AuditLogWhereInput = { AND: [auditScope(req.auth), q.entityType ? { entityType: q.entityType === 'Settings' ? { in: ['Settings', 'Setting'] } : q.entityType } : {}, q.actorId ? { actorId: q.actorId } : {}, created ? { createdAt: created } : {}, contains ? { OR: [{ action: contains }, { actorName: contains }, { entityName: contains }] } : {}] };
   const [items, total] = await Promise.all([prisma.auditLog.findMany({ where, ...paging(q), orderBy: { createdAt: 'desc' } }), prisma.auditLog.count({ where })]);
   res.json(paged(await describeAudit(items), total, q));
 });

@@ -2,9 +2,10 @@
 import { Prisma, prisma, type Tx } from '../lib/prisma.ts';
 import { notFound } from '../lib/errors.ts';
 import { can, type Auth } from './context.ts';
+import { effectivePermissions } from './roles.ts';
 
 /** Tickets the person may open, including ones deleted in SocialSell. */
-export const ticketAccess = (a: Auth): Prisma.TicketWhereInput =>
+export const ticketAccess = (a: Pick<Auth, 'userId' | 'permissions'>): Prisma.TicketWhereInput =>
   can(a, 'tickets.view_all') ? {} : { OR: [{ assigneeId: a.userId }, { createdById: a.userId }, { customer: { accountManagerId: a.userId } }] };
 
 /** Tickets in lists, counts and reports: those the person may open, less any deleted in SocialSell. */
@@ -24,6 +25,18 @@ export const proposalScope = (a: Auth): Prisma.ProposalWhereInput =>
 /** Same rule as ticketScope, for hand-written SQL. Expects aliases t (Ticket) and c (Customer). */
 export const ticketScopeSql = (a: Auth) =>
   can(a, 'tickets.view_all') ? Prisma.sql`t."deletedAt" IS NULL` : Prisma.sql`(t."deletedAt" IS NULL AND (t."assigneeId" = ${a.userId} OR t."createdById" = ${a.userId} OR c."accountManagerId" = ${a.userId}))`;
+
+/** Which of these people may open the ticket as it is now, by the same rule as opening it. Only they are notified about it. */
+export async function ticketReaders(tx: Tx, ticketId: string, userIds: (string | null | undefined)[]): Promise<string[]> {
+  const ids = [...new Set(userIds.filter((x): x is string => !!x))], out: string[] = [];
+  if (!ids.length) return out;
+  const users = await tx.user.findMany({ where: { id: { in: ids }, isActive: true }, select: { id: true, role: { select: { key: true, permissions: { select: { permission: true } } } } } });
+  for (const u of users) {
+    const a = { userId: u.id, permissions: new Set(effectivePermissions(u.role)) };
+    if (can(a, 'tickets.view') && (await tx.ticket.count({ where: { AND: [{ id: ticketId }, ticketAccess(a)] } }))) out.push(u.id);
+  }
+  return out;
+}
 
 /** Which of these customers the person can open, so nobody is offered a link that leads to "not found". */
 export async function openableCustomers(a: Auth, ids: (string | null | undefined)[], db: Tx = prisma): Promise<Set<string>> {
@@ -54,6 +67,13 @@ export const activityScope = (a: Auth): Prisma.ActivityWhereInput => ({
     internalScope(a),
   ],
 });
+
+/**
+ * Audit entries the person may read. Those about someone's attendance or leave are for those who may see everyone's
+ * (Admin), as on every other screen; the permission to view the audit log or the team does not open them.
+ */
+export const auditScope = (a: Auth): Prisma.AuditLogWhereInput =>
+  can(a, 'attendance.view_all') ? {} : { entityType: { notIn: ['Attendance', 'EarlyCheckout', 'LeaveRequest'] } };
 
 /** The activity feed across all customers and tickets the person can open. */
 export function feedScope(a: Auth): Prisma.ActivityWhereInput {

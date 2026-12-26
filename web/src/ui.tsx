@@ -15,7 +15,8 @@ const timeFmt = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'sho
 export const fmtDate = (d: string | null | undefined) => (d ? dateFmt.format(new Date(d)) : '–');
 /** For calendar dates with no time of day, such as a purchase date. */
 export const fmtDay = (d: string | null | undefined) => (d ? dateFmt.format(new Date(`${d.slice(0, 10)}T00:00:00`)) : '–');
-export const fmtTime = (d: string) => timeFmt.format(new Date(d));
+/** In the viewer's time zone, or in `tz`. */
+export const fmtTime = (d: string, tz?: string) => (tz ? new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', timeZone: tz }) : timeFmt).format(new Date(d));
 /** History entries name times as "2026-12-23 05:00 UTC"; people read them on their own clock. */
 export const localTimes = (s: string) => s.replace(/\b(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) UTC\b/g, (all, day: string, time: string) => { const d = `${day}T${time}:00Z`; return Number.isNaN(Date.parse(d)) ? all : fmtTime(d); });
 export function ago(d: string) {
@@ -97,7 +98,7 @@ const ATTENDANCE_TONE: Record<AttendanceState, Tone> = { not_started: 'plain', w
 export const AttendanceBadge = ({ s }: { s: AttendanceState }) => <Status label={ATTENDANCE_STATE_LABEL[s]} tone={ATTENDANCE_TONE[s]} />;
 const TIMING_TONE: Record<AttendanceTiming, Tone> = { ON_TIME: 'good', LATE: 'wait', HALF_DAY: 'bad' };
 export const TimingBadge = ({ t }: { t: AttendanceTiming }) => <Status label={ATTENDANCE_TIMING_LABEL[t]} tone={TIMING_TONE[t]} />;
-const LEAVE_TONE: Record<LeaveStatus, Tone> = { PENDING: 'wait', APPROVED: 'good', REJECTED: 'bad', WITHDRAWN: 'off' };
+const LEAVE_TONE: Record<LeaveStatus, Tone> = { PENDING: 'wait', APPROVED: 'good', REJECTED: 'bad', WITHDRAWN: 'off', CANCELLED: 'off' };
 export const LeaveBadge = ({ s }: { s: LeaveStatus }) => <Status label={LEAVE_STATUS_LABEL[s]} tone={LEAVE_TONE[s]} />;
 export const PaymentBadge = ({ s }: { s: PaymentStatus }) => <Status label={PAYMENT[s][0]} tone={PAYMENT[s][1]} />;
 export const ActiveBadge = ({ active, label }: { active: boolean; label?: string }) => (
@@ -210,7 +211,7 @@ export function Dialog({ title, onClose, children, footer, wide, side }: { title
     </dialog>, document.body);
 }
 /** A dialog containing a form; Enter submits, and the footer stays in view. Escape and × ask before dropping what was filled in; Cancel does not. */
-export function FormDialog({ onSubmit, submit, busy, disabled, children, ...d }: { title: string; onClose: () => void; onSubmit: () => void; submit: string; busy?: boolean; disabled?: boolean; children: ReactNode; wide?: boolean; side?: boolean }) {
+export function FormDialog({ onSubmit, submit, dismiss = 'Cancel', busy, disabled, children, ...d }: { title: string; onClose: () => void; onSubmit: () => void; submit: string; /** The button that closes it, where "Cancel" could be misread. */ dismiss?: string; busy?: boolean; disabled?: boolean; children: ReactNode; wide?: boolean; side?: boolean }) {
   const form = useId();
   const confirm = useConfirm();
   const changed = useRef(false);
@@ -219,7 +220,7 @@ export function FormDialog({ onSubmit, submit, busy, disabled, children, ...d }:
     if (!changed.current || (await confirm({ title: 'Discard what you entered?', body: 'It has not been saved.', confirm: 'Discard', danger: true }))) d.onClose();
   };
   return (
-    <Dialog {...d} onClose={() => void leave()} footer={<footer className="flex shrink-0 justify-end gap-2 border-t border-line px-6 py-4"><Button kind="ghost" onClick={d.onClose}>Cancel</Button><Button kind="primary" type="submit" form={form} busy={busy} disabled={disabled}>{submit}</Button></footer>}>
+    <Dialog {...d} onClose={() => void leave()} footer={<footer className="flex shrink-0 justify-end gap-2 border-t border-line px-6 py-4"><Button kind="ghost" onClick={d.onClose}>{dismiss}</Button><Button kind="primary" type="submit" form={form} busy={busy} disabled={disabled}>{submit}</Button></footer>}>
       <form id={form} noValidate className="space-y-5 p-6" onInput={() => { changed.current = true; }} onSubmit={(e) => { e.preventDefault(); e.stopPropagation(); onSubmit(); }}>{children}</form>
     </Dialog>
   );
@@ -245,7 +246,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
 }
 
 // ---------- Toasts ----------
-interface Toast { id: number; kind: 'success' | 'error'; text: string }
+interface Toast { id: number; kind: 'success' | 'error' | 'warn'; text: string }
 let toasts: Toast[] = [];
 let nextId = 1;
 const listeners = new Set<() => void>();
@@ -253,9 +254,9 @@ const setToasts = (l: Toast[]) => { toasts = l; listeners.forEach((f) => f()); }
 const push = (kind: Toast['kind'], text: string) => {
   const id = nextId++;
   setToasts([...toasts.slice(-3), { id, kind, text }]);
-  setTimeout(() => setToasts(toasts.filter((t) => t.id !== id)), kind === 'error' ? 7000 : 3500);
+  setTimeout(() => setToasts(toasts.filter((t) => t.id !== id)), kind === 'success' ? 3500 : 7000);
 };
-export const toast = { success: (t: string) => push('success', t), error: (t: string) => push('error', t) };
+export const toast = { success: (t: string) => push('success', t), error: (t: string) => push('error', t), /** Done, but with something the person must know. */ warn: (t: string) => push('warn', t) };
 export function Toaster() {
   const list = useSyncExternalStore((f) => { listeners.add(f); return () => listeners.delete(f); }, () => toasts);
   const ref = useRef<HTMLDivElement>(null);
@@ -265,7 +266,7 @@ export function Toaster() {
     <div ref={ref} popover="manual" role="status" aria-live="polite" className="fixed inset-auto right-4 bottom-20 m-0 lg:bottom-4 w-[min(380px,calc(100vw-32px))] space-y-2 border-0 bg-transparent p-1">
       {list.map((t) => (
         <div key={t.id} className="menu flex items-start gap-2.5 px-4 py-3 text-ink">
-          {t.kind === 'success' ? <CircleCheck size={18} className="mt-px shrink-0 text-good" /> : <CircleAlert size={18} className="mt-px shrink-0 text-urgent" />}
+          {t.kind === 'success' ? <CircleCheck size={18} className="mt-px shrink-0 text-good" /> : <CircleAlert size={18} className={cx('mt-px shrink-0', t.kind === 'warn' ? 'text-wait' : 'text-urgent')} />}
           <p className="min-w-0 flex-1 break-words">{t.text}</p>
           <button aria-label="Dismiss" className="text-faint hover:text-ink" onClick={() => setToasts(toasts.filter((x) => x.id !== t.id))}><X size={16} /></button>
         </div>

@@ -3,6 +3,7 @@
 // never sent to customers, SocialSell or webhooks.
 import { FINISHED_STATUSES, OPEN_STATUSES, PRIORITY_LABEL, SLA_ON_HOLD_STATUSES, isFinished, type NotificationType, type Priority, type SlaSettings, type SlaState, type TicketSla, type TicketStatus } from '@sscc/shared';
 import { Prisma, prisma, transaction, type Tx } from '../lib/prisma.ts';
+import { ticketReaders } from './access.ts';
 import type { Actor } from './context.ts';
 import { audit, notify } from './records.ts';
 import { usersWith } from './roles.ts';
@@ -118,7 +119,7 @@ function remind(id: string, state: SlaFilter, c: SlaSettings, now: Date) {
     await audit(tx, SYSTEM, r.action, 'Ticket', { id, name: t.number }, { dueAt, Priority: PRIORITY_LABEL[t.priority], 'Assigned to': t.assignee?.name ?? 'Unassigned' });
     const assigners = (await usersWith(tx, 'tickets.view_all', 'tickets.assign')).map((u) => u.id);
     const to = state === 'overdue' ? [t.assigneeId, ...assigners] : (await workingAssignee(tx, t.assigneeId)) ? [t.assigneeId] : assigners;
-    await notify(tx, SYSTEM, to, { type: r.type, title: r.title, body: `${t.number} · ${t.subject} · ${t.customer.name}`, customerId: t.customerId, ticketId: id });
+    await notify(tx, SYSTEM, await ticketReaders(tx, id, to), { type: r.type, title: r.title, body: `${t.number} · ${t.subject} · ${t.customer.name}`, customerId: t.customerId, ticketId: id });
     return true;
   });
 }

@@ -9,6 +9,7 @@ import { receiveFiles, sendFile, withFiles, discardFiles } from '../lib/uploads.
 import { requirePermission } from '../middleware/auth.ts';
 import { activityScope, findCustomerId, findTicketId, openableCustomers, proposalScope, ticketAccess, ticketScope } from '../services/access.ts';
 import { actorOf, can, need } from '../services/context.ts';
+import { replyDeliveries } from '../webhooks/outbound.ts';
 import { usersWith } from '../services/roles.ts';
 import { getSettings } from '../services/settings.ts';
 import * as tickets from '../services/tickets.ts';
@@ -171,16 +172,18 @@ ticketsRouter.get('/:ref', async (req, res) => {
       ...((pricing || can(a, 'tickets.propose')) && { proposals: { where: { AND: [{ deletedAt: null }, proposalScope(a)] }, orderBy: { createdAt: 'desc' as const }, select: { id: true, number: true, title: true, status: true, estimatedPrice: true, currency: true } } }),
     },
   });
-  const [internalNotes, activity, fees, origin, openable] = await Promise.all([
+  const [internalNotes, activity, fees, origin, openable, delivery, recordedBy] = await Promise.all([
     notes ? prisma.ticketNote.findMany({ where: { ticketId: id }, orderBy: { createdAt: 'asc' }, include: { author: person, attachments: file } }) : null,
     prisma.activity.findMany({ where: { AND: [{ ticketId: id }, activityScope(a)] }, orderBy: { createdAt: 'desc' }, take: 200, select: { id: true, type: true, summary: true, isInternal: true, actorType: true, actorName: true, createdAt: true } }),
     pricing ? prisma.ticketFee.findMany({ where: { ticketId: id }, orderBy: { createdAt: 'desc' }, include: { payments: { orderBy: { createdAt: 'desc' } } } }) : [],
     prisma.ticket.findUniqueOrThrow({ where: { id }, select: { sourceTicketId: true, installation: { select: { outboundUrl: true } } } }),
     openableCustomers(a, [ticket.customer.id]),
+    ticket.replies.some((r) => r.authorType !== 'CUSTOMER') ? replyDeliveries(prisma, id) : null,
+    tickets.recorders(prisma, id, ticket.replies),
   ]);
   const sla = (await withSla([ticket]))[0]!.sla;
   res.json({
-    ...ticket, sla, customer: { ...ticket.customer, visible: openable.has(ticket.customer.id) },
+    ...ticket, sla, replies: ticket.replies.map((r) => ({ ...r, delivery: r.authorType === 'CUSTOMER' ? null : delivery!(r.id), recordedBy: recordedBy.get(r.id) ?? null })), customer: { ...ticket.customer, visible: openable.has(ticket.customer.id) },
     ...(!pricing && { estimateAmount: null, estimateCurrency: null, estimateNote: '', estimateUpdatedAt: null, estimateUpdatedBy: null }),
     proposals: 'proposals' in ticket && (pricing || ticket.assigneeId === a.userId) ? ticket.proposals : null, notes: internalNotes, activity,
     // Fixed fees for the customer to pay in SocialSell, each with its payments.
@@ -267,7 +270,7 @@ ticketsRouter.post('/:ref/replies', requirePermission('tickets.reply'), receiveF
   const id = await findTicketId(req.auth, param(req, 'ref'));
   const body = parse(z.object({ body: required(20_000, 'Message'), fromCustomer: z.union([z.boolean(), z.enum(['true', 'false']).transform((v) => v === 'true')]).default(false) }), req.body);
   const r = await transaction((tx) => tickets.addReply(tx, actorOf(req.auth), id, { ...body, files }));
-  res.status(201).json({ id: r.id });
+  res.status(201).json({ id: r.id, delivery: r.delivery });
 }));
 
 ticketsRouter.post('/:ref/notes', requirePermission('tickets.internal_notes'), receiveFiles, (req, res) => withFiles(req, async (files) => {
