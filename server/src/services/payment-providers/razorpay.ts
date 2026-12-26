@@ -75,7 +75,10 @@ export function razorpayProvider(s: Settings, mode: PaymentMode): PaymentProvide
       else if (type === 'refund.processed') {
         const paymentId = body.payload?.refund?.entity?.payment_id ?? e?.id;
         // The refunded total is read back from Razorpay, so it is always the real figure.
-        if (paymentId) news = { kind: 'refunds', paymentId, refundedMinor: (await fetchPayment(paymentId)).amount_refunded ?? 0 };
+        if (paymentId) {
+          const p = await fetchPayment(paymentId);
+          news = { kind: 'refunds', paymentId, refundedMinor: p.amount_refunded ?? 0, ...(p.order_id && { payment: { orderId: p.order_id, amountMinor: p.amount, currency: p.currency, ...paidWith(p) } }) };
+        }
       }
       return { id, type, news };
     },

@@ -138,7 +138,8 @@ describe('only the Admin role', () => {
       const r = await admin.post('/roles', { name: `Sneaky ${type}`, description: '', type, permissions: ['dashboard.view', 'settings.manage'] });
       expect([r.status, Object.keys(fieldsOf(r))], type).toEqual([400, ['permissions']]);
     }
-    const role = (await admin.post('/roles', { name: 'Keeper', description: '', permissions: ['roles.manage', 'users.view'] })).body.id;
+    const role = (await admin.post('/roles', { name: 'Keeper', description: '', permissions: ['users.view'] })).body.id;
+    expect((await admin.patch(`/roles/${role}`, { permissions: ['roles.manage'] })).status).toBe(400);
     expect((await admin.patch(`/roles/${role}`, { permissions: ['settings.manage'] })).status).toBe(400);
     expect((await admin.patch(`/roles/${R.manager.id}`, { permissions: ['settings.manage'] })).status).toBe(400);
     expect(await prisma.rolePermission.count({ where: { permission: 'settings.manage', role: { key: null } } })).toBe(0);

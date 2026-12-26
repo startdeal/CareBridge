@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import { AppError } from '../lib/errors.ts';
 import { Prisma, prisma, transaction } from '../lib/prisma.ts';
+import { alertInboundFailure } from '../services/alerts.ts';
 import { nextNumber } from '../services/records.ts';
 import type { EventType, InboundMessage } from './events.ts';
 import { handle, NotYet } from './handlers.ts';
@@ -63,10 +64,11 @@ async function work(job: Claimed): Promise<'done' | 'retry' | 'failed' | 'lost'>
     const permanent = e instanceof AppError && !(e instanceof NotYet);
     const failed = permanent || job.attempts >= MAX_ATTEMPTS;
     if (!(e instanceof AppError)) console.error(`webhook event ${job.id} (attempt ${job.attempts})`, e);
-    await prisma.$executeRaw`
+    const recorded = await prisma.$executeRaw`
       UPDATE "InboundEvent" SET "lease" = NULL, "lastError" = ${describe(e)},
         ${failed ? Prisma.sql`"status" = 'FAILED', "finishedAt" = ${NOW}, "nextAttemptAt" = NULL` : Prisma.sql`"status" = 'PENDING', "nextAttemptAt" = ${NOW} + make_interval(secs => ${backoffSeconds(job.attempts)}::float8)`}
       WHERE "id" = ${job.id} AND "lease" = ${job.lease}`;
+    if (failed && recorded) await alertInboundFailure(job, e instanceof AppError ? e.message : 'It could not be processed. See Webhook activity in Settings.');
     return failed ? 'failed' : 'retry';
   }
 }

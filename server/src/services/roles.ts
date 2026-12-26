@@ -1,4 +1,4 @@
-import { ADMIN_ONLY_PERMISSIONS, ADMIN_ROLE_KEY, ALL_PERMISSIONS, PERMISSION_REQUIRES, isPermission, type Permission } from '@sscc/shared';
+import { ADMIN_ONLY_PERMISSIONS, ADMIN_ROLE_KEY, ALL_PERMISSIONS, isPermission, type Permission } from '@sscc/shared';
 import { conflict, forbidden } from '../lib/errors.ts';
 import type { Tx } from '../lib/prisma.ts';
 import type { Auth } from './context.ts';
@@ -9,12 +9,6 @@ import type { Auth } from './context.ts';
  */
 export const effectivePermissions = (role: { key: string | null; permissions: { permission: string }[] }): Permission[] =>
   role.key === ADMIN_ROLE_KEY ? ALL_PERMISSIONS : role.permissions.map((x) => x.permission).filter(isPermission).filter((p) => !ADMIN_ONLY_PERMISSIONS.includes(p));
-
-export function withRequired(perms: Permission[]): Permission[] {
-  const out = new Set(perms);
-  for (const p of perms) { const r = PERMISSION_REQUIRES[p]; if (r) out.add(r); }
-  return [...out];
-}
 
 /** Nobody may hand out, or take control of, more access than they have themselves. */
 export function assertWithinOwnAccess(auth: Auth, perms: Permission[], message = 'You cannot grant permissions you do not have yourself.') {

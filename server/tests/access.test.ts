@@ -153,7 +153,7 @@ describe('roles and users', () => {
     expect((await admin.patch(`/users/${second.id}`, { isActive: false })).status).toBe(200);
     expect((await admin.patch(`/roles/${R.admin.id}`, { permissions: [] })).status).toBe(409);
     expect((await admin.delete(`/roles/${R.admin.id}`)).status).toBe(409);
-    expect((await ops.delete(`/roles/${R.admin.id}`)).status).toBe(409);
+    expect((await ops.delete(`/roles/${R.admin.id}`)).status).toBe(403);
   });
   it('keeps one admin even when two demotions race', async () => {
     const [a, b] = [await makeUser('Race A', R.admin.id), await makeUser('Race B', R.admin.id)];
@@ -174,6 +174,6 @@ describe('roles and users', () => {
     expect((await hr.post(`/users/${U.admin.id}/reset-password`, { password: 'Hijacked-pass1' })).status).toBe(403);
     expect((await hr.patch(`/users/${U.admin.id}`, { email: 'mine@test.local' })).status).toBe(403);
     expect((await hr.post('/roles', { name: 'Sneaky', description: '', permissions: ['settings.manage'] })).status).toBe(403);
-    expect((await hr.patch(`/roles/${role.id}`, { permissions: ['users.view'] })).status).toBe(400); // own role
+    expect((await hr.patch(`/roles/${role.id}`, { permissions: ['users.view'] })).status).toBe(403); // roles are Admin's alone
   });
 });

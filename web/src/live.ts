@@ -1,7 +1,7 @@
 // Live notification updates (Server-Sent Events). While the stream is up, notification polling is switched off;
 // whenever it is down (reconnecting, server unavailable, older browser) the usual 20-second polling takes over.
-// The same stream says when attendance changes (for Admin, anyone's; otherwise a decision or new times), and the
-// attendance on screen is reloaded.
+// The same stream says when attendance or leave changes (for Admin, anyone's; otherwise a decision or new times), and
+// what is on screen is reloaded.
 // It also says when a ticket's files change in SocialSell, so an open ticket shows them without a manual refresh.
 import { useEffect, useSyncExternalStore } from 'react';
 import type { Query } from '@tanstack/react-query';
@@ -22,9 +22,9 @@ const isNotices = (key: readonly unknown[]) => typeof key[0] === 'string' && key
 
 /**
  * What a punch, a request, a decision or new times change: for Admin the list, today's summary and waiting requests;
- * for an employee their own day and history. Only those on screen are requested again.
+ * for an employee their own day, history and leave. Only those on screen are requested again.
  */
-const isAttendance = (key: readonly unknown[]) => typeof key[0] === 'string' && /^\/attendance(\/summary|\/me|\/me\/history|\/early-checkouts)?(\?|$)/.test(key[0]);
+const isAttendance = (key: readonly unknown[]) => typeof key[0] === 'string' && /^\/(attendance(\/summary|\/me|\/me\/history|\/early-checkouts)?|leave(\/me)?)(\?|$)/.test(key[0]);
 
 /**
  * A ticket's files changed in SocialSell (or, without an ID, may have while the stream was down). Its page may be under
@@ -57,10 +57,12 @@ export function useNotificationStream() {
       s.addEventListener('open', () => { wait = 5_000; });
       s.addEventListener('ticket', (e) => ticketChanged((JSON.parse((e as MessageEvent<string>).data) as { id: string }).id));
       s.addEventListener('attendance', () => { void queryClient.invalidateQueries({ predicate: (q) => isAttendance(q.queryKey) }); });
+      // The person's own role or its permissions changed: first who they are now (menu and pages follow), then what is on screen.
+      s.addEventListener('access', () => { void queryClient.invalidateQueries({ queryKey: ['/auth/me'] }).then(() => queryClient.invalidateQueries({ predicate: (q) => q.queryKey[0] !== '/auth/me' })); });
       s.addEventListener('notifications', (e) => {
         // Live from the first message, which the server sends at once, not from the connection opening: a proxy that
         // holds messages back (Cloudflare Quick Tunnels do not support these streams) must leave polling on.
-        if (!live && connected) void queryClient.invalidateQueries({ predicate: (q) => isAttendance(q.queryKey) }, { cancelRefetch: false });
+        if (!live && connected) void queryClient.invalidateQueries({ predicate: (q) => isAttendance(q.queryKey) || q.queryKey[0] === '/auth/me' }, { cancelRefetch: false });
         if (!live && connected) ticketChanged();
         connected = true;
         setLive(true);

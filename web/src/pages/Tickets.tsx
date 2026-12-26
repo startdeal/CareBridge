@@ -9,7 +9,7 @@ import { FilePicker, withFiles } from '../components/Files.tsx';
 import { PrioritySwitch } from '../components/PrioritySwitch.tsx';
 import { dayEnd, dayStart, useFilters } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
-import { Ago, Button, cx, DueBadge, Empty, Field, FormDialog, Load, PageHeader, Pager, PriorityBadge, RowLink, SearchBox, StatusBadge, Views, fmtDate } from '../ui.tsx';
+import { Ago, Button, cx, DateFilter, DueBadge, Empty, Field, FormDialog, Load, PageHeader, Pager, PriorityBadge, RowLink, SearchBox, StatusBadge, useLastPage, Views, fmtDate } from '../ui.tsx';
 
 interface Queues { all: number; open: number; mine: number; unassigned: number; urgent: number; waiting: number; requests: number; deleted: number; overdue: number; dueSoon: number }
 const QUEUES: { key: keyof Queues; label: string; set: Record<string, string> }[] = [
@@ -56,6 +56,7 @@ export function Tickets() {
   const open = bare ? '1' : f.get('open');
   const page = Number(f.get('page') || 1);
   const q = useGet<Page<TicketRow>>(withQuery('/tickets', { page, pageSize: 25, q: f.get('q'), status: f.get('status'), priority: f.get('priority'), category: f.get('category'), assignee: f.get('assignee'), customerId: f.get('customerId'), open, awaiting: f.get('awaiting'), module: f.get('module'), sla: f.get('sla'), deleted: f.get('deleted'), from: dayStart(f.get('from')), to: dayEnd(f.get('to')), sort: f.get('sort') || 'newest' }), { keep: true, poll: 30_000 });
+  useLastPage(q.data, (p) => f.set({ page: String(p), ...(bare && { open: '1' }) }, true));
   const setQ = useCallback((v: string) => f.set({ q: v }), [f.set]);
   // Only tickets on screen stay selected: a new page or filter starts again.
   const listUrl = sp.toString();
@@ -92,8 +93,8 @@ export function Tickets() {
           {(more || extra > 0) && (
             <div className="col-span-2 flex w-full flex-wrap items-center gap-2">
               <select aria-label="Category" className="input sm:!w-48" value={f.get('category')} onChange={(e) => f.set({ category: e.target.value, ...(bare && { open: '1' }) })}><option value="">Any category</option>{TICKET_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select>
-              <label className="flex items-center gap-2 text-muted">Created from<input type="date" className="input !w-40" value={f.get('from')} max={f.get('to') || undefined} onChange={(e) => f.set({ from: e.target.value, ...(bare && { open: '1' }) })} /></label>
-              <label className="flex items-center gap-2 text-muted">to<input type="date" className="input !w-40" value={f.get('to')} min={f.get('from') || undefined} onChange={(e) => f.set({ to: e.target.value, ...(bare && { open: '1' }) })} /></label>
+              <label className="flex items-center gap-2 text-muted">Created from<DateFilter className="input !w-40" value={f.get('from')} max={f.get('to') || undefined} onChange={(from) => f.set({ from, ...(bare && { open: '1' }) })} /></label>
+              <label className="flex items-center gap-2 text-muted">to<DateFilter className="input !w-40" value={f.get('to')} min={f.get('from') || undefined} onChange={(to) => f.set({ to, ...(bare && { open: '1' }) })} /></label>
             </div>
           )}
         </div>
@@ -163,21 +164,22 @@ export function NewTicket({ onClose, customer }: { onClose: () => void; customer
   const people = useGet<Person[]>(can('tickets.assign') ? '/tickets/assignees' : null).data ?? [];
   const save = useAction(() => api.post<{ number: string }>('/tickets', withFiles({ ...v, clientRequestId: requestId }, files)), { done: 'Ticket created', onDone: (r) => { onClose(); void go(`/tickets/${r.number}`); }, quiet: true });
   const e = save.error?.fields ?? {};
+  const badFile = save.error?.code === 'UPLOAD' ? save.error.message : undefined;
   const on = (k: keyof typeof v) => (x: { target: { value: string } }) => set({ ...v, [k]: x.target.value });
   const modules = useId();
   return (
     <FormDialog title="New ticket" wide onClose={onClose} onSubmit={() => save.mutate()} submit="Create ticket" busy={save.isPending}>
-      {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
+      {save.error && !badFile && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <Field label="Customer" required error={e.customerId && 'Choose a customer'}>{(p) => customer ? <input {...p} className="input" value={customer.name} disabled /> : <CustomerPicker {...p} value={v.customerId} onChange={(id) => set({ ...v, customerId: id })} />}</Field>
       <Field label="Subject" required error={e.subject}>{(p) => <input {...p} className="input" maxLength={200} value={v.subject} onChange={on('subject')} />}</Field>
       <Field label="Description" required error={e.description}>{(p) => <textarea {...p} className="input" rows={5} value={v.description} onChange={on('description')} />}</Field>
-      <Field label="Priority" hint={PRIORITY_HELP[v.priority]}>{(p) => <PrioritySwitch id={p.id} value={v.priority} onChange={(x) => set({ ...v, priority: x })} />}</Field>
+      <Field label="Priority" hint={PRIORITY_HELP[v.priority]} error={e.priority}>{(p) => <PrioritySwitch id={p.id} value={v.priority} onChange={(x) => set({ ...v, priority: x })} />}</Field>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Category">{(p) => <select {...p} className="input" value={v.category} onChange={on('category')}>{TICKET_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select>}</Field>
-        <Field label="Application module">{(p) => <><input {...p} className="input" list={modules} value={v.module} onChange={on('module')} placeholder="Which part of SocialSell?" /><datalist id={modules}>{me.settings.modules.map((m) => <option key={m} value={m} />)}</datalist></>}</Field>
-        {can('tickets.assign') && <Field label="Assign to">{(p) => <select {...p} className="input" value={v.assigneeId} onChange={on('assigneeId')}><option value="">Leave unassigned</option>{people.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>}</Field>}
+        <Field label="Category" error={e.category}>{(p) => <select {...p} className="input" value={v.category} onChange={on('category')}>{TICKET_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select>}</Field>
+        <Field label="Application module" error={e.module}>{(p) => <><input {...p} className="input" list={modules} value={v.module} onChange={on('module')} placeholder="Which part of SocialSell?" /><datalist id={modules}>{me.settings.modules.map((m) => <option key={m} value={m} />)}</datalist></>}</Field>
+        {can('tickets.assign') && <Field label="Assign to" error={e.assigneeId}>{(p) => <select {...p} className="input" value={v.assigneeId} onChange={on('assigneeId')}><option value="">Leave unassigned</option>{people.map((x) => <option key={x.id} value={x.id}>{x.name}</option>)}</select>}</Field>}
       </div>
-      <FilePicker files={files} onChange={setFiles} />
+      <FilePicker files={files} onChange={(f) => { setFiles(f); if (badFile) save.reset(); }} error={badFile} />
     </FormDialog>
   );
 }

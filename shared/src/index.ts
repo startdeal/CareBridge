@@ -104,71 +104,9 @@ export const LEAD_INTERACTION_LABEL: Record<LeadInteraction, string> = { CALL: '
 export const ADMIN_ROLE_KEY = 'ADMIN';
 export const MANAGER_ROLE_KEY = 'MANAGER';
 
-/** What a permission lets someone do, shown beside it when choosing a role's permissions. */
-export const PERMISSION_ACTIONS = ['View', 'Create', 'Edit', 'Delete', 'Assign', 'Manage'] as const;
-export type PermissionAction = (typeof PERMISSION_ACTIONS)[number];
-export interface PermissionDef { key: string; group: string; label: string; description: string; action: PermissionAction }
-const ACTION_OF: Record<string, PermissionAction> = {
-  view: 'View', view_all: 'View', create: 'Create', reply: 'Create', propose: 'Create', internal_notes: 'Create', edit: 'Edit', convert: 'Edit',
-  change_priority: 'Edit', change_status: 'Edit', delete: 'Delete', assign: 'Assign', manage: 'Manage',
-};
-const p = (group: string, key: string, label: string, description: string): PermissionDef => ({ group, key, label, description, action: ACTION_OF[key.split('.')[1]!] ?? 'Manage' });
-export const PERMISSIONS = [
-  p('Dashboard', 'dashboard.view', 'View dashboard', 'See summary figures for the records the user can access'),
-  p('Customers', 'customers.view', 'View customers', 'Open customers linked to the user: account manager, creator, or assigned ticket'),
-  p('Customers', 'customers.view_all', 'View all customers', 'Open every customer, not only linked ones'),
-  p('Customers', 'customers.create', 'Create customers', 'Add customers manually'),
-  p('Customers', 'customers.edit', 'Edit customers', 'Change details and activate or deactivate customers'),
-  p('Customers', 'customers.delete', 'Delete customers', 'Permanently delete customers that have no tickets or proposals'),
-  p('Customers', 'customers.internal_notes', 'Customer internal notes', 'Read and write private notes on customers'),
-  p('Leads', 'leads.view', 'View leads', 'Open leads they own or registered'),
-  p('Leads', 'leads.view_all', 'View all leads', 'Open every lead, not only their own'),
-  p('Leads', 'leads.create', 'Create leads', 'Register new leads, owned by themselves'),
-  p('Leads', 'leads.edit', 'Work on leads', 'Change details and stage, log interactions and follow-ups on leads they can open. Needed to own leads'),
-  p('Leads', 'leads.assign', 'Assign leads', 'Give leads to a sales person, or take them away'),
-  p('Leads', 'leads.convert', 'Convert leads', 'Turn a lead into a customer, reusing the customer record if one exists'),
-  p('Tickets', 'tickets.view', 'View tickets', 'Open tickets that are assigned to, created by, or managed by the user'),
-  p('Tickets', 'tickets.view_all', 'View all tickets', 'Open every ticket and receive new-ticket notifications'),
-  p('Tickets', 'tickets.create', 'Create tickets', 'Raise tickets on behalf of customers'),
-  p('Tickets', 'tickets.edit', 'Edit tickets', 'Change subject, description, category, module, resolution and attachments'),
-  p('Tickets', 'tickets.assign', 'Assign tickets', 'Assign and reassign tickets to team members'),
-  p('Tickets', 'tickets.change_priority', 'Change priority', 'Set Low, Normal, High or Urgent'),
-  p('Tickets', 'tickets.change_status', 'Change status', 'Move tickets through the workflow, close and reopen'),
-  p('Tickets', 'tickets.reply', 'Reply to customers', 'Post customer-visible replies and log customer messages'),
-  p('Tickets', 'tickets.internal_notes', 'Ticket internal notes', 'Read and write private notes on tickets'),
-  p('Tickets', 'tickets.propose', 'Send technical proposals', 'Create proposals for tickets assigned to them, and send them to the customer. Only their own, without payments'),
-  p('Services', 'services.view', 'View services', 'See the service catalogue and proposals'),
-  p('Services', 'services.create', 'Create proposals', 'Create proposals and manage the ones they created'),
-  p('Services', 'services.manage', 'Manage services', 'Manage every accessible proposal and the service catalogue'),
-  p('Reports', 'reports.view', 'View reports', 'See and export reports for the records the user can access'),
-  p('Users', 'users.view', 'View users', 'See team members and their activity'),
-  p('Users', 'users.create', 'Create users', 'Add team members'),
-  p('Users', 'users.manage', 'Manage users', 'Edit, change role, activate, deactivate and reset passwords'),
-  p('Roles and permissions', 'roles.manage', 'Manage roles', 'Create roles, choose their type and permissions'),
-  p('Audit', 'audit.view', 'View audit log', 'See the full record of changes'),
-  p('Settings and integrations', 'settings.manage', 'Manage settings', 'Change settings, payments and fees, and SocialSell connections. Only the Admin role has this'),
-] as const satisfies readonly PermissionDef[];
-export type Permission =
-  | 'dashboard.view' | `customers.${'view' | 'view_all' | 'create' | 'edit' | 'delete' | 'internal_notes'}`
-  | `leads.${'view' | 'view_all' | 'create' | 'edit' | 'assign' | 'convert'}`
-  | `tickets.${'view' | 'view_all' | 'create' | 'edit' | 'assign' | 'change_priority' | 'change_status' | 'reply' | 'internal_notes' | 'propose'}`
-  | `services.${'view' | 'create' | 'manage'}` | 'reports.view' | `users.${'view' | 'create' | 'manage'}`
-  | 'roles.manage' | 'audit.view' | 'settings.manage';
-export const ALL_PERMISSIONS = PERMISSIONS.map((x) => x.key) as Permission[];
-/** Held by the built-in Admin role alone: they reach keys, connections and payment set-up. No custom role can be given them. */
-export const ADMIN_ONLY_PERMISSIONS: readonly Permission[] = ['settings.manage'];
-export const isPermission = (k: string): k is Permission => (ALL_PERMISSIONS as string[]).includes(k);
-
-/** Permissions that are meaningless without another one; granting one always grants what it needs. */
-export const PERMISSION_REQUIRES: Partial<Record<Permission, Permission>> = {
-  'customers.view_all': 'customers.view', 'customers.create': 'customers.view', 'customers.edit': 'customers.view',
-  'customers.delete': 'customers.view', 'customers.internal_notes': 'customers.view',
-  'leads.view_all': 'leads.view', 'leads.create': 'leads.view', 'leads.edit': 'leads.view', 'leads.assign': 'leads.view', 'leads.convert': 'leads.view',
-  'tickets.view_all': 'tickets.view', 'tickets.create': 'tickets.view', 'tickets.edit': 'tickets.view', 'tickets.assign': 'tickets.view',
-  'tickets.change_priority': 'tickets.view', 'tickets.change_status': 'tickets.view', 'tickets.reply': 'tickets.view', 'tickets.internal_notes': 'tickets.view', 'tickets.propose': 'tickets.view',
-  'services.create': 'services.view', 'services.manage': 'services.view',
-  'users.create': 'users.view', 'users.manage': 'users.view',
-};
+// Permissions are declared in permissions.ts, one entry each.
+import type { Permission } from './permissions.ts';
+export * from './permissions.ts';
 
 /**
  * Whether someone can meet tickets that are not assigned to them: every ticket, ones they raised, or those of customers
@@ -201,17 +139,10 @@ export const ROLE_TYPES = ['GENERAL', 'DEVELOPER', 'SALES'] as const;
 export type RoleType = (typeof ROLE_TYPES)[number];
 export const ROLE_TYPE_LABEL: Record<RoleType, string> = { GENERAL: 'General', DEVELOPER: 'Developer', SALES: 'Sales' };
 export const ROLE_TYPE_HELP: Record<RoleType, string> = {
-  GENERAL: 'Any permissions except managing settings, with the standard dashboard.',
+  GENERAL: 'Any permissions except the ones only Admin has, with the standard dashboard.',
   DEVELOPER: 'Technical tickets: the Developer dashboard, tickets, linked customers, reports and, if chosen, technical proposals for their own tickets. Never users, roles, settings, payments or leads.',
   SALES: 'Leads and sales only: the Sales dashboard, leads and, if chosen, viewing the customers linked to them, with their follow-ups and where their requests and proposals stand. Never opening tickets, changing customers, users, roles, settings or payments.',
 };
-export function allowedForRoleType(type: RoleType, p: Permission): boolean {
-  if (ADMIN_ONLY_PERMISSIONS.includes(p)) return false;
-  if (type === 'SALES') return p === 'dashboard.view' || p.startsWith('leads.') || p === 'customers.view';
-  if (type === 'DEVELOPER') return p === 'dashboard.view' || p.startsWith('tickets.') || p === 'customers.view' || p === 'reports.view';
-  return true;
-}
-
 export const NOTIFICATION_TYPES = [
   'TICKET_NEW', 'TICKET_URGENT', 'TICKET_ASSIGNED', 'TICKET_REASSIGNED', 'CUSTOMER_REPLIED', 'MANAGER_REPLIED',
   'PRIORITY_CHANGED', 'STATUS_CHANGED', 'PROPOSAL_SENT', 'PROPOSAL_ACCEPTED', 'PROPOSAL_REJECTED', 'TICKET_COMPLETED',
@@ -229,6 +160,10 @@ export const NOTIFICATION_TYPES = [
   'TICKET_DUE_SOON', 'TICKET_OVERDUE',
   /** An employee asked for leave (to Admins), and an Admin approved or rejected it (to the employee). */
   'LEAVE_REQUESTED', 'LEAVE_DECIDED', 'CHECKOUT_REQUESTED', 'CHECKOUT_DECIDED',
+  /** Something between CareBridge, SocialSell and the payment provider failed and needs an Admin. */
+  'INTEGRATION_FAILED',
+  /** The provider reported another amount than the order's, so the payment was not recorded (to Admins). */
+  'PAYMENT_MISMATCH',
 ] as const;
 export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
 
@@ -293,17 +228,34 @@ export const ATTENDANCE_ROLE_LABEL: Record<AttendanceRoleType, string> = { SALES
 export const isAttendanceRole = (t: RoleType): t is AttendanceRoleType => (ATTENDANCE_ROLE_TYPES as readonly RoleType[]).includes(t);
 /**
  * A day's attendance: not started; working (punched in, not out); completed; incomplete (an earlier day never
- * punched out); on leave (no punch, approved leave covers the day).
+ * punched out); on leave (no punch, approved leave covers the whole day); weekly holiday (a Sunday without a punch,
+ * also within approved leave).
  */
-export const ATTENDANCE_STATES = ['not_started', 'working', 'completed', 'incomplete', 'on_leave'] as const;
+export const ATTENDANCE_STATES = ['not_started', 'working', 'completed', 'incomplete', 'on_leave', 'weekly_holiday'] as const;
 export type AttendanceState = (typeof ATTENDANCE_STATES)[number];
-export const ATTENDANCE_STATE_LABEL: Record<AttendanceState, string> = { not_started: 'Not Started', working: 'Working', completed: 'Completed', incomplete: 'No punch-out', on_leave: 'On leave' };
+export const ATTENDANCE_STATE_LABEL: Record<AttendanceState, string> = { not_started: 'Not Started', working: 'Working', completed: 'Completed', incomplete: 'No punch-out', on_leave: 'On leave', weekly_holiday: 'Weekly holiday' };
 export const LEAVE_TYPES = ['CASUAL', 'SICK', 'EARNED', 'UNPAID', 'OTHER'] as const;
 export type LeaveType = (typeof LEAVE_TYPES)[number];
 export const LEAVE_TYPE_LABEL: Record<LeaveType, string> = { CASUAL: 'Casual leave', SICK: 'Sick leave', EARNED: 'Earned leave', UNPAID: 'Unpaid leave', OTHER: 'Other' };
-export const LEAVE_STATUSES = ['PENDING', 'APPROVED', 'REJECTED'] as const;
+/** Half a day off: which half. The other half is a normal working one. */
+export const LEAVE_HALVES = ['FIRST', 'SECOND'] as const;
+export type LeaveHalf = (typeof LEAVE_HALVES)[number];
+export const LEAVE_HALF_LABEL: Record<LeaveHalf, string> = { FIRST: 'First half', SECOND: 'Second half' };
+/** "3 days", or "Half day, first half". */
+export const leaveLength = (l: { days: number; half: LeaveHalf | null }) => (l.half ? `Half day, ${LEAVE_HALF_LABEL[l.half].toLowerCase()}` : `${l.days} ${l.days === 1 ? 'day' : 'days'}`);
+/** The working week is Monday to Saturday, so a Sunday is never a day of leave. Days are "YYYY-MM-DD". */
+export const SUNDAY_HOLIDAY = 'Sunday is a weekly holiday. Leave is not required for this day.';
+const dayNumber = (day: string) => Math.round(Date.parse(`${day}T00:00:00Z`) / 86_400_000);
+export const isSunday = (day: string) => new Date(`${day}T00:00:00Z`).getUTCDay() === 0;
+/** The days from `from` to `to`, both included: all of them, the Sundays, and the days of leave left without those. */
+export function leaveDays(from: string, to: string) {
+  const a = dayNumber(from), b = dayNumber(to), sundaysUpTo = (n: number) => Math.floor((n + 4) / 7); // day 0 was a Thursday
+  const total = b - a + 1, sundays = sundaysUpTo(b) - sundaysUpTo(a - 1);
+  return { total, sundays, leave: total - sundays };
+}
+export const LEAVE_STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'WITHDRAWN'] as const;
 export type LeaveStatus = (typeof LEAVE_STATUSES)[number];
-export const LEAVE_STATUS_LABEL: Record<LeaveStatus, string> = { PENDING: 'Pending', APPROVED: 'Approved', REJECTED: 'Rejected' };
+export const LEAVE_STATUS_LABEL: Record<LeaveStatus, string> = { PENDING: 'Pending', APPROVED: 'Approved', REJECTED: 'Rejected', WITHDRAWN: 'Withdrawn' };
 /** Why a punch has no location. */
 export const LOCATION_ERRORS = ['denied', 'unavailable', 'timeout', 'unsupported'] as const;
 export type LocationError = (typeof LOCATION_ERRORS)[number];
@@ -316,6 +268,13 @@ export const ATTENDANCE_TIMING_LABEL: Record<AttendanceTiming, string> = { ON_TI
 export const STANDARD_PUNCH_TIMES = { onTimeUntil: '09:05', lateUntil: '09:30' } as const;
 /** The working hours used until Admin saves their own. Punching out before the end needs an approved request. */
 export const STANDARD_WORKING_HOURS = { start: '09:00', end: '18:00' } as const;
+export const PAST_LEAVE = 'You cannot apply for leave on past dates.';
+/** Which of the dates asks for leave before today, if either. A request being changed (`was`) may keep the days it already has. */
+export function pastLeave(today: string, next: { startDate: string; endDate: string }, was?: { startDate: string; endDate: string }): 'startDate' | 'endDate' | null {
+  if (!was || next.startDate < was.startDate || next.startDate > was.endDate) return next.startDate < today ? 'startDate' : null;
+  const dayAfter = new Date(Date.parse(was.endDate) + 86_400_000).toISOString().slice(0, 10);
+  return next.endDate > was.endDate && dayAfter < today ? 'endDate' : null;
+}
 export const ATTENDANCE_LIMITS = {
   /** A captured photo, as JPEG. */
   photoMaxBytes: 2 * 1024 * 1024,
@@ -325,9 +284,9 @@ export const ATTENDANCE_LIMITS = {
   locationMaxAgeSeconds: 300,
   /** A punch-in still open after this long can no longer be punched out; the day shows as having no punch-out. */
   maxShiftHours: 20,
+  /** Calendar days one request may span, Sundays included. */
   leaveMaxDays: 60,
-  /** Leave may start up to this many days back (sick leave told afterwards) and end up to a year ahead. */
-  leavePastDays: 30,
+  /** Leave starts today at the earliest (pastLeave) and ends at most a year ahead. */
   leaveFutureDays: 365,
   reasonMax: 1000,
   commentMax: 500,

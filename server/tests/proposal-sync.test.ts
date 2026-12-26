@@ -130,21 +130,32 @@ describe('sending a proposal to SocialSell', () => {
     expect(s.deliveries[0]).toMatchObject({ type: 'proposal.sent', status: 'DELIVERED' });
   });
 
-  it('delivers a proposal with no ticket by the person, to the customer\'s own installation only', async () => {
+  it('sends to the customer\'s own installation only, and not without one of their SocialSell tickets', async () => {
     const t = await ticketFrom(acme, 'T-2', 'user-2');
     await ticketFrom(globex, 'G-1', 'user-2'); // the same ID in another company is someone else
     const p = await proposal({ customerId: t.customerId, estimatedDays: null });
-    await setStatus(p.id, 'SENT');
+    // SocialSell shows a proposal only with its ticket: without one it would never be seen, so it is not marked as sent.
+    expect((await view(p.id)).socialSell).toMatchObject({ connected: true, needsTicket: true });
+    const refused = await setStatus(p.id, 'SENT');
+    expect([refused.status, refused.body.error.code]).toEqual([422, 'PROPOSAL_NEEDS_TICKET']);
+    const own = (await admin.post('/tickets', { customerId: t.customerId, subject: 'Logged by phone', description: 'x' })).body.id as string;
+    await admin.patch(`/proposals/${p.id}`, { ticketId: own }); // made in CareBridge, so SocialSell does not know it
+    expect((await setStatus(p.id, 'SENT')).body.error.code).toBe('PROPOSAL_NEEDS_TICKET');
+    expect(await proposalOf(p.id)).toMatchObject({ status: 'DRAFT', sentAt: null });
+    expect((await admin.patch(`/proposals/${p.id}`, { ticketId: t.id })).status).toBe(200);
+    expect((await view(p.id)).socialSell.needsTicket).toBe(false);
+    expect((await setStatus(p.id, 'SENT')).status).toBe(200);
     await deliver();
-    expect(got).toHaveLength(1);
-    expect(got[0]!.body.data).toMatchObject({ proposalId: p.id, requesterId: 'user-2', amount: '450.50', currency: 'EUR' });
-    for (const k of ['ticketId', 'externalTicketId', 'ticketNumber', 'delivery']) expect(got[0]!.body.data).not.toHaveProperty(k);
+    expect(ofType('proposal.sent')).toHaveLength(1);
+    got = ofType('proposal.sent');
+    expect(got[0]!.body.data).toMatchObject({ proposalId: p.id, requesterId: 'user-2', externalTicketId: 'T-2', amount: '450.50', currency: 'EUR' });
+    expect(got[0]!.body.data).not.toHaveProperty('delivery');
     expect(got[0]!.signature.split(',').map((x) => x.trim())).toContain(sign(acme.signingSecret, got[0]!.timestamp, got[0]!.raw));
   });
 
   it('cannot be delivered to another company, even by a bug: the database refuses it', async () => {
     const t = await ticketFrom(acme, 'T-4', 'user-4');
-    const p = await proposal({ customerId: t.customerId });
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
     await setStatus(p.id, 'SENT');
     const d = await prisma.webhookDelivery.findFirstOrThrow({ where: { installationId: acme.id, event: { proposalId: p.id } } });
     await expect(prisma.webhookDelivery.create({ data: { eventId: d.eventId, installationId: globex.id } })).rejects.toThrow(/not about a ticket from this installation/);
@@ -221,7 +232,7 @@ describe('sending existing proposals again', () => {
 
   it('replaces a copy that is still being retried, so the new one is not held up behind it', async () => {
     const t = await ticketFrom(acme, 'T-31', 'user-31');
-    const p = await proposal({ customerId: t.customerId });
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
     answer = 400;
     await setStatus(p.id, 'SENT');
     await deliverPending(10, 5_000);
@@ -229,12 +240,12 @@ describe('sending existing proposals again', () => {
     got = [];
     expect((await resend(p.id)).body).toMatchObject({ ok: true, replaced: 1 });
     await deliver();
-    expect(types()).toEqual(['proposal.sent']); // only the new copy
+    expect(types().filter((x) => x.startsWith('proposal.'))).toEqual(['proposal.sent']); // only the new copy
     const ds = (await view(p.id)).socialSell.deliveries;
     expect(ds.map((d: { status: string }) => d.status)).toEqual(['DELIVERED', 'FAILED']);
     expect(ds[1].lastError).toBe('Replaced by a new copy sent by Ada Admin');
     // Each copy carries the same proposalId, so SocialSell updates its one proposal rather than adding another.
-    expect(new Set(got.map((g) => g.body.data.proposalId))).toEqual(new Set([p.id]));
+    expect(new Set(ofType('proposal.sent').map((g) => g.body.data.proposalId))).toEqual(new Set([p.id]));
   });
 
   it('only sends again a proposal that is waiting for a connected customer', async () => {
@@ -302,8 +313,9 @@ describe('the customer\'s response from SocialSell', () => {
 
   it('accepts a decision on a proposal with no ticket', async () => {
     const t = await ticketFrom(acme, 'T-14', 'user-14');
-    const p = await proposal({ customerId: t.customerId });
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
     await setStatus(p.id, 'SENT');
+    await prisma.proposal.update({ where: { id: p.id }, data: { ticketId: null } }); // sent before a ticket was required
     expect((await respond(acme, 'proposal.accepted', decided(p, 'ACCEPTED', 'T-14'))).lastError).toContain('not sent for this ticket');
     expect((await respond(acme, 'proposal.accepted', decided(p, 'ACCEPTED'))).status).toBe('DONE');
     expect((await proposalOf(p.id)).status).toBe('ACCEPTED');
@@ -391,7 +403,7 @@ describe('staff decisions and ticket status', () => {
 
   it('delivers each proposal\'s updates in order, even after a failed attempt', async () => {
     const t = await ticketFrom(acme, 'T-22', 'user-22');
-    const p = await proposal({ customerId: t.customerId });
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
     answer = 500;
     await setStatus(p.id, 'SENT');
     await setStatus(p.id, 'DRAFT');
@@ -399,7 +411,82 @@ describe('staff decisions and ticket status', () => {
     answer = 200;
     got = [];
     await deliver();
-    expect(got.map((g) => g.body.type)).toEqual(['proposal.sent', 'proposal.withdrawn']);
-    expect(Number(got[0]!.body.sequence)).toBeLessThan(Number(got[1]!.body.sequence));
+    const mine = got.filter((g) => g.body.type.startsWith('proposal.'));
+    expect(mine.map((g) => g.body.type)).toEqual(['proposal.sent', 'proposal.withdrawn']);
+    expect(Number(mine[0]!.body.sequence)).toBeLessThan(Number(mine[1]!.body.sequence));
+  });
+
+  it('revises a decided proposal as a new one, which SocialSell shows; the decided one stays as it is', async () => {
+    const t = await ticketFrom(acme, 'T-23', 'user-23');
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
+    await setStatus(p.id, 'SENT');
+    expect((await respond(acme, 'proposal.rejected', decided(p, 'REJECTED', 'T-23'))).status).toBe('DONE');
+    expect((await view(p.id)).socialSell.decided).toBe(true);
+    await deliver();
+    got = [];
+    // Two clicks at once make one new version.
+    const [a, b] = await Promise.all([setStatus(p.id, 'DRAFT'), setStatus(p.id, 'DRAFT')]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    expect(a.body.id).toBe(b.body.id);
+    expect(a.body.id).not.toBe(p.id);
+    expect([a.body.created, b.body.created].sort()).toEqual([false, true]);
+    expect(await proposalOf(p.id)).toMatchObject({ status: 'REJECTED', number: p.number });
+    const next = await proposalOf(a.body.id);
+    expect(next).toMatchObject({ status: 'DRAFT', ticketId: t.id, customerId: t.customerId, title: 'WhatsApp ordering', currency: 'EUR', estimatedDays: 10, internalNotes: 'SECRET-MARGIN 60%', sentAt: null });
+    expect(Number(next.estimatedPrice)).toBe(450.5);
+    await deliver();
+    expect(got.filter((g) => g.body.type.startsWith('proposal.'))).toHaveLength(0); // the customer decided: nothing to take back
+    await admin.patch(`/proposals/${next.id}`, { estimatedPrice: 300 });
+    expect((await setStatus(next.id, 'SENT')).status).toBe(200);
+    await deliver();
+    expect(ofType('proposal.sent').map((g) => [g.body.data.proposalId, g.body.data.amount])).toEqual([[next.id, '300.00']]);
+    expect((await respond(acme, 'proposal.accepted', decided(next, 'ACCEPTED', 'T-23', { amount: '300.00' }))).status).toBe('DONE');
+    // Once that version is out, revising the first again makes another.
+    expect((await setStatus(p.id, 'DRAFT')).body).toMatchObject({ created: true });
+  });
+
+  it('takes the old offer back in SocialSell when staff recorded the rejection; others go back to draft as before', async () => {
+    const t = await ticketFrom(acme, 'T-24', 'user-24');
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
+    await setStatus(p.id, 'SENT');
+    await setStatus(p.id, 'REJECTED');
+    await deliver();
+    got = [];
+    const r = await setStatus(p.id, 'DRAFT');
+    expect(r.body.created).toBe(true);
+    await deliver();
+    expect(ofType('proposal.withdrawn').map((g) => g.body.data.proposalId)).toEqual([p.id]);
+    // Never in SocialSell: the same proposal is changed.
+    const c = (await admin.post('/customers', { name: 'Walk-in Three', email: 'walkin3@shop.test' })).body.id as string;
+    const own = await proposal({ customerId: c });
+    await setStatus(own.id, 'SENT');
+    await setStatus(own.id, 'REJECTED');
+    expect((await setStatus(own.id, 'DRAFT')).body).toMatchObject({ id: own.id, created: false });
+    expect((await proposalOf(own.id)).status).toBe('DRAFT');
+  });
+
+  it('withdraws a sent proposal when it is deleted, before saying it was deleted', async () => {
+    const t = await ticketFrom(acme, 'T-25', 'user-25');
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
+    await setStatus(p.id, 'SENT');
+    await deliver();
+    got = [];
+    const r = await admin.delete(`/proposals/${p.id}`).send({ confirm: true });
+    expect(r.status, r.text).toBeLessThan(300);
+    await deliver();
+    expect(got.map((g) => g.body.type).filter((x) => x.startsWith('proposal.'))).toEqual(['proposal.withdrawn', 'proposal.deleted']);
+  });
+
+  it('tells Admins and the author when the customer\'s decision could not be recorded', async () => {
+    const t = await ticketFrom(acme, 'T-26', 'user-26');
+    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
+    await setStatus(p.id, 'SENT');
+    await prisma.notification.deleteMany({ where: { type: 'INTEGRATION_FAILED' } });
+    for (let i = 0; i < 2; i++) expect((await respond(acme, 'proposal.accepted', decided(p, 'ACCEPTED', 'T-26', { amount: '1.00' }))).status).toBe('FAILED');
+    const told = await prisma.notification.findMany({ where: { type: 'INTEGRATION_FAILED' }, include: { user: true } });
+    expect(told).toEqual([expect.objectContaining({ title: `Customer's acceptance of ${p.number} was not recorded`, proposalId: p.id, user: expect.objectContaining({ name: 'Ada Admin' }) })]); // once, though it failed twice
+    // Another company naming this proposal learns nothing, and neither does the notice.
+    await respond(globex, 'proposal.accepted', decided(p, 'ACCEPTED', 'T-26'));
+    expect((await prisma.notification.findFirstOrThrow({ where: { type: 'INTEGRATION_FAILED', id: { not: told[0]!.id } } }))).toMatchObject({ proposalId: null, customerId: null, title: 'A SocialSell update failed' });
   });
 });

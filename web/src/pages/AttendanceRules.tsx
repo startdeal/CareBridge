@@ -34,7 +34,7 @@ function WorkingHours() {
         <div className="min-w-0 space-y-1">
           <p className="flex items-center gap-2 font-medium"><BriefcaseBusiness size={16} className="shrink-0 text-accent" />{timeLabel(h.start)} – {timeLabel(h.end)}</p>
           <p className="text-sm">Punching out is allowed from {timeLabel(h.end)}, or earlier with a request you approve.</p>
-          <p className="text-sm text-muted">{h.timeZone ? `${h.timeZone} time` : "Standard hours, on the clock of each employee's device until you save them."}</p>
+          <p className="text-sm text-muted">{h.timeZone ? `${h.timeZone} time` : "Standard hours. Until you save hours or a punch-in rule, the clock is that of each employee's device."}</p>
         </div>
         <Button icon={Pencil} onClick={() => setEditing(true)}>Edit hours</Button>
         {editing && <HoursForm h={h} standard={standard} onClose={() => setEditing(false)} />}
@@ -120,7 +120,7 @@ function TimeRules() {
             <div className="min-w-0 space-y-1">
               <p className="flex items-center gap-2 font-medium"><Clock size={16} className="shrink-0 text-accent" />{current ? 'Punch-in times in force today' : 'Standard punch-in times are in force'}</p>
               <p className="text-sm">{summary(current ?? d.standard)}</p>
-              <p className="text-sm text-muted">{current ? `Since ${fmtDay(current.startDate)} · ${current.timeZone} time` : "Used until you add a rule, on the clock of each employee's device."}</p>
+              <p className="text-sm text-muted">{current ? `Since ${fmtDay(current.startDate)} · ${current.timeZone} time` : "Used until you add a rule, on the clock of the saved working hours, or of each employee's device if none are saved."}</p>
             </div>
             <Button kind="primary" icon={Plus} onClick={() => setForm('new')}>Add rule</Button>
           </section>

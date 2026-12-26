@@ -1,10 +1,11 @@
 // Reusable building blocks shared by every page.
-import { createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
+import { Component, createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router';
-import { CircleAlert, CircleCheck, ChevronLeft, ChevronRight, Eye, EyeOff, LoaderCircle, Search, X, type LucideIcon } from 'lucide-react';
+import { ArrowDown, ArrowUp, CircleAlert, CircleCheck, ChevronLeft, ChevronRight, Eye, EyeOff, LoaderCircle, Search, X, type LucideIcon } from 'lucide-react';
 import { ATTENDANCE_STATE_LABEL, ATTENDANCE_TIMING_LABEL, CURRENCIES, LEAD_STAGE_LABEL, LEAVE_STATUS_LABEL, PRIORITIES, PRIORITY_LABEL, PROPOSAL_LABEL, STATUS_LABEL, type AttendanceState, type AttendanceTiming, type LeadStage, type LeaveStatus, type Priority, type ProposalStatus, type TicketSla, type TicketStatus } from '@sscc/shared';
-import type { Money, PaymentStatus } from './api.ts';
+import type { Money, Page, PaymentStatus } from './api.ts';
+import { validDay } from './filters.ts';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 
@@ -15,6 +16,8 @@ export const fmtDate = (d: string | null | undefined) => (d ? dateFmt.format(new
 /** For calendar dates with no time of day, such as a purchase date. */
 export const fmtDay = (d: string | null | undefined) => (d ? dateFmt.format(new Date(`${d.slice(0, 10)}T00:00:00`)) : '–');
 export const fmtTime = (d: string) => timeFmt.format(new Date(d));
+/** History entries name times as "2026-12-23 05:00 UTC"; people read them on their own clock. */
+export const localTimes = (s: string) => s.replace(/\b(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}) UTC\b/g, (all, day: string, time: string) => { const d = `${day}T${time}:00Z`; return Number.isNaN(Date.parse(d)) ? all : fmtTime(d); });
 export function ago(d: string) {
   const s = (Date.now() - new Date(d).getTime()) / 1000;
   if (s < 60) return 'just now';
@@ -90,11 +93,11 @@ export const ProposalBadge = ({ s }: { s: ProposalStatus }) => <Status label={s 
 const LEAD_TONE: Record<LeadStage, Tone> = { NEW: 'plain', CONTACTED: 'active', INTERESTED: 'active', MEETING: 'active', PROPOSAL_SENT: 'wait', NEGOTIATION: 'wait', WON: 'good', LOST: 'bad' };
 export const LeadBadge = ({ s }: { s: LeadStage }) => <Status label={LEAD_STAGE_LABEL[s]} tone={LEAD_TONE[s]} />;
 const PAYMENT: Record<PaymentStatus, [string, 'good' | 'bad' | 'wait' | 'plain']> = { PENDING: ['Payment pending', 'wait'], SUCCESSFUL: ['Paid', 'good'], FAILED: ['Payment failed', 'bad'], REFUNDED: ['Refunded', 'plain'] };
-const ATTENDANCE_TONE: Record<AttendanceState, Tone> = { not_started: 'plain', working: 'active', completed: 'good', incomplete: 'bad', on_leave: 'off' };
+const ATTENDANCE_TONE: Record<AttendanceState, Tone> = { not_started: 'plain', working: 'active', completed: 'good', incomplete: 'bad', on_leave: 'off', weekly_holiday: 'off' };
 export const AttendanceBadge = ({ s }: { s: AttendanceState }) => <Status label={ATTENDANCE_STATE_LABEL[s]} tone={ATTENDANCE_TONE[s]} />;
 const TIMING_TONE: Record<AttendanceTiming, Tone> = { ON_TIME: 'good', LATE: 'wait', HALF_DAY: 'bad' };
 export const TimingBadge = ({ t }: { t: AttendanceTiming }) => <Status label={ATTENDANCE_TIMING_LABEL[t]} tone={TIMING_TONE[t]} />;
-const LEAVE_TONE: Record<LeaveStatus, Tone> = { PENDING: 'wait', APPROVED: 'good', REJECTED: 'bad' };
+const LEAVE_TONE: Record<LeaveStatus, Tone> = { PENDING: 'wait', APPROVED: 'good', REJECTED: 'bad', WITHDRAWN: 'off' };
 export const LeaveBadge = ({ s }: { s: LeaveStatus }) => <Status label={LEAVE_STATUS_LABEL[s]} tone={LEAVE_TONE[s]} />;
 export const PaymentBadge = ({ s }: { s: PaymentStatus }) => <Status label={PAYMENT[s][0]} tone={PAYMENT[s][1]} />;
 export const ActiveBadge = ({ active, label }: { active: boolean; label?: string }) => (
@@ -165,15 +168,38 @@ export function SearchBox({ value, onChange, placeholder, className }: { value: 
   );
 }
 
+/**
+ * A date that filters a list. It keeps what is being typed to itself and passes on only whole, sensible dates: the
+ * browser reports "0002" while a year is typed, and nothing at all while a date is half filled in.
+ */
+export function DateFilter({ value, onChange, max = '2199-12-31', ...p }: { value: string; onChange: (day: string) => void; max?: string; min?: string; className?: string; 'aria-label'?: string }) {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  // Emptying the parts one by one is reported only by the first of them, so an empty box is looked for after each key.
+  const cleared = (el: HTMLInputElement) => { if (value && !el.value && !el.validity.badInput) onChange(''); };
+  return <input {...p} type="date" max={max} value={text} onKeyUp={(e) => cleared(e.currentTarget)} onBlur={() => { if (!validDay(text)) setText(value); }}
+    onChange={(e) => { const v = e.target.value; setText(v); if (v !== value && (validDay(v) || (!v && !e.target.validity.badInput))) onChange(v); }} />;
+}
+
 // ---------- Dialog ----------
 /** Short questions sit in the middle of the screen; long forms and records (`wide`, `side`) open along the right edge. */
 export function Dialog({ title, onClose, children, footer, wide, side }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean; side?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
   const id = useId();
   const drawer = wide || side;
-  useEffect(() => { const d = ref.current!; if (!d.open) d.showModal(); document.body.style.overflow = 'hidden'; return () => { document.body.style.overflow = ''; }; }, []);
+  const close = useRef(onClose);
+  useEffect(() => { close.current = onClose; });
+  // Closed before it is removed, so the keyboard returns to where it was. It may open over another dialog.
+  useLayoutEffect(() => { const d = ref.current!, was = document.body.style.overflow; if (!d.open) d.showModal(); document.body.style.overflow = 'hidden'; return () => { document.body.style.overflow = was; d.close(); }; }, []);
+  // Escape is handled here, for the dialog on top: the browser closes one on a second Escape without asking anyone.
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => { if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing || [...document.querySelectorAll('dialog[open]')].at(-1) !== ref.current) return; e.preventDefault(); close.current(); };
+    document.addEventListener('keydown', key);
+    return () => document.removeEventListener('keydown', key);
+  }, []);
   return createPortal(
-    <dialog ref={ref} aria-labelledby={id} onCancel={(e) => { e.preventDefault(); onClose(); }}
+    <dialog ref={ref} aria-labelledby={id}
+      onCancel={(e) => { if (e.target !== e.currentTarget) return; /* Escape in a dialog opened from this one */ e.preventDefault(); onClose(); }}
       className={cx('flex-col overflow-hidden bg-bg p-0 text-ink open:flex', drawer ? 'm-0 ml-auto h-dvh max-h-none w-full max-w-[600px] border-l border-line' : 'm-auto max-h-[92dvh] w-[calc(100vw-24px)] max-w-md rounded-lg border border-line-strong')}>
       <header className={cx('flex shrink-0 items-center justify-between gap-4 pr-4 pl-6', drawer ? 'h-16 border-b border-line' : 'pt-4')}>
         <h2 id={id}>{title}</h2>
@@ -183,12 +209,18 @@ export function Dialog({ title, onClose, children, footer, wide, side }: { title
       {footer}
     </dialog>, document.body);
 }
-/** A dialog containing a form; Enter submits, and the footer stays in view. */
+/** A dialog containing a form; Enter submits, and the footer stays in view. Escape and × ask before dropping what was filled in; Cancel does not. */
 export function FormDialog({ onSubmit, submit, busy, disabled, children, ...d }: { title: string; onClose: () => void; onSubmit: () => void; submit: string; busy?: boolean; disabled?: boolean; children: ReactNode; wide?: boolean; side?: boolean }) {
   const form = useId();
+  const confirm = useConfirm();
+  const changed = useRef(false);
+  const leave = async () => {
+    if (busy) return; // it is being saved
+    if (!changed.current || (await confirm({ title: 'Discard what you entered?', body: 'It has not been saved.', confirm: 'Discard', danger: true }))) d.onClose();
+  };
   return (
-    <Dialog {...d} footer={<footer className="flex shrink-0 justify-end gap-2 border-t border-line px-6 py-4"><Button kind="ghost" onClick={d.onClose}>Cancel</Button><Button kind="primary" type="submit" form={form} busy={busy} disabled={disabled}>{submit}</Button></footer>}>
-      <form id={form} noValidate className="space-y-5 p-6" onSubmit={(e) => { e.preventDefault(); e.stopPropagation(); onSubmit(); }}>{children}</form>
+    <Dialog {...d} onClose={() => void leave()} footer={<footer className="flex shrink-0 justify-end gap-2 border-t border-line px-6 py-4"><Button kind="ghost" onClick={d.onClose}>Cancel</Button><Button kind="primary" type="submit" form={form} busy={busy} disabled={disabled}>{submit}</Button></footer>}>
+      <form id={form} noValidate className="space-y-5 p-6" onInput={() => { changed.current = true; }} onSubmit={(e) => { e.preventDefault(); e.stopPropagation(); onSubmit(); }}>{children}</form>
     </Dialog>
   );
 }
@@ -260,6 +292,16 @@ export const Empty = ({ icon: Icon, title, children }: { icon: LucideIcon; title
 export const ErrorState = ({ error, retry }: { error: Error; retry?: () => void }) => (
   <div role="alert" className="flex flex-col items-center px-6 py-12 text-center"><CircleAlert size={22} className="mb-3 text-urgent" strokeWidth={1.5} /><p className="font-medium">This could not be loaded</p><p className="mt-1 mb-4 max-w-sm text-muted">{error.message}</p>{retry && <Button sm onClick={retry}>Try again</Button>}</div>
 );
+/** Keeps the menu usable when a page fails to draw: says so instead of leaving the whole screen blank. Going to another page clears it. */
+export class PageBoundary extends Component<{ at: string; children: ReactNode }, { failed: boolean }> {
+  override state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  override componentDidUpdate(was: { at: string }) { if (this.state.failed && was.at !== this.props.at) this.setState({ failed: false }); }
+  override render() {
+    if (!this.state.failed) return this.props.children;
+    return <div role="alert"><Empty icon={CircleAlert} title="This page could not be shown">Something in it went wrong. Your data is safe.<Button className="mt-4" onClick={() => window.location.assign(window.location.pathname)}>Open it again</Button></Empty></div>;
+  }
+}
 export const Loading = ({ rows = 6 }: { rows?: number }) => <div aria-busy aria-label="Loading" className="space-y-3 py-4">{Array.from({ length: rows }, (_, i) => <div key={i} className="skeleton h-5" style={{ width: `${95 - ((i * 17) % 40)}%` }} />)}</div>;
 
 /** Shows loading, error or content for a query. */
@@ -267,6 +309,21 @@ export function Load<T>({ q, children, rows }: { q: { data: T | undefined; error
   if (q.data !== undefined) return <>{children(q.data)}</>;
   if (q.error) return <ErrorState error={q.error} retry={() => void q.refetch()} />;
   return <Loading rows={rows} />;
+}
+
+/** A list whose last page became shorter (or a link to a page that is gone) goes to the last page there is, not to an empty list. */
+export function useLastPage(d: Page<unknown> | undefined, onPage: (p: number) => void) {
+  const last = d && !d.items.length && d.total > 0 && d.page > 1 ? Math.ceil(d.total / d.pageSize) : 0;
+  const go = useRef(onPage);
+  useEffect(() => { go.current = onPage; });
+  useEffect(() => { if (last) go.current(last); }, [last, d]);
+}
+
+/** A column heading that sorts the list; pressing it again turns the order around. */
+export function SortTh({ k, sort, dir, onSort, children, className }: { k: string; sort: string; dir: string; onSort: (sort: string, dir: string) => void; children: string; className?: string }) {
+  return (
+    <th className={cx('th', className)} aria-sort={sort === k ? (dir === 'asc' ? 'ascending' : 'descending') : undefined}><button className="inline-flex items-center gap-1 hover:text-ink" onClick={() => onSort(k, sort === k && dir === 'asc' ? 'desc' : 'asc')}>{children}{sort === k && (dir === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />)}</button></th>
+  );
 }
 
 export function Pager({ page, pageSize, total, onPage }: { page: number; pageSize: number; total: number; onPage: (p: number) => void }) {

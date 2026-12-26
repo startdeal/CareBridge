@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { ADMIN_ROLE_KEY, ALL_PERMISSIONS, allowedForRoleType, isPermission, PERMISSIONS, ROLE_TYPE_LABEL, ROLE_TYPES, type Permission, type RoleType } from '@sscc/shared';
+import { ADMIN_ROLE_KEY, ALL_PERMISSIONS, allowedForRoleType, isPermission, permissionLabel, ROLE_TYPE_LABEL, ROLE_TYPES, withRequired, type Permission, type RoleType } from '@sscc/shared';
 import { hashPassword } from '../lib/crypto.ts';
 import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/errors.ts';
 import { emailField, idField, pageFields, paged, paging, param, parse, required, text } from '../lib/http.ts';
@@ -8,10 +8,11 @@ import { isUniqueViolation, prisma, transaction, type Tx } from '../lib/prisma.t
 import { requirePermission } from '../middleware/auth.ts';
 import { actorOf, can, type Auth } from '../services/context.ts';
 import { audit, diff } from '../services/records.ts';
-import { assertAnotherAdmin, assertWithinOwnAccess, effectivePermissions, withRequired } from '../services/roles.ts';
+import { permissionList, reviewPermissions } from '../services/permissions.ts';
+import { assertAnotherAdmin, assertWithinOwnAccess, effectivePermissions } from '../services/roles.ts';
 import { passwordField } from './auth.ts';
 import { describeAudit } from '../services/audit-text.ts';
-import { signalSessions } from '../services/live.ts';
+import { signalAccess, signalSessions } from '../services/live.ts';
 
 // ---------- Users ----------
 export const usersRouter = Router();
@@ -64,7 +65,7 @@ usersRouter.patch('/:id', requirePermission('users.manage'), async (req, res) =>
     const after = await tx.user.update({ where: { id }, data: { ...body, ...(body.isActive && { failedLogins: 0, lockedUntil: null }) } });
     if (body.isActive === false) { await tx.session.deleteMany({ where: { userId: id } }); await signalSessions(tx, [id]); }
     const changes = diff(before, { name: body.name, email: body.email, isActive: body.isActive });
-    if (role) changes.role = { from: before.role.name, to: role.name };
+    if (role) { changes.role = { from: before.role.name, to: role.name }; await signalAccess(tx, [id]); }
     if (Object.keys(changes).length) await audit(tx, actorOf(req.auth), body.isActive === false ? 'user.deactivate' : body.isActive && !before.isActive ? 'user.activate' : 'user.update', 'User', after, changes);
   }));
   res.json({ ok: true });
@@ -88,7 +89,9 @@ usersRouter.post('/:id/reset-password', requirePermission('users.manage'), async
 usersRouter.get('/:id', async (req, res) => {
   const u = await prisma.user.findUnique({ where: { id: param(req, 'id') }, select });
   if (!u) throw notFound('User');
-  res.json(u);
+  // The rule loadTarget applies to a change, so the page offers only what will be accepted.
+  const role = await prisma.role.findUniqueOrThrow({ where: { id: u.role.id }, include: { permissions: true } });
+  res.json({ ...u, editable: can(req.auth, 'users.manage') && effectivePermissions(role).every((p) => can(req.auth, p)) });
 });
 
 usersRouter.get('/:id/activity', async (req, res) => {
@@ -107,8 +110,18 @@ rolesRouter.get('/', async (req, res) => {
   const roles = await prisma.role.findMany({ orderBy: [{ isSystem: 'desc' }, { name: 'asc' }], include: { permissions: true, _count: { select: { users: true } } } });
   res.json(roles.map(({ permissions, ...r }) => {
     const perms = effectivePermissions({ key: r.key, permissions });
-    return { ...r, permissions: perms, assignable: perms.every((p) => req.auth.permissions.has(p)) };
+    // Stored but without effect (the feature is gone, or only Admin may have it): kept, and shown to whoever edits the role.
+    const kept = r.key === ADMIN_ROLE_KEY ? [] : permissions.map((x) => x.permission).filter((k) => !(perms as string[]).includes(k));
+    return { ...r, permissions: perms, kept, assignable: perms.every((p) => req.auth.permissions.has(p)) };
   }));
+});
+
+/** Every permission there is, for the role editor, with the new ones marked. */
+rolesRouter.get('/permissions', requirePermission('roles.manage'), async (_req, res) => { res.json(await permissionList()); });
+rolesRouter.post('/permissions/review', requirePermission('roles.manage'), async (req, res) => {
+  const { keys } = parse(z.object({ keys: z.array(z.string().max(100)).min(1).max(1000) }), req.body);
+  await transaction((tx) => reviewPermissions(tx, req.auth, keys));
+  res.json({ ok: true });
 });
 
 const roleSchema = z.object({ name: required(60, 'Role name'), description: text(300), type: z.enum(ROLE_TYPES).optional(), permissions: z.array(z.string()).max(ALL_PERMISSIONS.length).refine((l) => l.every(isPermission), 'Unknown permission').transform((l) => withRequired(l as Permission[])) });
@@ -118,7 +131,7 @@ const uniqueRole = async <T>(fn: () => Promise<T>) => { try { return await fn();
 function assertFitsType(type: RoleType, perms: Permission[]) {
   const extra = perms.filter((p) => !allowedForRoleType(type, p));
   if (extra.length) {
-    const names = extra.map((k) => PERMISSIONS.find((x) => x.key === k)?.label ?? k);
+    const names = extra.map(permissionLabel);
     throw badRequest(`A ${ROLE_TYPE_LABEL[type]} role cannot have: ${names.join(', ')}.`, { permissions: `Not allowed for a ${ROLE_TYPE_LABEL[type]} role: ${names.join(', ')}` });
   }
 }
@@ -137,11 +150,15 @@ rolesRouter.post('/', requirePermission('roles.manage'), async (req, res) => {
 });
 
 rolesRouter.patch('/:id', requirePermission('roles.manage'), async (req, res) => {
-  const body = parse(roleSchema.partial(), req.body);
+  // `seen` is the updatedAt the editor was opened with, so nobody undoes another Admin's change without seeing it.
+  const body = parse(roleSchema.partial().extend({ seen: z.iso.datetime().transform((s) => new Date(s)).optional() }), req.body);
+  const id = param(req, 'id');
   await uniqueRole(() => transaction(async (tx) => {
-    const role = await tx.role.findUnique({ where: { id: param(req, 'id') }, include: { permissions: true } });
+    await tx.$queryRaw`SELECT "id" FROM "Role" WHERE "id" = ${id} FOR UPDATE`; // one change at a time
+    const role = await tx.role.findUnique({ where: { id }, include: { permissions: true } });
     if (!role) throw notFound('Role');
     if (role.key === ADMIN_ROLE_KEY) throw conflict('The Admin role always has full access and cannot be changed.');
+    if (body.seen && body.seen.getTime() !== role.updatedAt.getTime()) throw conflict('This role has been changed since you opened it. Close this and open it again to see the current permissions.', 'ROLE_CHANGED');
     const was = effectivePermissions(role);
     assertWithinOwnAccess(req.auth, was, 'You cannot change a role with more access than your own.');
     const retyped = body.type !== undefined && body.type !== role.type;
@@ -151,13 +168,16 @@ rolesRouter.patch('/:id', requirePermission('roles.manage'), async (req, res) =>
     assertFitsType(type, body.permissions ?? was);
     if (body.permissions) {
       assertWithinOwnAccess(req.auth, body.permissions);
-      await tx.rolePermission.deleteMany({ where: { roleId: role.id } });
-      await tx.rolePermission.createMany({ data: body.permissions.map((permission) => ({ roleId: role.id, permission })) });
+      // Only what was taken away goes, by name: stored permissions this version does not know stay as they are.
+      const next = body.permissions, held = new Set(role.permissions.map((x) => x.permission));
+      await tx.rolePermission.deleteMany({ where: { roleId: role.id, permission: { in: was.filter((p) => !next.includes(p)) } } });
+      await tx.rolePermission.createMany({ data: next.filter((p) => !held.has(p)).map((permission) => ({ roleId: role.id, permission })) });
     }
     await tx.role.update({ where: { id: role.id }, data: { name: role.isSystem ? undefined : body.name, description: body.description, type } });
     const changes: Record<string, unknown> = body.permissions ? { added: body.permissions.filter((p) => !was.includes(p)), removed: was.filter((p) => !body.permissions!.includes(p)) } : {};
     if (retyped) changes.type = { from: ROLE_TYPE_LABEL[role.type], to: ROLE_TYPE_LABEL[type] };
     await audit(tx, actorOf(req.auth), 'role.update', 'Role', { id: role.id, name: body.name ?? role.name }, Object.keys(changes).length ? changes : undefined);
+    if (body.permissions || retyped || body.name) await signalAccess(tx, (await tx.user.findMany({ where: { roleId: role.id, isActive: true }, select: { id: true } })).map((u) => u.id));
   }));
   res.json({ ok: true });
 });

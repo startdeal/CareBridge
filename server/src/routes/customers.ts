@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { ADMIN_ROLE_KEY, CUSTOMER_STATUSES, FOLLOW_UP_KINDS } from '@sscc/shared';
+import { CUSTOMER_STATUSES, FOLLOW_UP_KINDS } from '@sscc/shared';
 import { badRequest, conflict, forbidden } from '../lib/errors.ts';
 import { csvEnum, dateFilter, dateRange, emailField, idField, pageFields, paged, paging, param, parse, required, text, when } from '../lib/http.ts';
 import { Prisma, prisma, transaction } from '../lib/prisma.ts';
@@ -70,7 +70,7 @@ customersRouter.post('/', requirePermission('customers.create'), async (req, res
 });
 
 /** Who owns a customer (its account manager) is set by an Admin only: it decides who sees the customer and its tickets. */
-const assertAdmin = (a: Express.Request['auth']) => { if (a.roleKey !== ADMIN_ROLE_KEY) throw forbidden('Only an administrator can choose or change a customer\'s account manager.'); };
+const assertAdmin = (a: Express.Request['auth']) => { if (!can(a, 'customers.assign_manager')) throw forbidden('Only an administrator can choose or change a customer\'s account manager.'); };
 
 /** The people who can be account managers (the Admin's choices in the customer form): active, and able to see customers. */
 customersRouter.get('/managers', async (req, res) => { assertAdmin(req.auth); res.json(await usersWith(prisma, 'customers.view')); });
@@ -102,12 +102,14 @@ customersRouter.get('/:id', async (req, res) => {
 customersRouter.patch('/:id', requirePermission('customers.edit'), async (req, res) => {
   const id = await findCustomerId(req.auth, param(req, 'id'));
   const body = parse(updateSchema, req.body);
-  await assertManager(body.accountManagerId);
   // The account manager always sees the customer and its tickets, so only an Admin may change it: otherwise anyone who
   // can edit one customer could hand themselves (or someone else) its whole history. Sending it back unchanged is fine.
   if (body.accountManagerId !== undefined) {
     const current = await prisma.customer.findUniqueOrThrow({ where: { id }, select: { accountManagerId: true } });
-    if (body.accountManagerId !== current.accountManagerId) assertAdmin(req.auth);
+    if (body.accountManagerId !== current.accountManagerId) {
+      assertAdmin(req.auth);
+      await assertManager(body.accountManagerId);
+    }
   }
   if (body.email && (await prisma.customer.findFirst({ where: { email: body.email, id: { not: id } }, select: { id: true } })) && (await prisma.customer.findUnique({ where: { id }, select: { email: true } }))?.email !== body.email) throw conflict('A customer with this email address already exists.', 'DUPLICATE_EMAIL');
   await guardAccountId(() => transaction((tx) => updateCustomer(tx, actorOf(req.auth), id, body)));

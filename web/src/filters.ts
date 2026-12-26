@@ -14,9 +14,11 @@ export function useFilters() {
   return { get, set };
 }
 
-/** A calendar day in the viewer's time zone, as the exact moments the API expects. */
-export const dayStart = (d: string) => (d ? new Date(`${d}T00:00:00`).toISOString() : '');
-export const dayEnd = (d: string) => (d ? new Date(`${d}T23:59:59.999`).toISOString() : '');
+/** The day if it is a real one ("2026-01-31") in a year that makes sense, else '': addresses can be typed or cut short. */
+export const validDay = (d: string) => (/^(19|20|21)\d{2}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`)) && new Date(`${d}T00:00:00Z`).toISOString().startsWith(d) ? d : '');
+/** A calendar day in the viewer's time zone, as the exact moments the API expects. Empty for anything that is not a day. */
+export const dayStart = (d: string) => (validDay(d) ? new Date(`${d}T00:00:00`).toISOString() : '');
+export const dayEnd = (d: string) => (validDay(d) ? new Date(`${d}T23:59:59.999`).toISOString() : '');
 export const isoDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 export const timeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 /** "2026-12" for this month, or `ahead` months from it, in the viewer's time zone. */

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { readdirSync } from 'node:fs';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { PRIORITIES, TICKET_STATUSES } from '@sscc/shared';
@@ -195,6 +196,42 @@ describe('internal notes and files', () => {
     // A reply may carry a file already on the request: it is a separate message.
     expect((await admin.upload(`/tickets/${t.id}/replies`).field('body', 'Same screenshot').attach('files', png, 'shot.png')).status).toBe(201);
     expect((await prisma.activity.count({ where: { ticketId: t.id, type: 'ATTACHMENT_ADDED' } }))).toBe(2);
+  });
+  it('raises a ticket with several images and documents, for Admin and the Developer who works it', async () => {
+    const dir = process.env.UPLOAD_DIR!, before = readdirSync(dir).length;
+    const dana = await makeUser('Dana Developer', (await prisma.role.create({ data: { name: 'Files Developer', type: 'DEVELOPER', permissions: { create: ['tickets.view', 'tickets.edit', 'tickets.reply', 'tickets.change_status'].map((permission) => ({ permission })) } } })).id);
+    const sent = [['z-first.png', Buffer.from('89504e470d0a1a0a01', 'hex'), 'image/png'], ['photo.jpg', Buffer.from('ffd8ffe000104a4649', 'hex'), 'image/jpeg'], ['invoice.pdf', Buffer.from('%PDF-1.4 invoice'), 'application/pdf'], ['steps.txt', Buffer.from('steps'), 'text/plain'], ['a-last.csv', Buffer.from('a,b'), 'text/csv']] as const;
+    const clientRequestId = randomUUID();
+    const raise = (files: readonly (readonly [string, Buffer, ...unknown[]])[], id = clientRequestId) => files.reduce((r, [name, content]) => r.attach('files', content, name),
+      admin.upload('/tickets').field('customerId', customerId).field('subject', 'Several files').field('description', 'See files').field('assigneeId', dana.id).field('clientRequestId', id));
+    const made = await raise(sent);
+    expect(made.status, made.text).toBe(201);
+    // Sending the form twice makes neither a second ticket nor second files.
+    expect((await raise(sent)).body).toEqual(made.body);
+    expect(readdirSync(dir).length - before).toBe(sent.length);
+
+    const c = await signIn(dana), names = sent.map(([n]) => n);
+    const shows = async (who: Client) => ((await who.get(`/tickets/${made.body.number}`)).body.attachments as { id: string; fileName: string; mimeType: string }[]);
+    for (const who of [admin, c]) {
+      const list = await shows(who);
+      expect(list.map((x) => [x.fileName, x.mimeType])).toEqual(sent.map(([n, , m]) => [n, m])); // all, in the order chosen
+      for (const [i, x] of list.entries()) {
+        const dl = await who.get(`/tickets/${made.body.id}/attachments/${x.id}`).buffer(true).parse((res, done) => { const b: Buffer[] = []; res.on('data', (d: Buffer) => b.push(d)); res.on('end', () => done(null, Buffer.concat(b))); });
+        expect([dl.status, Buffer.compare(dl.body as Buffer, sent[i]![1])], x.fileName).toEqual([200, 0]);
+      }
+    }
+    // Working on the ticket leaves them all in place.
+    expect((await c.patch(`/tickets/${made.body.id}`, { subject: 'Several files, edited' })).status).toBe(200);
+    expect((await c.upload(`/tickets/${made.body.id}/replies`).field('body', 'Two more').attach('files', Buffer.from('one'), 'one.txt').attach('files', Buffer.from('two'), 'two.txt')).status).toBe(201);
+    for (const who of [admin, c]) expect((await shows(who)).map((x) => x.fileName)).toEqual(names);
+    expect((await admin.get(`/tickets/${made.body.id}`)).body.replies[0].attachments.map((x: { fileName: string }) => x.fileName)).toEqual(['one.txt', 'two.txt']);
+    // One refused file, or one too many, refuses the whole form and leaves nothing behind.
+    const [tickets, stored] = [await prisma.ticket.count(), readdirSync(dir).length];
+    const bad = await raise([...sent.slice(0, 2), ['fake.png', Buffer.from('MZ')]], randomUUID());
+    expect([bad.status, bad.body.error.code, bad.body.error.message]).toEqual([400, 'UPLOAD', '"fake.png" is empty or its content does not match its file type.']);
+    const many = await raise([...sent, ['sixth.txt', Buffer.from('6')]], randomUUID());
+    expect([many.status, many.body.error.message]).toEqual([400, 'Attach at most 5 files.']);
+    expect([await prisma.ticket.count(), readdirSync(dir).length]).toEqual([tickets, stored]);
   });
   it('refuses dangerous or disguised files', async () => {
     const t = await newTicket(admin);

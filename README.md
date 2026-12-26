@@ -23,14 +23,14 @@ npm run dev
 
 Open http://localhost:5180. `npm run setup` is needed once and is safe to repeat.
 
-To explore with sample records instead, use `npm run demo` and open http://localhost:5181. The demo has its own database, which is reset each time it starts. Its sign-ins are in `server/src/scripts/demo.ts`.
+To explore with sample records instead, use `npm run demo` and open http://localhost:5181. The demo has its own database, filled the first time it starts; what you change there is kept. Its sign-ins are in `server/src/scripts/demo.ts`.
 
 | Command | Purpose |
 |---|---|
 | `npm run dev` | Run the app (web 5180, API 4100, database 5544) |
 | `npm run demo` | Run with sample data (web 5181, API 4101) |
 | `npm test` | API tests, against a separate test database |
-| `npm run build`, then `npm start` | Production build; one process serves the API and the web app |
+| `npm run build`, then `npm start` | Production build (it also generates the database client); one process serves the API and the web app |
 | `npm run start:worker` | Run background work in its own process (see [docs/WEBHOOK.md](docs/WEBHOOK.md#running-carebridge)) |
 | `node scripts/webhook-loadtest.mjs` | Load test the webhook, in its own database. Build first |
 | `npm run admin:create` | Add an administrator from the terminal |
@@ -62,7 +62,7 @@ Locked out? Run `npm run admin:create` on the server. The app always keeps at le
 |---|---|
 | Admin | Everything. Cannot be edited or deleted. |
 | Manager | Their own customers and tickets: ones assigned to them, created by them, or belonging to customers they manage. Editable. |
-| Custom | Any mix of permissions except managing settings, which only the Admin role has. |
+| Custom | Any mix of permissions except the ones only Admin has: managing roles, settings, refunds and everyone's attendance, among others. Declaring new ones: [docs/PERMISSIONS.md](docs/PERMISSIONS.md). |
 
 People whose role has the **Sales** or **Developer** type also punch in and out (with a live camera photo and, if allowed, the location) and ask for leave, under **Attendance**; they see only their own. Admin sees everyone's attendance, photos and locations, sets the punch-in times (on time until 9:05 and late until 9:30 unless changed, half day after that) and the working hours (9:00 AM to 6:00 PM unless changed; punching out earlier needs a request Admin approves), and approves or rejects leave. No permission grants this to anyone else.
 
@@ -85,13 +85,16 @@ Set in `server/.env` (never committed). `server/.env.example` is the template.
 | `ALLOW_PRIVATE_WEBHOOKS` | no | Allow webhooks to local addresses. Off in production |
 | `RUN_WORKER`, `WORKER_CONCURRENCY`, `DB_POOL_MAX`, `METRICS_TOKEN` | no | Scaling and monitoring, in [docs/WEBHOOK.md](docs/WEBHOOK.md#running-carebridge) |
 | `SEED_ADMIN_NAME`, `_EMAIL`, `_PASSWORD` | first run | First administrator |
-| `TEST_DATABASE_URL`, `DEMO_DATABASE_URL` | no | Used by `npm test` and `npm run demo` only. Both are wiped |
+| `PAYMENT_PROVIDER`, `PAYMENT_MODE`, `PAYMENT_METHODS`, `PAYMENT_ALLOW_MOCK_IN_PRODUCTION` | no | Customer payments: `none`, `mock` (simulated) or `razorpay`, in `test` or `live` mode. See [docs/PAYMENTS.md](docs/PAYMENTS.md) |
+| `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET`, `RAZORPAY_API_URL` | for Razorpay | The Razorpay keys and webhook secret, of the same kind (test or live) as `PAYMENT_MODE`. `RAZORPAY_API_URL` is for tests only |
+| `MAP_TILE_URL`, `MAP_ATTRIBUTION`, `MAP_ATTRIBUTION_URL`, `MAP_LINK_URL`, `MAP_MAX_ZOOM` | no | The map used for the office location. OpenStreetMap unless changed; `none` as the tile address turns it off |
+| `TEST_DATABASE_URL`, `DEMO_DATABASE_URL` | no | Used by `npm test` and `npm run demo` only. The test database is wiped by every test run; the demo database is not |
 
 ## Deploy
 
 1. Provide PostgreSQL 14 or newer, and persistent storage for `UPLOAD_DIR`.
 2. Set the variables above.
-3. Run `npm ci`, `npm run build`, `npm run db:migrate`, then `npm run db:seed` (first time only).
+3. Run `npm ci --include=dev` (the build tools are development packages, which `NODE_ENV=production` would leave out), `npm run build`, `npm run db:migrate`, then `npm run db:seed` (first time only).
 4. Run `npm start` behind a reverse proxy that provides HTTPS. Set `TRUST_PROXY=1`.
 5. Back up the database, `UPLOAD_DIR` and `ENCRYPTION_KEY`.
 

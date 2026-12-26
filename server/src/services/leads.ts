@@ -119,7 +119,13 @@ async function updateLeadTx(tx: Tx, auth: Auth, actor: Actor, id: string, patch:
     } else if (lostReason !== undefined && before.stage === 'LOST') data.lostReason = lostReason;
 
     // Owner
-    if (ownerId !== undefined && ownerId !== before.ownerId) { await assertOwner(tx, ownerId); data.ownerId = ownerId; }
+    if (ownerId !== undefined && ownerId !== before.ownerId) {
+      // Targets and results count a conversion for the lead's owner, so moving it would rewrite past months.
+      if (before.customerId || before.convertedAt) throw conflict('This lead has been converted, so it stays with the sales person who converted it.', 'LEAD_CONVERTED');
+      await assertOwner(tx, ownerId);
+      // The new owner has not been reminded of a follow-up that is already due.
+      Object.assign(data, { ownerId, followUpRemindedAt: null });
+    }
 
     // Follow-up: a new date means a new reminder.
     const followChanged = nextFollowUpAt !== undefined && (nextFollowUpAt?.getTime() ?? null) !== (before.nextFollowUpAt?.getTime() ?? null);
@@ -274,10 +280,10 @@ export async function convertLead(auth: Auth, actor: Actor, id: string, o: { cus
 
 const SYSTEM: Actor = { type: 'SYSTEM', id: null, name: 'CareBridge' };
 
-/** Reminds each owner once when a lead's follow-up date arrives. Safe to run from several workers at once. */
+/** Reminds each owner once when a lead's follow-up date arrives. With an inactive owner it waits until the lead has an active one. Safe to run from several workers at once. */
 export async function sendDueFollowUps(now = new Date()) {
   const due = await prisma.lead.findMany({
-    where: { nextFollowUpAt: { lte: now }, followUpRemindedAt: null, stage: { not: 'LOST' }, ownerId: { not: null } },
+    where: { nextFollowUpAt: { lte: now }, followUpRemindedAt: null, stage: { not: 'LOST' }, owner: { isActive: true } },
     orderBy: { nextFollowUpAt: 'asc' }, take: 200, select: { id: true },
   });
   let sent = 0;

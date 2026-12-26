@@ -1,5 +1,5 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery } from '@tanstack/react-query';
-import type { AttendanceState, AttendanceTiming, LeaveStatus, LeaveType, LocationError, AppSettings, CustomerStatus, Permission, Priority, ProposalStatus, TicketCategory, TicketStatus, FollowUpKind, LeadKind, LeadSource, LeadStage, RoleType, TicketSla } from '@sscc/shared';
+import type { AttendanceState, AttendanceTiming, LeaveHalf, LeaveStatus, LeaveType, LocationError, AppSettings, CustomerStatus, Permission, Priority, ProposalStatus, TicketCategory, TicketStatus, FollowUpKind, LeadKind, LeadSource, LeadStage, PermissionDef, RoleType, TicketSla } from '@sscc/shared';
 import { toast } from './ui.tsx';
 
 export class ApiError extends Error {
@@ -10,7 +10,8 @@ export const queryClient = new QueryClient({
   defaultOptions: { queries: { staleTime: 10_000, retry: (n, e) => n < 2 && !(e instanceof ApiError && e.status < 500) } },
 });
 
-async function send<T>(method: string, url: string, body?: unknown): Promise<T> {
+/** The server's answer to a request it accepted; otherwise throws what it said. */
+async function ask(method: string, url: string, body?: unknown): Promise<Response> {
   const form = body instanceof FormData;
   let res: Response;
   try {
@@ -20,14 +21,24 @@ async function send<T>(method: string, url: string, body?: unknown): Promise<T> 
       body: body === undefined ? undefined : form ? body : JSON.stringify(body),
     });
   } catch { throw new ApiError(0, 'OFFLINE', 'Cannot reach the server. Check your connection and try again.'); }
-  const data = await res.json().catch(() => null);
   if (!res.ok) {
-    const e = data?.error ?? {};
+    const e = (await res.json().catch(() => null))?.error ?? {};
     // The session ended, or an administrator reset the password: let the app shell react.
     if ((res.status === 401 && e.code === 'UNAUTHENTICATED' && url !== '/auth/me') || e.code === 'PASSWORD_CHANGE_REQUIRED') void queryClient.invalidateQueries({ queryKey: ['/auth/me'] });
     throw new ApiError(res.status, e.code ?? 'ERROR', e.message ?? 'The server is not responding. Try again in a moment.', typeof e.details === 'object' && e.details ? e.details : {});
   }
-  return data as T;
+  return res;
+}
+const send = async <T>(method: string, url: string, body?: unknown) => (await (await ask(method, url, body)).json().catch(() => null)) as T;
+
+/** Saves a file the server makes, such as a report. Unlike a plain link, it can say why the server refused. */
+export async function download(url: string) {
+  const res = await ask('GET', url);
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(await res.blob());
+  a.download = /filename="?([^";]+)/.exec(res.headers.get('content-disposition') ?? '')?.[1] ?? 'report.csv';
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
 }
 export const api = {
   get: <T>(url: string) => send<T>('GET', url),
@@ -138,14 +149,18 @@ export interface Proposal extends ProposalBrief {
   /** Delivery through the customer's SocialSell installation, and their response. */
   socialSell: {
     connected: boolean; installation: { name: string; canReceive: boolean } | null;
+    /** It must have one of the customer's SocialSell tickets before it can be sent. */ needsTicket: boolean;
+    /** Decided there, which is final: changing it makes a new version. */ decided: boolean;
     deliveries: { type: string; status: 'PENDING' | 'DELIVERED' | 'FAILED'; attempts: number; deliveredAt: string | null; lastError: string | null; createdAt: string }[];
     viewedAt: string | null; decision: { status: 'ACCEPTED' | 'REJECTED'; by: 'customer' | 'staff'; name: string; at: string } | null;
   };
 }
 export interface Service { id: string; name: string; category: string; description: string; basePrice: string | null; /** What basePrice is in; the default currency does not change it. */ currency: string; estimatedDays: number | null; isActive: boolean; _count: { proposals: number } }
 export interface Notice { id: string; type: string; title: string; body: string; readAt: string | null; createdAt: string; ticket: { number: string } | null; proposal: { id: string } | null; lead?: { number: string } | null; customer: Person | null }
-export interface Role { id: string; key: string | null; name: string; description: string; isSystem: boolean; type: RoleType; permissions: Permission[]; assignable: boolean; _count: { users: number } }
-export interface User { id: string; name: string; email: string; isActive: boolean; mustChangePassword: boolean; lastLoginAt: string | null; createdAt: string; role: { id: string; name: string; key: string | null }; _count: { assignedTickets: number } }
+export interface Role { id: string; key: string | null; name: string; description: string; isSystem: boolean; type: RoleType; permissions: Permission[]; /** Stored but without effect: from a removed feature, or Admin's alone. */ kept: string[]; updatedAt: string; assignable: boolean; _count: { users: number } }
+/** Every permission the server has, new ones marked; and those it no longer has, which roles may still hold. */
+export interface PermissionList { permissions: (PermissionDef & { isNew: boolean; addedAt: string | null })[]; retired: { key: string; module: string; label: string; retiredAt: string | null }[] }
+export interface User { id: string; name: string; email: string; isActive: boolean; /** On the person's own page: whether you may change them (they have no more access than you). */ editable?: boolean; mustChangePassword: boolean; lastLoginAt: string | null; createdAt: string; role: { id: string; name: string; key: string | null }; _count: { assignedTickets: number } }
 export interface ManagerStat { id: string; name: string; isActive: boolean; assigned: number; open: number; urgent: number; completed: number; avgHours: number | null; avgFirstResponseHours: number | null; overdue: number; slaMet: number; slaMissed: number }
 export interface Breakdown { byStatus: { status: TicketStatus; count: number }[]; byPriority: { priority: Priority; count: number }[]; totals: { total: number; new: number; pending: number; inProgress: number; completed: number; urgent: number } }
 export type PaymentStatus = 'PENDING' | 'SUCCESSFUL' | 'FAILED' | 'REFUNDED';
@@ -183,7 +198,7 @@ export interface AttendanceRecord {
   earlyCheckout: EarlyCheckout | null;
   user: Employee; punches: Punch[];
 }
-export interface MyDay { date: string; state: AttendanceState; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; startDate: string; endDate: string } | null; canPunchIn: boolean; canPunchOut: boolean; hours: { start: string; end: string }; checkout: { endsAt: string; from: string; canRequest: boolean } | null; pendingLeave: number; geofence: { radius: number; maxAccuracy: number } | null }
+export interface MyDay { date: string; state: AttendanceState; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; half: LeaveHalf | null; startDate: string; endDate: string } | null; canPunchIn: boolean; canPunchOut: boolean; hours: { start: string; end: string }; checkout: { endsAt: string; from: string; canRequest: boolean } | null; pendingLeave: number; geofence: { radius: number; maxAccuracy: number } | null }
 /** Punch-in times (Admin only). "HH:MM", in the rule's time zone; newest start first. */
 export interface AttendanceRule { id: string; startDate: string; onTimeUntil: string; lateUntil: string; timeZone: string; state: 'in_force' | 'upcoming' | 'ended' }
 export interface AttendanceRules { rules: AttendanceRule[]; standard: { onTimeUntil: string; lateUntil: string } }
@@ -191,6 +206,7 @@ export interface AttendanceRules { rules: AttendanceRule[]; standard: { onTimeUn
 export interface OfficeSettings { office: { latitude: number; longitude: number; radius: number; updatedAt: string | null; updatedBy: { name: string } | null } | null; limits: { radiusMin: number; radiusMax: number; maxAccuracy: number } }
 /** Whether a location reading would be accepted at the office; the office's own position is not sent. */
 export type LocationCheck = { required: false } | { required: true; inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number };
-export interface AttendanceRow { key: string; date: string; state: AttendanceState; user: Employee; record: AttendanceRecord | null; leave: { id: string; type: LeaveType } | null }
-export interface LeaveRequest { id: string; type: LeaveType; startDate: string; endDate: string; days: number; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; updatedAt: string; user: Employee; decidedBy: Person | null }
-export interface AttendanceSummary { date: string; people: number; working: number; completed: number; not_started: number; on_leave: number; incomplete: number; pendingLeave: number; pendingCheckouts: number }
+export interface AttendanceRow { key: string; date: string; state: AttendanceState; user: Employee; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; half: LeaveHalf | null } | null }
+/** `half` is set for half a day off, and `days` is then 0.5. */
+export interface LeaveRequest { id: string; type: LeaveType; startDate: string; endDate: string; half: LeaveHalf | null; days: number; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; updatedAt: string; user: Employee; decidedBy: Person | null }
+export interface AttendanceSummary { date: string; people: number; working: number; completed: number; not_started: number; on_leave: number; weekly_holiday: number; incomplete: number; pendingLeave: number; pendingCheckouts: number }

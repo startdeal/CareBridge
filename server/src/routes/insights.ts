@@ -2,10 +2,12 @@ import { Router, type Request } from 'express';
 import { z } from 'zod';
 import { CATEGORY_LABEL, SLA_STATE_LABEL, LEAD_INTERACTIONS, LEAD_STAGES, OPEN_STATUSES, PENDING_STATUSES, PRIORITIES, PRIORITY_LABEL, STATUS_LABEL, TICKET_STATUSES, type LeadStage, type Permission, type TicketStatus } from '@sscc/shared';
 import { dateFilter, dateRange, idField, pageFields, paged, paging, parse, text, timezone, toCsv, type DateRange } from '../lib/http.ts';
+import { AppError } from '../lib/errors.ts';
 import { Prisma, prisma } from '../lib/prisma.ts';
 import { requirePermission } from '../middleware/auth.ts';
 import { customerScope, feedScope, leadScope, openableCustomers, proposalScope, ticketScope, ticketScopeSql } from '../services/access.ts';
 import { feePaymentWhere, proposalPaymentWhere } from '../services/payments.ts';
+import { REPORT_LIMIT } from '../services/payment-report.ts';
 import { actorOf, can, type Auth } from '../services/context.ts';
 import { audit } from '../services/records.ts';
 import { describeAudit } from '../services/audit-text.ts';
@@ -29,23 +31,29 @@ async function ticketBreakdown(a: Auth, range?: DateRange) {
   return { byStatus, byPriority, totals: { total: sum(TICKET_STATUSES), new: sum(['NEW']), pending: sum(PENDING_STATUSES), inProgress: sum(['IN_PROGRESS', 'REOPENED']), completed: sum(['COMPLETED', 'CLOSED']), urgent } };
 }
 
-/** Workload per person. Without tickets.view_all this only ever contains the person's own row. */
+/**
+ * Workload per person. Open, urgent and overdue tickets are those right now, whenever they were created; assigned,
+ * completed and the average times are for tickets created in the period, and deadlines for those resolved in it. Without tickets.view_all this only ever contains the person's own row.
+ */
 async function managerStats(a: Auth, r: DateRange = { gte: undefined, lte: undefined }) {
   const own = can(a, 'tickets.view_all') ? Prisma.empty : Prisma.sql`AND u."id" = ${a.userId}`;
   const sla = await getSla();
+  const created = Prisma.sql`(TRUE ${rangeSql(r, Prisma.sql`t."createdAt"`)})`, resolved = rangeSql(r, Prisma.sql`t."resolvedAt"`);
   return prisma.$queryRaw<{ id: string; name: string; isActive: boolean; assigned: number; open: number; urgent: number; completed: number; avgHours: number | null; avgFirstResponseHours: number | null; overdue: number; slaMet: number; slaMissed: number }[]>`
     SELECT u."id", u."name", u."isActive",
-      count(t."id")::int AS "assigned",
+      (count(*) FILTER (WHERE ${created}))::int AS "assigned",
       (count(*) FILTER (WHERE t."status"::text = ANY(${open})))::int AS "open",
       (count(*) FILTER (WHERE t."status"::text = ANY(${open}) AND t."priority" = 'URGENT'))::int AS "urgent",
-      (count(*) FILTER (WHERE t."status" IN ('COMPLETED','CLOSED')))::int AS "completed",
-      (avg(extract(epoch FROM t."resolvedAt" - t."createdAt") / 3600) FILTER (WHERE t."resolvedAt" IS NOT NULL))::float8 AS "avgHours",
-      (avg(extract(epoch FROM t."firstResponseAt" - t."createdAt") / 3600) FILTER (WHERE t."firstResponseAt" IS NOT NULL))::float8 AS "avgFirstResponseHours",
+      (count(*) FILTER (WHERE ${created} AND t."status" IN ('COMPLETED','CLOSED')))::int AS "completed",
+      (avg(extract(epoch FROM t."resolvedAt" - t."createdAt") / 3600) FILTER (WHERE ${created} AND t."resolvedAt" IS NOT NULL))::float8 AS "avgHours",
+      (avg(extract(epoch FROM t."firstResponseAt" - t."createdAt") / 3600) FILTER (WHERE ${created} AND t."firstResponseAt" IS NOT NULL))::float8 AS "avgFirstResponseHours",
       (count(*) FILTER (WHERE ${slaOverdueSql(sla)}))::int AS "overdue",
-      (count(*) FILTER (WHERE ${slaResolvedSql} AND t."resolvedAt" <= sla."due"))::int AS "slaMet",
-      (count(*) FILTER (WHERE ${slaResolvedSql} AND t."resolvedAt" > sla."due"))::int AS "slaMissed"
-    FROM "User" u JOIN "Ticket" t ON t."assigneeId" = u."id" AND t."deletedAt" IS NULL ${rangeSql(r, Prisma.sql`t."createdAt"`)} ${slaJoin(sla)}
-    WHERE TRUE ${own} GROUP BY u."id" ORDER BY "open" DESC, u."name"`;
+      (count(*) FILTER (WHERE ${slaResolvedSql} AND t."resolvedAt" <= sla."due" ${resolved}))::int AS "slaMet",
+      (count(*) FILTER (WHERE ${slaResolvedSql} AND t."resolvedAt" > sla."due" ${resolved}))::int AS "slaMissed"
+    FROM "User" u JOIN "Ticket" t ON t."assigneeId" = u."id" AND t."deletedAt" IS NULL ${slaJoin(sla)}
+    WHERE TRUE ${own} GROUP BY u."id"
+    HAVING count(*) FILTER (WHERE ${created} OR t."status"::text = ANY(${open}) OR (t."resolvedAt" IS NOT NULL ${resolved})) > 0
+    ORDER BY "open" DESC, u."name"`;
 }
 
 /**
@@ -208,7 +216,7 @@ dashboardRouter.get('/sales', requirePermission('dashboard.view', 'leads.view'),
 export const reportsRouter = Router();
 reportsRouter.use(requirePermission('reports.view'));
 
-async function customerRequests(a: Auth, r: DateRange) {
+async function customerRequests(a: Auth, r: DateRange, limit: number) {
   return prisma.$queryRaw<{ id: string; name: string; company: string; email: string; status: string; total: number; open: number; urgent: number; completed: number; lastRequest: Date; avgHours: number | null }[]>`
     SELECT c."id", c."name", c."company", c."email", c."status"::text AS "status", count(*)::int AS "total",
       (count(*) FILTER (WHERE t."status"::text = ANY(${open})))::int AS "open",
@@ -218,7 +226,7 @@ async function customerRequests(a: Auth, r: DateRange) {
       (avg(extract(epoch FROM t."resolvedAt" - t."createdAt") / 3600) FILTER (WHERE t."resolvedAt" IS NOT NULL))::float8 AS "avgHours"
     FROM "Ticket" t JOIN "Customer" c ON c."id" = t."customerId"
     WHERE ${ticketScopeSql(a)} ${rangeSql(r, Prisma.sql`t."createdAt"`)}
-    GROUP BY c."id" ORDER BY "total" DESC, c."name" LIMIT 5000`;
+    GROUP BY c."id" ORDER BY "total" DESC, c."name" LIMIT ${limit}`;
 }
 
 reportsRouter.get('/', async (req, res) => {
@@ -240,7 +248,7 @@ reportsRouter.get('/', async (req, res) => {
       SELECT count(*)::int AS "resolved", (avg(extract(epoch FROM t."resolvedAt" - t."createdAt") / 3600))::float8 AS "avgHours"
       FROM "Ticket" t JOIN "Customer" c ON c."id" = t."customerId" WHERE ${ticketScopeSql(a)} AND t."resolvedAt" IS NOT NULL ${rangeSql(r, Prisma.sql`t."resolvedAt"`)}` : null,
     seesTickets ? managerStats(a, r) : null,
-    seesTickets && seesCustomers ? customerRequests(a, r).then((l) => l.slice(0, 50)) : null,
+    seesTickets && seesCustomers ? customerRequests(a, r, 50) : null,
     seesTickets ? perDay(Prisma.sql`t."createdAt"`) : null,
     seesTickets ? perDay(Prisma.sql`t."resolvedAt"`) : null,
     seesTickets ? prisma.ticket.findMany({ where: { AND: [ticketScope(a), { priority: 'URGENT', status: { in: open } }] }, orderBy: { createdAt: 'asc' }, take: 20, select: { id: true, number: true, subject: true, status: true, priority: true, createdAt: true, customer: { select: { name: true } }, assignee: { select: { name: true } } } }) : null,
@@ -263,20 +271,24 @@ reportsRouter.get('/', async (req, res) => {
   });
 });
 
-const EXPORT_LIMIT = 20_000;
+/** Refuses a report that would be cut short, instead of sending part of it as if it were all. */
+function whole<T>(rows: T[], what: string) {
+  if (rows.length > REPORT_LIMIT) throw new AppError(422, 'REPORT_TOO_LARGE', `More than ${REPORT_LIMIT.toLocaleString('en')} ${what} match. Choose a shorter period.`);
+  return rows;
+}
 const round = (v: number | null) => (v == null ? '' : Math.round(v * 10) / 10);
 
 async function exportRows(req: Request, kind: string, r: DateRange): Promise<[Record<string, unknown>[], [string, string][]]> {
   const a = req.auth;
   const created = dateFilter(r);
   if (kind === 'customers') {
-    const rows = await prisma.customer.findMany({ where: { AND: [customerScope(a), created ? { createdAt: created } : {}] }, orderBy: { createdAt: 'desc' }, take: EXPORT_LIMIT, include: { accountManager: { select: { name: true } }, _count: { select: { tickets: { where: ticketScope(a) } } } } });
+    const rows = whole(await prisma.customer.findMany({ where: { AND: [customerScope(a), created ? { createdAt: created } : {}] }, orderBy: { createdAt: 'desc' }, take: REPORT_LIMIT + 1, include: { accountManager: { select: { name: true } }, _count: { select: { tickets: { where: ticketScope(a) } } } } }), 'customers');
     return [rows.map((c) => ({ ...c, purchaseDate: c.purchaseDate?.toISOString().slice(0, 10), manager: c.accountManager?.name, tickets: c._count.tickets })),
       [['name', 'Customer'], ['company', 'Company'], ['email', 'Email'], ['phone', 'Phone'], ['socialSellAccountId', 'SocialSell account ID'], ['plan', 'Plan'], ['status', 'Status'], ['purchaseDate', 'Purchase date'], ['manager', 'Account manager'], ['tickets', 'Tickets'], ['createdAt', 'Created']]];
   }
   if (kind === 'managers') return [(await managerStats(a, r)).map((m) => ({ ...m, avgHours: round(m.avgHours), avgFirstResponseHours: round(m.avgFirstResponseHours) })), [['name', 'Manager'], ['assigned', 'Assigned'], ['open', 'Open'], ['urgent', 'Urgent open'], ['completed', 'Completed'], ['avgHours', 'Average resolution (hours)'], ['avgFirstResponseHours', 'Average first response (hours)'], ['overdue', 'Overdue now'], ['slaMet', 'Resolved on time'], ['slaMissed', 'Resolved late']]];
-  if (kind === 'customer-requests') return [(await customerRequests(a, r)).map((c) => ({ ...c, avgHours: round(c.avgHours) })), [['name', 'Customer'], ['company', 'Company'], ['email', 'Email'], ['total', 'Requests'], ['open', 'Open'], ['urgent', 'Urgent'], ['completed', 'Completed'], ['avgHours', 'Average resolution (hours)'], ['lastRequest', 'Last request']]];
-  const rows = await withSla(await prisma.ticket.findMany({ where: { AND: [ticketScope(a), created ? { createdAt: created } : {}] }, orderBy: { createdAt: 'desc' }, take: EXPORT_LIMIT, include: { customer: { select: { name: true, company: true } }, assignee: { select: { name: true } } } }));
+  if (kind === 'customer-requests') return [whole(await customerRequests(a, r, REPORT_LIMIT + 1), 'customers').map((c) => ({ ...c, avgHours: round(c.avgHours) })), [['name', 'Customer'], ['company', 'Company'], ['email', 'Email'], ['total', 'Requests'], ['open', 'Open'], ['urgent', 'Urgent'], ['completed', 'Completed'], ['avgHours', 'Average resolution (hours)'], ['lastRequest', 'Last request']]];
+  const rows = await withSla(whole(await prisma.ticket.findMany({ where: { AND: [ticketScope(a), created ? { createdAt: created } : {}] }, orderBy: { createdAt: 'desc' }, take: REPORT_LIMIT + 1, include: { customer: { select: { name: true, company: true } }, assignee: { select: { name: true } } } }), 'tickets'));
   return [rows.map((t) => ({ ...t, dueAt: t.sla?.dueAt ?? '', slaState: t.sla ? SLA_STATE_LABEL[t.sla.state] : '', customerName: t.customer.name, company: t.customer.company, assigneeName: t.assignee?.name, priority: PRIORITY_LABEL[t.priority], status: STATUS_LABEL[t.status], category: CATEGORY_LABEL[t.category] })),
     [['number', 'Ticket ID'], ['subject', 'Subject'], ['customerName', 'Customer'], ['company', 'Company'], ['category', 'Category'], ['module', 'Module'], ['priority', 'Priority'], ['status', 'Status'], ['assigneeName', 'Assigned to'], ['createdAt', 'Created'], ['firstResponseAt', 'First response'], ['resolvedAt', 'Resolved'], ['closedAt', 'Closed'], ['dueAt', 'Deadline'], ['slaState', 'Deadline status']]];
 }
@@ -296,7 +308,7 @@ auditRouter.get('/', requirePermission('audit.view'), async (req, res) => {
   const q = parse(z.object({ ...pageFields, q: text(200).optional(), entityType: text(40).optional(), actorId: idField.optional() }), req.query);
   const created = dateFilter(parse(dateRange, req.query));
   const contains = q.q ? { contains: q.q, mode: 'insensitive' as const } : undefined;
-  const where: Prisma.AuditLogWhereInput = { AND: [q.entityType ? { entityType: q.entityType } : {}, q.actorId ? { actorId: q.actorId } : {}, created ? { createdAt: created } : {}, contains ? { OR: [{ action: contains }, { actorName: contains }, { entityName: contains }] } : {}] };
+  const where: Prisma.AuditLogWhereInput = { AND: [q.entityType ? { entityType: q.entityType === 'Settings' ? { in: ['Settings', 'Setting'] } : q.entityType } : {}, q.actorId ? { actorId: q.actorId } : {}, created ? { createdAt: created } : {}, contains ? { OR: [{ action: contains }, { actorName: contains }, { entityName: contains }] } : {}] };
   const [items, total] = await Promise.all([prisma.auditLog.findMany({ where, ...paging(q), orderBy: { createdAt: 'desc' } }), prisma.auditLog.count({ where })]);
   res.json(paged(await describeAudit(items), total, q));
 });

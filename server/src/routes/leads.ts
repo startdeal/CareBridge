@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { ADMIN_ROLE_KEY, LEAD_INTERACTIONS, LEAD_KINDS, LEAD_SOURCES, LEAD_STAGES, OPEN_STATUSES, type LeadKind } from '@sscc/shared';
+import { LEAD_INTERACTIONS, LEAD_KINDS, LEAD_SOURCES, LEAD_STAGES, OPEN_STATUSES, type LeadKind } from '@sscc/shared';
 import { badRequest, forbidden } from '../lib/errors.ts';
 import { csvEnum, currencyField, emailField, idField, pageFields, paged, paging, param, parse, required, text, timezone, toCsv, when } from '../lib/http.ts';
 import { Prisma, prisma } from '../lib/prisma.ts';
@@ -131,7 +131,7 @@ leadsRouter.get('/performance/export', async (req, res) => {
 
 /** Targets are the Admin's to set. An empty revenue removes one. */
 leadsRouter.put('/targets/:userId', async (req, res) => {
-  if (req.auth.roleKey !== ADMIN_ROLE_KEY) throw forbidden('Only an administrator can set sales targets.');
+  if (!can(req.auth, 'leads.targets')) throw forbidden('Only an administrator can set sales targets.');
   const b = parse(z.object({ month: monthField, revenue: amount, conversions: orNone(z.coerce.number('Enter a whole number').int('Enter a whole number').min(0, 'Enter 0 or more').max(100_000, 'That number is too large')).optional(), currency: currencyField.optional() }).strict(), req.body);
   await setTarget(actorOf(req.auth), param(req, 'userId'), { month: b.month, revenue: b.revenue, conversions: b.conversions ?? null, currency: b.currency ?? (await getSettings()).currency });
   res.json({ ok: true });
@@ -145,7 +145,7 @@ leadsRouter.get('/owners', async (req, res) => {
 
 /** Admins: give the chosen leads (up to 100) to one sales person. Converted leads keep their owner. */
 leadsRouter.post('/bulk-assign', requirePermission('leads.edit'), async (req, res) => {
-  if (req.auth.roleKey !== ADMIN_ROLE_KEY) throw forbidden('Only an administrator can assign leads in bulk.');
+  if (!can(req.auth, 'leads.bulk_assign')) throw forbidden('Only an administrator can assign leads in bulk.');
   const body = parse(z.object({
     leadIds: z.array(z.uuid('Invalid lead ID')).min(1, 'Choose at least one lead').max(LEAD_BULK_MAX, `Choose at most ${LEAD_BULK_MAX} leads`).transform((ids) => [...new Set(ids)]),
     ownerId: idField,

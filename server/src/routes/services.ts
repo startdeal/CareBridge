@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { ADMIN_ROLE_KEY, nextProposalStatuses, nextTechnicalStatuses, PROPOSAL_STATUSES } from '@sscc/shared';
 import { AppError, conflict, forbidden, notFound } from '../lib/errors.ts';
 import { csvEnum, currencyField, dateRange, idField, pageFields, paged, paging, param, parse, required, text, timezone, toCsv } from '../lib/http.ts';
+import { assertWholeAmount } from '../lib/money.ts';
 import { isUniqueViolation, Prisma, prisma, transaction } from '../lib/prisma.ts';
 import { requireAnyPermission, requirePermission } from '../middleware/auth.ts';
 import { findCustomerId, findTicketId, internalScope, PRICING_ACTIVITY, proposalScope, ticketAccess } from '../services/access.ts';
@@ -11,7 +12,7 @@ import { PAYMENT_FILTERS, paymentsEnabled, paymentView, proposalPaymentWhere, re
 import { paymentSetup } from '../services/payment-providers/index.ts';
 import { paymentReport, REPORT_STATUSES, statusWhere } from '../services/payment-report.ts';
 import { config } from '../config.ts';
-import { createProposal, deleteProposal, resendProposal, setProposalStatus, syncHistoricalProposals, updateProposal } from '../services/proposals.ts';
+import { createProposal, deleteProposal, draftAgain, isDecidedInSocialSell, resendProposal, setProposalStatus, syncHistoricalProposals, updateProposal } from '../services/proposals.ts';
 import { audit, diff } from '../services/records.ts';
 import { getSettings } from '../services/settings.ts';
 
@@ -36,6 +37,7 @@ servicesRouter.get('/', async (req, res) => {
 servicesRouter.post('/', requirePermission('services.manage'), async (req, res) => {
   const body = parse(serviceSchema, req.body);
   const currency = body.currency ?? (await getSettings()).currency;
+  assertWholeAmount(body.basePrice, currency, 'basePrice');
   const s = await uniqueName(() => transaction(async (tx) => { const x = await tx.service.create({ data: { ...body, currency } }); await audit(tx, actorOf(req.auth), 'service.create', 'Service', x); return x; }));
   res.status(201).json({ id: s.id });
 });
@@ -43,6 +45,7 @@ servicesRouter.patch('/:id', requirePermission('services.manage'), async (req, r
   const body = parse(serviceSchema.partial(), req.body);
   await uniqueName(() => transaction(async (tx) => {
     const before = await tx.service.findUniqueOrThrow({ where: { id: param(req, 'id') } });
+    if (body.basePrice !== undefined || body.currency) assertWholeAmount(body.basePrice === undefined ? before.basePrice : body.basePrice, body.currency ?? before.currency, 'basePrice');
     const after = await tx.service.update({ where: { id: before.id }, data: body });
     await audit(tx, actorOf(req.auth), 'service.update', 'Service', after, diff(before, body));
   }));
@@ -94,7 +97,7 @@ const canDelete = (a: Auth, p: Owned) =>
  * (see syncHistoricalProposals). {"dryRun": true} only lists what would be sent.
  */
 proposalsRouter.post('/sync-socialsell', async (req, res) => {
-  if (req.auth.roleKey !== ADMIN_ROLE_KEY) throw forbidden('Only an admin can do this.');
+  if (!can(req.auth, 'services.sync')) throw forbidden('Only an admin can do this.');
   const { dryRun } = parse(z.object({ dryRun: z.boolean().default(true) }), req.body ?? {});
   res.json(await transaction((tx) => syncHistoricalProposals(tx, actorOf(req.auth), { dryRun })));
 });
@@ -118,6 +121,7 @@ proposalsRouter.post('/', requireAnyPermission('services.create', 'tickets.propo
   if (body.ticketId) await findTicketId(req.auth, body.ticketId);
   if (!can(req.auth, 'services.create') && !(body.ticketId && (await prisma.ticket.count({ where: { id: body.ticketId, assigneeId: req.auth.userId, deletedAt: null } })))) throw forbidden('You can only create proposals for tickets assigned to you.');
   const currency = body.currency ?? (await getSettings()).currency;
+  assertWholeAmount(body.estimatedPrice, currency, 'estimatedPrice');
   const p = await transaction((tx) => createProposal(tx, actorOf(req.auth), { ...body, description: body.description ?? '', internalNotes: body.internalNotes ?? '', currency }));
   res.status(201).json({ id: p.id, number: p.number });
 });
@@ -130,7 +134,7 @@ proposalsRouter.get('/:id', async (req, res) => {
   const seesPayments = can(req.auth, 'services.view');
   const history = await prisma.activity.findMany({ where: { AND: [{ proposalId: p.id, ...(!seesPayments && { type: { notIn: PRICING_ACTIVITY } }) }, internalScope(req.auth)] }, orderBy: { createdAt: 'desc' }, select: { id: true, type: true, summary: true, isInternal: true, actorType: true, actorName: true, createdAt: true } });
   const payments = seesPayments ? await prisma.payment.findMany({ where: { proposalId: p.id }, orderBy: { createdAt: 'desc' } }) : null;
-  const socialSell = await socialSellStatus(p.id, p.sentAt, history);
+  const socialSell = { ...(await socialSellStatus(p.id, p.sentAt, history)), decided: await isDecidedInSocialSell(prisma, p) };
   if (!seesPayments) socialSell.deliveries = socialSell.deliveries.filter((d) => d.type !== 'proposal.payment.updated');
   res.json({
     ...p, editable, next: !editable ? [] : full ? nextProposalStatuses(p.status) : nextTechnicalStatuses(p.status), deletable: !p.deletedAt && canDelete(req.auth, p), activity: history, socialSell,
@@ -143,7 +147,7 @@ proposalsRouter.get('/:id', async (req, res) => {
  * it arrived, and the customer's response. Errors are the receiver's own messages; no keys or addresses are shown.
  */
 async function socialSellStatus(id: string, sentAt: Date | null, history: { type: string; actorType: string; actorName: string; createdAt: Date }[]) {
-  const c = (await prisma.proposal.findUniqueOrThrow({ where: { id }, select: { customer: { select: { sourceUserId: true, installation: { select: { name: true, isActive: true, outboundUrl: true, company: { select: { isActive: true } } } } } } } })).customer;
+  const { customer: c, ticket } = (await prisma.proposal.findUniqueOrThrow({ where: { id }, select: { ticket: { select: { installationId: true, sourceTicketId: true } }, customer: { select: { sourceUserId: true, installationId: true, installation: { select: { name: true, isActive: true, outboundUrl: true, company: { select: { isActive: true } } } } } } } }));
   const i = c.installation;
   const deliveries = await prisma.webhookDelivery.findMany({
     where: { installationId: { not: null }, event: { proposalId: id } }, orderBy: { event: { seq: 'desc' } }, take: 20,
@@ -153,6 +157,8 @@ async function socialSellStatus(id: string, sentAt: Date | null, history: { type
   const decision = history.find((a) => a.type === 'PROPOSAL_ACCEPTED' || a.type === 'PROPOSAL_REJECTED');
   return {
     connected: !!(i && c.sourceUserId),
+    /** It cannot be sent until one of the customer's own SocialSell tickets is chosen. */
+    needsTicket: !!(i?.outboundUrl && c.sourceUserId) && !(ticket?.sourceTicketId && ticket.installationId === c.installationId),
     installation: i ? { name: i.name, canReceive: i.isActive && i.company.isActive && !!i.outboundUrl } : null,
     deliveries: deliveries.map((d) => ({
       type: d.event.type, status: d.status, attempts: d.attempts, deliveredAt: d.deliveredAt, lastError: d.lastError, createdAt: d.event.createdAt,
@@ -193,8 +199,10 @@ proposalsRouter.delete('/:id', async (req, res) => {
 proposalsRouter.put('/:id/status', async (req, res) => {
   const p = await loadEditable(req.auth, param(req, 'id'));
   const { status } = parse(z.object({ status: z.enum(PROPOSAL_STATUSES) }), req.body);
-  await transaction((tx) => setProposalStatus(tx, actorOf(req.auth), p.id, status, { technical: !manages(req.auth, p) }));
-  res.json({ ok: true });
+  const o = { technical: !manages(req.auth, p) };
+  // Back to draft may make a new version instead (see draftAgain); `id` is the proposal to continue with.
+  const next = await transaction(async (tx) => (status === 'DRAFT' ? draftAgain(tx, actorOf(req.auth), p.id, o) : { ...(await setProposalStatus(tx, actorOf(req.auth), p.id, status, o)), created: false }));
+  res.json({ ok: true, id: next.id, number: next.number, created: next.created });
 });
 
 /**
@@ -247,7 +255,7 @@ paymentsRouter.get('/', async (req, res) => {
 
 /** Admins: the filtered payments as CSV, with their figures and the same totals as the report. */
 paymentsRouter.get('/export', async (req, res) => {
-  if (!isAdmin(req.auth)) throw forbidden();
+  if (!can(req.auth, 'payments.export')) throw forbidden();
   const q = parse(paymentFilters, req.query);
   const r = parse(dateRange, req.query);
   const { tz } = parse(z.object({ tz: timezone }), req.query);
@@ -297,6 +305,7 @@ paymentsRouter.get('/fees', async (req, res) => {
 paymentsRouter.post('/fees', requirePermission('settings.manage'), async (req, res) => {
   const body = parse(feeSchema.partial().required({ name: true, amount: true }), req.body);
   const currency = body.currency ?? (await getSettings()).currency;
+  assertWholeAmount(body.amount, currency, 'amount');
   const fee = await uniqueFee(() => transaction(async (tx) => {
     const x = await tx.supportFee.create({ data: { ...body, currency, description: body.description ?? '' } });
     await audit(tx, actorOf(req.auth), 'fee.create', 'SupportFee', x, { amount: x.amount.toFixed(2), currency: x.currency });
@@ -309,6 +318,7 @@ paymentsRouter.patch('/fees/:id', requirePermission('settings.manage'), async (r
   const fee = await uniqueFee(() => transaction(async (tx) => {
     const before = await tx.supportFee.findUnique({ where: { id: param(req, 'id') } });
     if (!before) throw notFound('Fee');
+    if (body.amount !== undefined || body.currency) assertWholeAmount(body.amount ?? before.amount, body.currency ?? before.currency, 'amount');
     const x = await tx.supportFee.update({ where: { id: before.id }, data: body });
     const changes = diff({ ...before, amount: before.amount.toFixed(2) }, { ...body, ...(body.amount !== undefined && { amount: x.amount.toFixed(2) }) });
     if (Object.keys(changes).length) await audit(tx, actorOf(req.auth), 'fee.update', 'SupportFee', x, changes);
@@ -322,7 +332,7 @@ paymentsRouter.patch('/fees/:id', requirePermission('settings.manage'), async (r
  * returned, only whether each is set; they live in the server's environment (docs/PAYMENTS.md).
  */
 paymentsRouter.get('/settings', async (req, res) => {
-  if (req.auth.roleKey !== ADMIN_ROLE_KEY) throw forbidden();
+  if (!can(req.auth, 'settings.manage')) throw forbidden();
   const setup = paymentSetup();
   const r = config.payments.razorpay;
   const kind = r.keyId?.startsWith('rzp_live_') ? 'live' : r.keyId?.startsWith('rzp_test_') ? 'test' : null;
@@ -345,7 +355,7 @@ paymentsRouter.get('/settings', async (req, res) => {
 
 /** Admins, mock payments only: refund a completed mock payment, to try the refund flow. (Kept; Refund does this too.) */
 paymentsRouter.post('/:id/simulate-refund', async (req, res) => {
-  if (req.auth.roleKey !== ADMIN_ROLE_KEY) throw forbidden();
+  if (!can(req.auth, 'payments.refund')) throw forbidden();
   res.json({ outcome: await simulateMockRefund(param(req, 'id')) });
 });
 
@@ -354,6 +364,6 @@ paymentsRouter.post('/:id/simulate-refund', async (req, res) => {
  * For Razorpay this returns real money in live mode.
  */
 paymentsRouter.post('/:id/refund', async (req, res) => {
-  if (req.auth.roleKey !== ADMIN_ROLE_KEY) throw forbidden();
+  if (!can(req.auth, 'payments.refund')) throw forbidden();
   res.json(await refundPayment(actorOf(req.auth), param(req, 'id')));
 });

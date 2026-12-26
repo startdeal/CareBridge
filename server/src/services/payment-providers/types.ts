@@ -26,7 +26,8 @@ export interface ProviderPayment {
 export type WebhookNews =
   | { kind: 'captured'; orderId: string; paymentId: string; amountMinor: number; currency: string; method?: string | null; bank?: string | null }
   | { kind: 'failed'; orderId: string; paymentId: string | null; reason: string }
-  | { kind: 'refunds'; paymentId: string; refundedMinor: number };
+  /** `payment`: the refunded payment itself, where the provider tells, in case its own news has not arrived. */
+  | { kind: 'refunds'; paymentId: string; refundedMinor: number; payment?: { orderId: string; amountMinor: number; currency: string; method?: string | null; bank?: string | null } };
 
 export interface WebhookEvent {
   /** The provider's event ID, for applying each event once. */

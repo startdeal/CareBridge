@@ -18,12 +18,14 @@
 import { createHash } from 'node:crypto';
 import { config } from '../config.ts';
 import { conflict, AppError } from '../lib/errors.ts';
+import { exponent } from '../lib/money.ts';
 import { prisma, Prisma, type Tx } from '../lib/prisma.ts';
 import { ownProposal } from '../webhooks/handlers.ts';
 import { queuePaymentForInstallation } from '../webhooks/outbound.ts';
 import type { Actor } from './context.ts';
 import { activeProvider, paymentSetup, providerFor, type PaymentProvider, type ProviderPayment, type WebhookEvent, type WebhookNews } from './payment-providers/index.ts';
 import { mockCheckoutSuccess, mockWebhook } from './payment-providers/mock.ts';
+import { alertAdmins } from './alerts.ts';
 import { addActivity, audit, notify } from './records.ts';
 import { usersWith } from './roles.ts';
 
@@ -50,9 +52,6 @@ export const feePaymentWhere = (f: PaymentFilter): Prisma.TicketFeeWhereInput =>
   : { status: 'OPEN', ticket: { deletedAt: null }, payments: { none: settled } };
 
 // Provider amounts are in the currency's smallest unit.
-const ZERO_DECIMAL = new Set(['BIF', 'CLP', 'DJF', 'GNF', 'ISK', 'JPY', 'KMF', 'KRW', 'PYG', 'RWF', 'UGX', 'UYI', 'VND', 'VUV', 'XAF', 'XOF', 'XPF']);
-const THREE_DECIMAL = new Set(['BHD', 'IQD', 'JOD', 'KWD', 'LYD', 'OMR', 'TND']);
-const exponent = (currency: string) => (ZERO_DECIMAL.has(currency) ? 0 : THREE_DECIMAL.has(currency) ? 3 : 2);
 export const toMinor = (amount: Prisma.Decimal, currency: string) => amount.mul(10 ** exponent(currency)).toDecimalPlaces(0).toNumber();
 const fromMinor = (minor: number, currency: string) => new Prisma.Decimal(minor).div(10 ** exponent(currency));
 const money = (amount: Prisma.Decimal, currency: string) => `${currency} ${amount.toFixed(exponent(currency))}`;
@@ -217,7 +216,10 @@ async function record(tx: Tx, paymentId: string, o: Outcome) {
     if (o.amountMinor !== toMinor(pay.amount, pay.currency) || o.currency !== pay.currency) {
       // Never recorded as paid for a different amount; left for a person to check.
       console.error(`[payments] ${s.number}: ${name} payment ${o.providerPaymentId} was ${o.amountMinor} ${o.currency}, the order ${toMinor(pay.amount, pay.currency)} ${pay.currency}.`);
-      await tx.payment.update({ where: { id: pay.id }, data: { failureReason: `${name} reported a different amount (${fromMinor(o.amountMinor, o.currency).toFixed()} ${o.currency}); check it with the provider.` } });
+      const failureReason = `${name} reported a different amount (${fromMinor(o.amountMinor, o.currency).toFixed()} ${o.currency}); check it with the provider.`;
+      await tx.payment.update({ where: { id: pay.id }, data: { failureReason } });
+      // The provider may report the same payment many times: Admins are told once.
+      if (failureReason !== pay.failureReason) await alertAdmins(tx, { title: `Payment for ${s.number} needs checking`, body: `${name} reported ${fromMinor(o.amountMinor, o.currency).toFixed()} ${o.currency}, not ${money(pay.amount, pay.currency)}. It is not recorded as paid; check it with the provider.`, ...ids }, [], 'PAYMENT_MISMATCH');
       return 'amount_mismatch';
     }
     const other = await tx.payment.findUnique({ where: { providerPaymentId: o.providerPaymentId }, select: { id: true } });
@@ -275,10 +277,22 @@ async function lateCaptureIssue(tx: Tx, pay: LatePay) {
 }
 
 const outcomeOf = (pp: ProviderPayment): Outcome | null =>
-  pp.status === 'captured' && pp.refundedMinor === 0 ? { kind: 'captured', providerPaymentId: pp.id, amountMinor: pp.amountMinor, currency: pp.currency, method: pp.method, bank: pp.bank }
-  : pp.status === 'failed' ? { kind: 'failed', providerPaymentId: pp.id, reason: pp.error || 'The payment failed.' }
-  : pp.status === 'refunded' || pp.refundedMinor > 0 ? { kind: 'refunds', refundedMinor: pp.refundedMinor || pp.amountMinor }
+  pp.status === 'failed' ? { kind: 'failed', providerPaymentId: pp.id, reason: pp.error || 'The payment failed.' }
+  : pp.status === 'captured' || pp.status === 'refunded' || pp.refundedMinor > 0 ? { kind: 'captured', providerPaymentId: pp.id, amountMinor: pp.amountMinor, currency: pp.currency, method: pp.method, bank: pp.bank }
   : null;
+/** What has been refunded of it, if anything. */
+const refundOf = (pp: ProviderPayment): Extract<Outcome, { kind: 'refunds' }> | null =>
+  pp.status === 'refunded' || pp.refundedMinor > 0 ? { kind: 'refunds', refundedMinor: pp.refundedMinor || pp.amountMinor } : null;
+
+/**
+ * Records a refund of a payment whose own news may not have arrived yet (webhooks can come out of order): the payment
+ * first, then the refund. Nothing is refunded unless this very payment is the one recorded for the order.
+ */
+async function recordRefunded(tx: Tx, paymentId: string, captured: Extract<Outcome, { kind: 'captured' }>, refunds: Extract<Outcome, { kind: 'refunds' }>) {
+  const paid = await record(tx, paymentId, captured);
+  const now = await tx.payment.findUniqueOrThrow({ where: { id: paymentId }, select: { providerPaymentId: true } });
+  return now.providerPaymentId === captured.providerPaymentId ? record(tx, paymentId, refunds) : paid;
+}
 
 /** The installation's own order of this proposal or fee, with the provider it was made with. */
 async function ownOrder(installationId: string, d: PaymentRef & { orderId: string }) {
@@ -305,8 +319,8 @@ export async function verifyFromInstallation(installationId: string, d: PaymentR
     if (e instanceof AppError && e.code === 'INVALID_PAYMENT_SIGNATURE') console.warn(`[payments] ${s.number}: a checkout result with an invalid signature was refused (order ${d.orderId}).`);
     throw e;
   }
-  const o = outcomeOf(pp);
-  if (o) await prisma.$transaction((tx) => record(tx, pay.id, o));
+  const o = outcomeOf(pp), refunds = refundOf(pp);
+  if (o) await prisma.$transaction((tx) => (o.kind === 'captured' && refunds ? recordRefunded(tx, pay.id, o, refunds) : record(tx, pay.id, o)));
   return checkout(await prisma.payment.findUniqueOrThrow({ where: { id: pay.id } }), s);
 }
 
@@ -447,9 +461,13 @@ export async function handleProviderWebhook(name: string, raw: Buffer, header: (
   if (await prisma.paymentWebhookEvent.findFirst({ where: { id: { in: [key, bodyKey] } }, select: { id: true } })) return 'duplicate';
   const PROVIDER = provider.name.toUpperCase();
   const n: WebhookNews | null = event.news;
-  const row = !n ? null
+  const byOrder = (orderId: string) => prisma.payment.findFirst({ where: { orderId, provider: PROVIDER }, select: { id: true } });
+  let row = !n ? null
     : n.kind === 'refunds' ? await prisma.payment.findFirst({ where: { providerPaymentId: n.paymentId, provider: PROVIDER }, select: { id: true } })
-    : await prisma.payment.findFirst({ where: { orderId: n.orderId, provider: PROVIDER }, select: { id: true } });
+    : await byOrder(n.orderId);
+  // A refund that arrived before its payment: found by the order, and recorded together with the payment.
+  const early = !row && n?.kind === 'refunds' && n.payment ? n.payment : null;
+  if (early) row = await byOrder(early.orderId);
   const o: Outcome | null = !n ? null
     : n.kind === 'captured' ? { kind: 'captured', providerPaymentId: n.paymentId, amountMinor: n.amountMinor, currency: n.currency, method: n.method, bank: n.bank }
     : n.kind === 'failed' ? { kind: 'failed', providerPaymentId: n.paymentId, reason: n.reason }
@@ -463,7 +481,9 @@ export async function handleProviderWebhook(name: string, raw: Buffer, header: (
       await tx.paymentWebhookEvent.update({ where: { id: key }, data: { outcome: 'replayed_body' } });
       return 'duplicate';
     }
-    const outcome = !o ? 'ignored' : !row ? 'unknown_payment' : await record(tx, row.id, o);
+    const outcome = !o ? 'ignored' : !row ? 'unknown_payment'
+      : early && n?.kind === 'refunds' && o.kind === 'refunds' ? await recordRefunded(tx, row.id, { kind: 'captured', providerPaymentId: n.paymentId, amountMinor: early.amountMinor, currency: early.currency, method: early.method, bank: early.bank }, o)
+      : await record(tx, row.id, o);
     await tx.paymentWebhookEvent.update({ where: { id: key }, data: { outcome } });
     return outcome;
   }, { timeout: 20_000 });

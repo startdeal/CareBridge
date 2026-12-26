@@ -39,6 +39,7 @@ erDiagram
 | Table | Holds | Worth knowing |
 |---|---|---|
 | `Role`, `RolePermission` | Roles and their permissions | Built-in roles have a `key` (`ADMIN`, `MANAGER`). Admin's permissions are not stored: it always has all |
+| `Permission` | The permissions the app declares ([PERMISSIONS.md](PERMISSIONS.md)) | Updated when the server starts; rows are never deleted. `reviewedAt` is null while it is new to Admins, `retiredAt` is set once the app no longer has it. `RolePermission.permission` holds the same key |
 | `User` | Team members | `email` unique; only a password hash is stored |
 | `Session` | Signed-in sessions | The ID is a hash of the cookie |
 | `Customer` | Customers | `socialSellAccountId` unique: the link to SocialSell |
@@ -52,15 +53,19 @@ erDiagram
 | `Counter` | Yearly ticket and proposal numbers | |
 | `Service` | Catalogue of what you offer | |
 | `Proposal` | Offers to customers | `number` unique (`SP-2026-00001`). `internalNotes` is private |
+| `SupportFee` | Admins' list of fixed fees | `name` unique |
+| `TicketFee` | A fee applied to a ticket | `number` unique (`SF-2026-00001`). Name and amount are copied, so later changes to the list do not alter it |
+| `Payment` | A customer's payment for one proposal or one ticket fee | `orderId` and `providerPaymentId` unique; at most one pending per proposal or fee. `amount` and `refundedAmount` have two decimals. No card or account details |
+| `PaymentWebhookEvent` | Provider webhook events already handled, and refunds under way | The ID is `<provider>:<event ID>`, so a repeat is never applied twice |
 | `Activity` | Customer timeline and ticket history | `isInternal` entries need the notes permission |
 | `Notification` | Alerts in the app | |
 | `AuditLog` | Who changed what, and when | |
 | `Setting` | Company name, currency, plans, modules, the attendance office area and the working hours | `attendance.office` (latitude, longitude, radius) and `attendance.hours` (start, end, time zone) and `attendance.developersFrom` (when attendance began to cover Developers, so earlier days are not shown as missed) are read only by the attendance service and are not sent with the general settings |
-| `Attendance` | A Sales Executive's or Developer's working day | One per person and `date` (in the time zone they punched in from). `punchInAt`/`punchOutAt` are server times; a check keeps punch-out after punch-in. `timing`, `onTimeUntil` and `lateUntil` keep the punch-in result and the times it was judged by (null for days before time rules existed) |
+| `Attendance` | A Sales Executive's or Developer's working day | One per person and `date` (on the clock in `timeZone`: that of the working hours, else of the newest punch-in rule, else of the device). `punchInAt`/`punchOutAt` are server times; a check keeps punch-out after punch-in. `timing`, `onTimeUntil` and `lateUntil` keep the punch-in result and the times it was judged by (null for days before time rules existed) |
 | `AttendanceRule` | Punch-in times set by Admin | One per `startDate`; the latest started one is in force. With none, the standard times in `shared` apply. A check keeps `onTimeUntil` before `lateUntil` |
 | `EarlyCheckout` | A request to punch out before the working hours end | One per `Attendance`. `leaveAt` is the checkout time asked for; `status`, `decidedBy` and `decisionComment` hold Admin's decision |
 | `AttendancePunch` | What was captured at a punch: photo and location | One `IN` and one `OUT` per day. The photo file (`photoKey`) is in `UPLOAD_DIR`, encrypted with `ENCRYPTION_KEY`. Location is optional, with `locationError` saying why it is missing |
-| `LeaveRequest` | Leave asked for, and the decision | Whole days, `startDate` to `endDate` included; a check keeps them in order |
+| `LeaveRequest` | Leave asked for, and the decision | Whole days, `startDate` to `endDate` included; a check keeps them in order. `days` leaves out Sundays (requests decided before that rule keep their count). `status` `WITHDRAWN`: taken back by the employee while pending, kept as history. `half` (`FIRST`, `SECOND`) makes it half of a single day; null for whole days |
 | `ApiKey` | Keys for SocialSell | Key hashed; signing secret encrypted |
 | `IdempotencyRecord` | Recent SocialSell requests | Stops repeats from acting twice. Kept 7 days |
 | `OutboundEvent` | What SocialSell should be told | `seq` gives the order |

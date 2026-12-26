@@ -94,7 +94,7 @@ export function UserPage() {
     <Load q={q}>{(u) => (
       <div>
         <PageHeader back={{ to: '/users', label: 'Team' }} title={u.name} sub={<span className="flex flex-wrap items-center gap-2.5"><span>{u.email}</span><span>{u.role.name}</span><ActiveBadge active={u.isActive} /></span>}
-          actions={can('users.manage') && <>
+          actions={u.editable && <>
             {u.id !== me.id && <><Button icon={Power} busy={toggle.isPending} onClick={() => void ask(u)}>{u.isActive ? 'Deactivate' : 'Activate'}</Button><Button icon={KeyRound} onClick={() => setDialog('reset')}>Reset password</Button></>}
             <Button icon={Pencil} onClick={() => setDialog('edit')}>Edit</Button>
           </>} />

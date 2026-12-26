@@ -827,7 +827,8 @@ How CareBridge uses Razorpay:
   `X-Razorpay-Event-Id` identifies the event. Used events:
   - `payment.captured` and `order.paid`: recorded as `SUCCESSFUL`, with method and bank, if the amount matches;
   - `payment.failed`: recorded as `FAILED` while pending, with Razorpay's error description;
-  - `refund.processed`: the refunded total is read back from Razorpay and recorded.
+  - `refund.processed`: the refunded total is read back from Razorpay and recorded. If it arrives before the payment's
+    own event, the payment is recorded first (found by its order, amount checked), then the refund.
 
   Other events are acknowledged and ignored. Each event ID is applied once. CareBridge answers
   `200 { "status": "ok", "outcome": "<outcome>" }`, where `outcome` is `recorded`, `already_recorded`, `duplicate`,

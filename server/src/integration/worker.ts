@@ -7,6 +7,7 @@ import net, { BlockList } from 'node:net';
 import { config } from '../config.ts';
 import { decrypt, sign } from '../lib/crypto.ts';
 import { prisma, type Prisma } from '../lib/prisma.ts';
+import { alertDeliveryFailure } from '../services/alerts.ts';
 import { envelope } from '../webhooks/outbound.ts';
 
 const BACKOFF_MIN = [1, 5, 30, 120, 360, 720, 1440];
@@ -138,12 +139,13 @@ export async function deliverPending(limit = 10, timeoutMs = TIMEOUT_MS) {
     const giveUp = !!error && attempts >= MAX_ATTEMPTS;
     logDelivery(d, attempts, status, error, giveUp);
     // Only the worker holding this attempt may record its outcome.
-    await prisma.webhookDelivery.updateMany({
+    const saved = await prisma.webhookDelivery.updateMany({
       where: { id, attempts, status: 'PENDING' },
       data: error
         ? { status: giveUp ? 'FAILED' : 'PENDING', responseStatus: status, lastError: error.slice(0, 500), nextAttemptAt: new Date(Date.now() + (BACKOFF_MIN[attempts - 1] ?? 1440) * 60_000) }
         : { status: 'DELIVERED', responseStatus: status, lastError: null, deliveredAt: new Date() },
     });
+    if (giveUp && saved.count) await alertDeliveryFailure(d.event, error!);
   }));
   return claimed.length;
 }

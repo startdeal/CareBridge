@@ -445,17 +445,19 @@ The body:
 | `proposal.sent` | Staff click **Send to customer** (also after an edit), or **Send again to SocialSell** | the proposal (below), `sentBy` |
 | `proposal.withdrawn` | A sent proposal is moved back to draft or cancelled before the customer decided | `proposalId`, the ticket fields and `requesterId` (below), `withdrawnAt`, `withdrawnBy` |
 
-- **Statuses:** `NEW`, `UNDER_REVIEW`, `ASSIGNED`, `IN_PROGRESS`, `WAITING_FOR_CUSTOMER`, `PROPOSAL_SENT`, `AWAITING_APPROVAL`, `COMPLETED`, `REJECTED`, `CLOSED`.
+- **Statuses:** `NEW`, `UNDER_REVIEW`, `ASSIGNED`, `IN_PROGRESS`, `WAITING_FOR_CUSTOMER`, `PROPOSAL_SENT`, `AWAITING_APPROVAL`, `COMPLETED`, `REJECTED`, `CLOSED`. CareBridge's own Fixed and Reopened are sent as `IN_PROGRESS`, or `UNDER_REVIEW` while nobody is assigned; a change that looks the same outside is not sent as `ticket.status.updated`.
 - **Closing and reopening:** each sends `ticket.status.updated` first, then `ticket.closed` or `ticket.reopened`.
+  - Correcting the resolution of a finished ticket sends `ticket.closed` again with the new `resolution` and the original `closedAt`.
   - Moving from `COMPLETED` to `CLOSED` sends only `ticket.status.updated`.
   - A customer reply to a `COMPLETED` ticket reopens it, which sends both.
 - **Assignment:** assigning a `NEW` ticket also moves it to `ASSIGNED`, so `ticket.status.updated` arrives just before `ticket.assigned`.
-- **Proposals:** they go to the customer's own installation, with or without a ticket, in the fields SocialSell's receiver requires (SocialSell `docs/carebridge-proposals.md` section 2):
+- **Proposals:** they go to the customer's own installation, in the fields SocialSell's receiver requires (SocialSell `docs/carebridge-proposals.md` section 2):
   - `proposalId` (CareBridge's ID; SocialSell keeps one proposal per ID, so sending again never adds a second), `proposalNumber`, `requesterId` (the person's `requester.id`)
-  - For a ticket that came from this installation: `ticketId`, `ticketNumber`, `externalTicketId`. Otherwise none of the three, and SocialSell shows it to the `requesterId` person only.
+  - For a ticket that came from this installation: `ticketId`, `ticketNumber`, `externalTicketId`. SocialSell shows a proposal only with its ticket, so **Send to customer** asks for one first (`422 PROPOSAL_NEEDS_TICKET`) and changes nothing without it.
+  - Once a proposal is decided, SocialSell keeps that decision for its `proposalId`. A revised offer is therefore a new proposal with its own ID. If staff had recorded the decision, the old one is sent as `proposal.withdrawn` when the new version is made.
   - `title`, `description`, `currency` (3 letters), `amount` (the estimated price as a decimal string, e.g. `"1500.00"`), `delivery.estimatedDays` (left out when there is none), `service` (name or `null`), `sentAt`
   - A proposal needs a price and a description to be sent to SocialSell; **Send to customer** says so otherwise and changes nothing.
-  - Nothing is sent for a decision staff record, In progress or Delivered: SocialSell has no event for them. The ticket's own status still goes as `ticket.status.updated`. A customer decision the other way afterwards is refused (`PROPOSAL_NOT_OPEN`).
+  - A decision staff record, In progress and Delivered are sent as `proposal.status.updated` (see "Later proposal events, estimates and payments"). A customer decision the other way afterwards is refused (`PROPOSAL_NOT_OPEN`).
   - Internal notes are never included. Customers added in CareBridge itself have no installation, so nothing is sent for their proposals.
   - **Send again to SocialSell** (`POST /api/proposals/:id/resend`, on a Sent proposal that has not reached SocialSell) queues a fresh `proposal.sent` with the current details. Earlier copies still being retried are marked failed ("Replaced by a new copy") so they no longer hold it up. Use it for proposals marked as sent before they were delivered to SocialSell.
 - **Never sent:**
@@ -600,7 +602,7 @@ All go only to the customer's own installation, carry the same proposal referenc
 | Event | When | `data` besides the references |
 |---|---|---|
 | `proposal.status.updated` | Staff change a sent proposal's status after the customer could see it: a decision they record for the customer, `IN_PROGRESS`, `DELIVERED`, or `CANCELLED` after a decision. The customer's own decision made in SocialSell is not echoed. A sent proposal cancelled before a decision is `proposal.withdrawn` as before | `previousStatus`, `status`, `updatedAt`, `updatedBy` |
-| `proposal.deleted` | The proposal was deleted (archived) in CareBridge; SocialSell stops showing it | `deletedAt`, `deletedBy` |
+| `proposal.deleted` | The proposal was deleted (archived) in CareBridge; one the customer could see is first sent as `proposal.withdrawn`, which SocialSell acts on | `deletedAt`, `deletedBy` |
 | `proposal.payment.updated` | A Razorpay payment for it started, succeeded, failed or was refunded | `payment`: `{ id, provider: "razorpay", status: PENDING / SUCCESSFUL / FAILED / REFUNDED, amount, currency, orderId, paymentId, refundedAmount, failureReason, paidAt, failedAt, refundedAt, updatedAt }`. Apply only when `updatedAt` is newer than what you have |
 | `ticket.estimate.updated` | Staff set, changed or removed the ticket's indicative cost estimate | `ticketId`, `ticketNumber`, `externalTicketId`, `status`, `estimate`: `{ indicative: true, amount, currency, note, updatedAt, updatedBy }` or `null` when removed. Not a quote or an amount to pay |
 | `ticket.fee.updated` | Staff applied a fixed fee to the ticket, or cancelled it | `ticketId`, `ticketNumber`, `externalTicketId`, `status`, `fee`: `{ id, number, name, description, amount, currency, status: OPEN / CANCELLED, appliedAt, appliedBy: { type: "agent", name }, cancelledAt, updatedAt }`. Apply only when `updatedAt` is newer |

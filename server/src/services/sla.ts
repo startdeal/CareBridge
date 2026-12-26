@@ -7,7 +7,7 @@ import type { Actor } from './context.ts';
 import { audit, notify } from './records.ts';
 import { usersWith } from './roles.ts';
 import { getSettings } from './settings.ts';
-import { lockTicket } from './tickets.ts';
+import { lockTicket, workingAssignee } from './tickets.ts';
 
 const HOUR = 3_600_000;
 export const getSla = async (db: Tx = prisma) => (await getSettings(db)).sla;
@@ -117,7 +117,7 @@ function remind(id: string, state: SlaFilter, c: SlaSettings, now: Date) {
     const dueAt = new Date(start.getTime() + c.targets[t.priority] * HOUR).toISOString();
     await audit(tx, SYSTEM, r.action, 'Ticket', { id, name: t.number }, { dueAt, Priority: PRIORITY_LABEL[t.priority], 'Assigned to': t.assignee?.name ?? 'Unassigned' });
     const assigners = (await usersWith(tx, 'tickets.view_all', 'tickets.assign')).map((u) => u.id);
-    const to = state === 'overdue' ? [t.assigneeId, ...assigners] : t.assigneeId ? [t.assigneeId] : assigners;
+    const to = state === 'overdue' ? [t.assigneeId, ...assigners] : (await workingAssignee(tx, t.assigneeId)) ? [t.assigneeId] : assigners;
     await notify(tx, SYSTEM, to, { type: r.type, title: r.title, body: `${t.number} · ${t.subject} · ${t.customer.name}`, customerId: t.customerId, ticketId: id });
     return true;
   });

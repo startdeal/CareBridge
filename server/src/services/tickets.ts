@@ -9,7 +9,7 @@ import type { Actor } from './context.ts';
 import { signalTicket } from './live.ts';
 import { addActivity, audit, diff, emitEvent, nextNumber, notify } from './records.ts';
 import { usersWith } from './roles.ts';
-import { queueTicketEstimate } from '../webhooks/outbound.ts';
+import { queueResolutionForInstallation, queueTicketEstimate } from '../webhooks/outbound.ts';
 
 const include = { customer: { select: { id: true, name: true, accountManagerId: true } }, assignee: { select: { id: true, name: true } } } satisfies Prisma.TicketInclude;
 export type LoadedTicket = Prisma.TicketGetPayload<{ include: typeof include }>;
@@ -31,6 +31,11 @@ const followers = async (tx: Tx, t: LoadedTicket) => [t.assigneeId, t.customer.a
 
 const ids = (t: { id: string; customerId: string }) => ({ customerId: t.customerId, ticketId: t.id });
 const entity = (t: { id: string; number: string }) => ({ id: t.id, name: t.number });
+
+/** The person a ticket is assigned to, or null when they were deactivated or their role no longer opens tickets. */
+export async function workingAssignee(tx: Tx, assigneeId: string | null) {
+  return assigneeId && (await usersWith(tx, 'tickets.view')).some((u) => u.id === assigneeId) ? assigneeId : null;
+}
 
 async function tell(tx: Tx, actor: Actor, t: LoadedTicket, to: (string | null | undefined)[], type: NotificationType, title: string) {
   await notify(tx, actor, to, { type, title, body: `${t.number} · ${t.subject} · ${t.customer.name}`, ...ids(t) });
@@ -60,7 +65,8 @@ async function attach(tx: Tx, actor: Actor, ticketId: string, files: StoredFile[
     : []);
   const added: StoredFile[] = [], skipped: StoredFile[] = [];
   for (const f of files) (seen.has(f.sha256) ? skipped : added).push(f), seen.add(f.sha256);
-  if (added.length) await tx.attachment.createMany({ data: added.map((f) => ({ ...f, ...link, ticketId, uploadedById: actor.id })) });
+  const at = Date.now(); // a millisecond apart, so files sent together keep the order they were chosen in
+  if (added.length) await tx.attachment.createMany({ data: added.map((f, i) => ({ ...f, ...link, ticketId, uploadedById: actor.id, createdAt: new Date(at + i) })) });
   await Promise.all(skipped.map((f) => removeStored(f.storageKey)));
   return { added, skipped };
 }
@@ -104,6 +110,8 @@ export async function updateTicket(tx: Tx, actor: Actor, id: string, data: { sub
   await tx.ticket.update({ where: { id }, data: { ...data, ...now() } });
   await addActivity(tx, actor, { ...ids(t), type: 'TICKET_UPDATED', summary: `${t.number} details updated (${Object.keys(changes).join(', ')})` });
   await audit(tx, actor, 'ticket.update', 'Ticket', entity(t), changes);
+  // The customer was sent the resolution when the ticket was finished, so a correction has to follow it.
+  if (changes.resolution && isFinished(t.status)) await queueResolutionForInstallation(tx, id, actor);
 }
 
 /**
@@ -220,7 +228,8 @@ export async function addReply(tx: Tx, actor: Actor, id: string, m: { body: stri
   await addActivity(tx, actor, { ...ids(t), type: customer ? 'CUSTOMER_REPLIED' : 'MANAGER_REPLIED', summary: customer ? `Customer replied on ${t.number}${logged}` : `Reply sent to customer on ${t.number}` });
   await audit(tx, actor, customer ? 'ticket.customer_reply' : 'ticket.reply', 'Ticket', entity(t));
   if (customer) {
-    await tell(tx, actor, t, t.assigneeId ? [t.assigneeId, t.customer.accountManagerId] : await followers(tx, t), 'CUSTOMER_REPLIED', 'Customer replied');
+    // A ticket still with someone who can no longer answer it is treated as unassigned, so the reply is not missed.
+    await tell(tx, actor, t, (await workingAssignee(tx, t.assigneeId)) ? [t.assigneeId, t.customer.accountManagerId] : await followers(tx, t), 'CUSTOMER_REPLIED', 'Customer replied');
     const back: TicketStatus = t.assigneeId ? 'IN_PROGRESS' : 'UNDER_REVIEW';
     if (t.status === 'WAITING_FOR_CUSTOMER') await applyStatus(tx, actor, t, back, { quiet: true });
     else if (t.status === 'COMPLETED') await applyStatus(tx, actor, t, 'REOPENED', { reopen: true });

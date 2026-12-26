@@ -3,17 +3,19 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { ATTENDANCE_LIMITS as L, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_TIMINGS, LEAVE_STATUSES, LEAVE_TYPES, LOCATION_ERRORS } from '@sscc/shared';
+import { ATTENDANCE_LIMITS as L, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_TIMINGS, LEAVE_HALVES, LEAVE_STATUSES, LEAVE_TYPES, LOCATION_ERRORS } from '@sscc/shared';
 import { config } from '../config.ts';
 import { AppError, forbidden, notFound } from '../lib/errors.ts';
 import { idField, pageFields, paged, paging, param, parse, required, text, timezone } from '../lib/http.ts';
 import { prisma } from '../lib/prisma.ts';
+import { requirePermission } from '../middleware/auth.ts';
+import { can } from '../services/context.ts';
 import {
-  addDays, adminRows, attendancePeople, captureToken, checkAgainst, countPendingEarly, createRule, dayIn, decideEarlyCheckout, decideLeave, deleteRule, getOffice, hoursView, isAdmin, keepsAttendance, leaveSelect, leaveView, listPeople, listRules, myHistory, myToday, officeView, pendingEarlyCheckouts, punch, readPhoto, requestEarlyCheckout, requestLeave, setHours, setOffice, updateLeave, updateRule,
+  addDays, adminRows, attendancePeople, captureToken, checkAgainst, countPendingEarly, createRule, dayIn, decideEarlyCheckout, decideLeave, deleteRule, getOffice, hoursView, keepsAttendance, leaveSelect, leaveView, listPeople, listRules, myHistory, myToday, officeView, pendingEarlyCheckouts, punch, readPhoto, requestEarlyCheckout, requestLeave, setHours, setOffice, updateLeave, updateRule, withdrawLeave, workClock,
 } from '../services/attendance.ts';
 
 const employeeOnly = (req: Request, _res: Response, next: NextFunction) => { if (!keepsAttendance(req.auth)) throw forbidden('Attendance and leave are for Sales Executives and Developers.'); next(); };
-const adminOnly = (req: Request, _res: Response, next: NextFunction) => { if (!isAdmin(req.auth)) throw forbidden(); next(); };
+const seesAll = (a: Request['auth']) => can(a, 'attendance.view_all');
 
 /** One camera photo, kept in memory (it is encrypted before it touches the disk). */
 const photoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: L.photoMaxBytes, files: 1, fields: 12, fieldSize: 4_000 } }).single('photo');
@@ -88,7 +90,7 @@ attendanceRouter.post('/early-checkout', employeeOnly, async (req, res) => {
 
 /** The map provider (from the server's settings) for the office map and "Open in map" links. Nothing secret. */
 attendanceRouter.get('/map', (req, res) => {
-  if (!isAdmin(req.auth) && !keepsAttendance(req.auth)) throw forbidden();
+  if (!seesAll(req.auth) && !keepsAttendance(req.auth)) throw forbidden();
   const { tileOrigin: _, ...map } = config.map;
   res.set('Cache-Control', 'private, max-age=3600').json(map);
 });
@@ -96,7 +98,7 @@ attendanceRouter.get('/map', (req, res) => {
 /** A punch's photo: the person's own, or anyone's for Admin. Decrypted on the way out, never cached. */
 attendanceRouter.get('/punches/:id/photo', async (req, res) => {
   const p = await prisma.attendancePunch.findUnique({ where: { id: param(req, 'id') }, select: { photoKey: true, attendance: { select: { userId: true } } } });
-  if (!p || (!isAdmin(req.auth) && !(keepsAttendance(req.auth) && p.attendance.userId === req.auth.userId))) throw notFound('Photo');
+  if (!p || (!seesAll(req.auth) && !(keepsAttendance(req.auth) && p.attendance.userId === req.auth.userId))) throw notFound('Photo');
   const data = await readPhoto(p.photoKey).catch(() => { throw notFound('Photo'); });
   res.set({ 'Content-Type': 'image/jpeg', 'Content-Disposition': 'inline; filename="punch.jpg"', 'Cache-Control': 'private, no-store', 'Content-Security-Policy': "default-src 'none'; sandbox" });
   res.send(data);
@@ -104,10 +106,10 @@ attendanceRouter.get('/punches/:id/photo', async (req, res) => {
 
 // ---------- Admin ----------
 /** The office area that punches must be made in. Only Admin reads or changes it. */
-attendanceRouter.get('/office', adminOnly, async (_req, res) => {
+attendanceRouter.get('/office', requirePermission('attendance.manage'), async (_req, res) => {
   res.json({ office: await officeView(), limits: { radiusMin: L.officeRadiusMin, radiusMax: L.officeRadiusMax, maxAccuracy: L.locationMaxAccuracy } });
 });
-attendanceRouter.put('/office', adminOnly, async (req, res) => {
+attendanceRouter.put('/office', requirePermission('attendance.manage'), async (req, res) => {
   const b = parse(z.object({
     latitude: z.number({ error: 'Enter a latitude' }).min(-90, 'Latitude is between -90 and 90').max(90, 'Latitude is between -90 and 90'),
     longitude: z.number({ error: 'Enter a longitude' }).min(-180, 'Longitude is between -180 and 180').max(180, 'Longitude is between -180 and 180'),
@@ -122,32 +124,32 @@ attendanceRouter.put('/office', adminOnly, async (req, res) => {
 const clock = z.string({ error: 'Enter a time' }).regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Enter a time like 09:05');
 const ruleBody = z.object({ startDate: day, onTimeUntil: clock, lateUntil: clock, tz: timezone }).strict()
   .refine((r) => r.onTimeUntil < r.lateUntil, { path: ['lateUntil'], message: 'Must be later than the on-time limit' });
-attendanceRouter.get('/rules', adminOnly, async (req, res) => {
+attendanceRouter.get('/rules', requirePermission('attendance.manage'), async (req, res) => {
   res.json(await listRules(parse(z.object({ tz: timezone }), req.query).tz));
 });
-attendanceRouter.post('/rules', adminOnly, async (req, res) => { res.status(201).json(await createRule(req.auth, parse(ruleBody, req.body))); });
-attendanceRouter.put('/rules/:id', adminOnly, async (req, res) => { res.json(await updateRule(req.auth, param(req, 'id'), parse(ruleBody, req.body))); });
-attendanceRouter.delete('/rules/:id', adminOnly, async (req, res) => {
+attendanceRouter.post('/rules', requirePermission('attendance.manage'), async (req, res) => { res.status(201).json(await createRule(req.auth, parse(ruleBody, req.body))); });
+attendanceRouter.put('/rules/:id', requirePermission('attendance.manage'), async (req, res) => { res.json(await updateRule(req.auth, param(req, 'id'), parse(ruleBody, req.body))); });
+attendanceRouter.delete('/rules/:id', requirePermission('attendance.manage'), async (req, res) => {
   res.json(await deleteRule(req.auth, param(req, 'id'), parse(z.object({ tz: timezone }), req.query).tz));
 });
 
 /** Working hours: punching out before the end needs an early checkout request that Admin approved. */
-attendanceRouter.get('/hours', adminOnly, async (_req, res) => { res.json(await hoursView()); });
-attendanceRouter.put('/hours', adminOnly, async (req, res) => {
+attendanceRouter.get('/hours', requirePermission('attendance.manage'), async (_req, res) => { res.json(await hoursView()); });
+attendanceRouter.put('/hours', requirePermission('attendance.manage'), async (req, res) => {
   res.json(await setHours(req.auth, parse(z.object({ start: clock, end: clock, tz: timezone }).strict().refine((h) => h.start < h.end, { path: ['end'], message: 'Must be later than the start time' }), req.body)));
 });
-attendanceRouter.get('/early-checkouts', adminOnly, async (_req, res) => { res.json(await pendingEarlyCheckouts()); });
-attendanceRouter.post('/early-checkouts/:id/decision', adminOnly, async (req, res) => {
+attendanceRouter.get('/early-checkouts', requirePermission('attendance.view_all'), async (_req, res) => { res.json(await pendingEarlyCheckouts()); });
+attendanceRouter.post('/early-checkouts/:id/decision', requirePermission('attendance.approve'), async (req, res) => {
   const b = parse(decisionBody, req.body);
   res.json(await decideEarlyCheckout(req.auth, param(req, 'id'), b.decision, b.comment));
 });
 
-attendanceRouter.get('/people', adminOnly, async (_req, res) => {
+attendanceRouter.get('/people', requirePermission('attendance.view_all'), async (_req, res) => {
   res.json((await listPeople()).map(({ createdAt: _, ...p }) => p));
 });
-attendanceRouter.get('/', adminOnly, async (req, res) => {
+attendanceRouter.get('/', requirePermission('attendance.view_all'), async (req, res) => {
   const q = parse(z.object({ ...pageFields, tz: timezone, from: day.optional(), to: day.optional(), userId: idField.optional(), role: z.enum(ATTENDANCE_ROLE_TYPES).optional(), status: z.enum(ATTENDANCE_STATES).optional(), timing: z.enum(ATTENDANCE_TIMINGS).optional() }), req.query);
-  const today = dayIn(new Date(), q.tz);
+  const today = dayIn(new Date(), await workClock(q.tz));
   const from = q.from ?? q.to ?? today, to = q.to ?? q.from ?? today;
   if (to < from) throw new AppError(400, 'VALIDATION', 'The end date must be on or after the start date', { to: 'The end date must be on or after the start date' });
   if (from < addDays(to, -92)) throw new AppError(400, 'VALIDATION', 'Choose at most 93 days at a time', { from: 'Choose at most 93 days at a time' });
@@ -156,9 +158,9 @@ attendanceRouter.get('/', adminOnly, async (req, res) => {
   res.json({ ...paged(rows.slice(skip, skip + take), rows.length, q), from, to, counts, timings });
 });
 /** Today's figures for the Admin dashboard. */
-attendanceRouter.get('/summary', adminOnly, async (req, res) => {
+attendanceRouter.get('/summary', requirePermission('attendance.view_all'), async (req, res) => {
   const { tz } = parse(z.object({ tz: timezone }), req.query);
-  const today = dayIn(new Date(), tz);
+  const today = dayIn(new Date(), await workClock(tz));
   const [{ counts }, people, pendingLeave, pendingCheckouts] = await Promise.all([
     adminRows({ from: today, to: today, tz }),
     prisma.user.count({ where: { isActive: true, ...attendancePeople } }),
@@ -172,9 +174,10 @@ export const leaveRouter = Router();
 const leaveBody = z.object({
   type: z.enum(LEAVE_TYPES, 'Choose a leave type'),
   startDate: day, endDate: day,
+  half: z.enum(LEAVE_HALVES, 'Choose the first or second half').nullable().default(null),
   reason: reasonField,
   tz: timezone,
-});
+}).refine((l) => !l.half || l.startDate === l.endDate, { path: ['endDate'], message: 'A half day is on one day only' });
 leaveRouter.get('/me', employeeOnly, async (req, res) => {
   const q = parse(z.object(pageFields), req.query);
   const where = { userId: req.auth.userId };
@@ -187,7 +190,10 @@ leaveRouter.post('/', employeeOnly, async (req, res) => {
 leaveRouter.put('/:id', employeeOnly, async (req, res) => {
   res.json(await updateLeave(req.auth, param(req, 'id'), parse(leaveBody, req.body)));
 });
-leaveRouter.get('/', adminOnly, async (req, res) => {
+leaveRouter.post('/:id/withdraw', employeeOnly, async (req, res) => {
+  res.json(await withdrawLeave(req.auth, param(req, 'id')));
+});
+leaveRouter.get('/', requirePermission('attendance.view_all'), async (req, res) => {
   const q = parse(z.object({ ...pageFields, status: z.enum(LEAVE_STATUSES).optional(), userId: idField.optional(), role: z.enum(ATTENDANCE_ROLE_TYPES).optional() }), req.query);
   const where = { ...(q.status && { status: q.status }), ...(q.userId && { userId: q.userId }), ...(q.role && { user: { role: { type: q.role } } }) };
   const [items, total] = await Promise.all([
@@ -197,7 +203,7 @@ leaveRouter.get('/', adminOnly, async (req, res) => {
   ]);
   res.json(paged(items.map(leaveView), total, q));
 });
-leaveRouter.post('/:id/decision', adminOnly, async (req, res) => {
+leaveRouter.post('/:id/decision', requirePermission('attendance.approve'), async (req, res) => {
   const b = parse(decisionBody, req.body);
   res.json(await decideLeave(req.auth, param(req, 'id'), b.decision, b.comment, b.seen));
 });

@@ -3,14 +3,16 @@ import type { Permission } from '@sscc/shared';
 import { Bell, Mail, MailOpen } from 'lucide-react';
 import { api, useAction, useGet, withQuery, type Notice, type Page } from '../api.ts';
 import { useFilters } from '../filters.ts';
-import { Ago, Button, cx, Empty, Load, PageHeader, Pager, Views } from '../ui.tsx';
+import { Ago, Button, cx, Empty, Load, PageHeader, Pager, useLastPage, Views } from '../ui.tsx';
 import { useLive } from '../live.ts';
 import { useCan } from '../session.tsx';
 
 // A bulk assignment of several tickets opens the person's own open tickets.
 // Only pages the person can open: a notice from an earlier role stays readable but leads nowhere.
 const target = (n: Notice, can: (p: Permission) => boolean) =>
-  n.lead && can('leads.view') ? `/leads/${n.lead.number}`
+  n.type === 'INTEGRATION_FAILED' && !n.proposal && can('settings.manage') ? '/settings?tab=activity'
+    : (n.type === 'INTEGRATION_FAILED' || n.type === 'PAYMENT_MISMATCH') && n.proposal && can('services.view') ? `/services?proposal=${n.proposal.id}`
+    : n.lead && can('leads.view') ? `/leads/${n.lead.number}`
     : n.ticket && can('tickets.view') ? `/tickets/${n.ticket.number}`
       : n.type === 'TICKETS_BULK_ASSIGNED' && can('tickets.view') ? '/tickets?open=1&assignee=me'
       : n.type === 'LEADS_BULK_ASSIGNED' && can('leads.view') ? '/leads?owner=me'
@@ -43,6 +45,7 @@ export function NoticeList({ items, onOpen }: { items: Notice[]; onOpen?: () => 
 export function Notifications() {
   const f = useFilters();
   const q = useGet<Page<Notice>>(withQuery('/notifications', { page: f.get('page') || 1, unread: f.get('unread') }), { keep: true, poll: useLive() ? undefined : 20_000 });
+  useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
   const all = useAction(() => api.post('/notifications/read-all'), { done: 'All marked as read' });
   return (
     <>

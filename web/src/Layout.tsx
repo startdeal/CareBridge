@@ -5,7 +5,7 @@ import { isAttendanceRole, type Permission } from '@sscc/shared';
 import { api, queryClient, useAction, useGet, type Me, type Notice, type Page } from './api.ts';
 import { NoticeList } from './pages/Notifications.tsx';
 import { useCan, useMe, useSignOut } from './session.tsx';
-import { Avatar, Button, cx, Load } from './ui.tsx';
+import { Avatar, Button, cx, Load, PageBoundary } from './ui.tsx';
 import { useLive, useNotificationStream } from './live.ts';
 
 interface NavItem { to: string; label: string; icon: LucideIcon; p?: Permission; /** Instead of a permission: who the page is for. */ who?: (me: Me) => boolean; /** Also needs one of these, or the page would have nothing on it. */ any?: Permission[]; admin?: boolean }
@@ -128,7 +128,7 @@ export function Layout() {
   const me = useMe();
   const can = useCan();
   const [menu, setMenu] = useState(false);
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const queues = useGet<{ open: number }>(can('tickets.view') ? '/tickets/queues' : null, { poll: 30_000 }).data;
   useEffect(() => { window.scrollTo(0, 0); setMenu(false); }, [pathname]);
   const items = NAV.filter((n) => opens(n, can, me));
@@ -161,7 +161,7 @@ export function Layout() {
             </div>
           </div>
         </header>
-        <main id="main" className="mx-auto max-w-[1280px] px-4 py-7 sm:px-8 lg:px-10 lg:py-9"><Outlet /></main>
+        <main id="main" className="mx-auto max-w-[1280px] px-4 py-7 sm:px-8 lg:px-10 lg:py-9"><PageBoundary at={pathname + search}><Outlet /></PageBoundary></main>
       </div>
 
       {menu && (

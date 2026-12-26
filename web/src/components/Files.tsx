@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Download, Eye, File, FileArchive, FileImage, FileSpreadsheet, FileText, Paperclip, Presentation, X, type LucideIcon } from 'lucide-react';
 import { UPLOAD } from '@sscc/shared';
 import type { FileInfo } from '../api.ts';
@@ -19,7 +19,8 @@ export function fileKind(name: string): { label: string; icon: LucideIcon; image
   return { label, icon, image: false };
 }
 
-const SHOWN = 4;
+/** Everything a customer or colleague can send at once is on view; only longer lists fold. */
+const SHOWN = UPLOAD.maxFiles * 2;
 
 /** Files with their type and size; images can be previewed, every file downloaded. */
 /** showSource: say who added each file (the customer, or a team member). */
@@ -81,9 +82,31 @@ function Preview({ f, url, onClose }: { f: FileInfo; url: string; onClose: () =>
 const ACCEPTED = 'Images, PDF, Word, Excel, PowerPoint, text, CSV or ZIP';
 export const UPLOAD_HINT = `${ACCEPTED}. Up to ${UPLOAD.maxFiles} files, ${UPLOAD.maxBytes / 1024 / 1024} MB each.`;
 
-export function FilePicker({ files, onChange, children }: { files: File[]; onChange: (f: File[]) => void; children?: ReactNode }) {
+/** A small picture of a chosen image, from the file itself; other files, and images that cannot be shown, get their icon. */
+function Thumb({ file }: { file: File }) {
+  const [src, setSrc] = useState<string | null>(null);
+  const k = fileKind(file.name);
+  useEffect(() => {
+    if (!k.image) return;
+    const url = URL.createObjectURL(file);
+    setSrc(url);
+    return () => URL.revokeObjectURL(url);
+  }, [file, k.image]);
+  return (
+    <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded bg-sunken">
+      {src ? <img src={src} alt="" className="size-full object-cover" onError={() => setSrc(null)} /> : <k.icon size={18} className="text-muted" aria-hidden />}
+    </span>
+  );
+}
+
+const fileKey = (f: File) => `${f.name}-${f.size}-${f.lastModified}`;
+
+/** Choose several files at once, add more, take any away. `error`: why the server refused one. */
+export function FilePicker({ files, onChange, error, children }: { files: File[]; onChange: (f: File[]) => void; error?: string; children?: ReactNode }) {
   const ref = useRef<HTMLInputElement>(null);
-  const same = (a: File, b: File) => a.name === b.name && a.size === b.size; // the server also skips identical content
+  const hint = useId();
+  const full = files.length >= UPLOAD.maxFiles;
+  const same = (a: File, b: File) => fileKey(a) === fileKey(b); // the server also skips identical content
   const add = (list: File[]) => {
     const ok = list.filter((f, i) => {
       if (!(UPLOAD.extensions as readonly string[]).includes(extOf(f.name))) { toast.error(`"${f.name}" is not an accepted file type. ${ACCEPTED} only.`); return false; }
@@ -92,30 +115,34 @@ export function FilePicker({ files, onChange, children }: { files: File[]; onCha
       if (files.some((x) => same(x, f)) || list.slice(0, i).some((x) => same(x, f))) { toast.error(`"${f.name}" is already chosen.`); return false; }
       return true;
     });
-    if (files.length + ok.length > UPLOAD.maxFiles) toast.error(`Attach at most ${UPLOAD.maxFiles} files.`);
+    const left = files.length + ok.length - UPLOAD.maxFiles;
+    if (left > 0) toast.error(`Attach at most ${UPLOAD.maxFiles} files. Not added: ${ok.slice(-left).map((f) => f.name).join(', ')}.`);
     onChange([...files, ...ok].slice(0, UPLOAD.maxFiles));
   };
   return (
     <div>
       {files.length > 0 && (
-        <ul className="mb-2 flex flex-wrap gap-2" aria-label="Chosen files">
+        <ul className="mb-2 grid gap-2 sm:grid-cols-2" aria-label="Chosen files">
           {files.map((f, i) => {
             const k = fileKind(f.name);
             return (
-              <li key={`${f.name}-${f.size}`} className="inline-flex max-w-full items-center gap-2 rounded-md bg-sunken py-1 pr-1.5 pl-2.5 text-sm">
-                <k.icon size={14} className="shrink-0 text-muted" aria-hidden />
-                <span className="truncate" title={f.name}>{f.name}</span>
-                <span className="shrink-0 text-xs text-muted">{k.label} · {fmtSize(f.size)}</span>
-                <button type="button" className="grid size-6 shrink-0 place-items-center rounded hover:bg-hover" aria-label={`Remove ${f.name}`} onClick={() => onChange(files.filter((_, n) => n !== i))}><X size={14} /></button>
+              <li key={fileKey(f)} className="flex min-w-0 items-center gap-3 rounded-md border border-line-strong py-1.5 pr-1.5 pl-2">
+                <Thumb file={f} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-sm font-medium" title={f.name}>{f.name}</span>
+                  <span className="block truncate text-xs text-muted">{k.label} · {fmtSize(f.size)}</span>
+                </span>
+                <button type="button" className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-ink" aria-label={`Remove ${f.name}`} title="Remove" onClick={() => onChange(files.filter((_, n) => n !== i))}><X size={16} /></button>
               </li>
             );
           })}
         </ul>
       )}
+      {error && <p role="alert" className="mb-2 text-sm font-medium text-urgent-text">{error}</p>}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="flex min-w-0 flex-wrap items-center gap-x-2">
-          <Button kind="ghost" sm icon={Paperclip} onClick={() => ref.current?.click()}>Choose files</Button>
-          <span className="text-xs text-faint">{UPLOAD_HINT}</span>
+          <Button kind="ghost" sm icon={Paperclip} disabled={full} aria-describedby={hint} onClick={() => ref.current?.click()}>{files.length ? 'Add more files' : 'Choose files'}</Button>
+          <span id={hint} className="text-xs text-faint">{files.length > 0 && <span className="num" aria-live="polite">{files.length} of {UPLOAD.maxFiles} chosen. </span>}{UPLOAD_HINT}</span>
         </span>
         <input ref={ref} type="file" multiple hidden accept={UPLOAD.extensions.map((e) => `.${e}`).join(',')} onChange={(e) => { add([...(e.target.files ?? [])]); e.target.value = ''; }} />
         {children}

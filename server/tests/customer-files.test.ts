@@ -90,6 +90,15 @@ describe('files a customer attaches in SocialSell', () => {
     expect(await prisma.attachment.count({ where: { ticketId: t.id } })).toBe(2);
   });
 
+  it('all arrive when several are sent for one ticket at the same time, and Admin and Developer see every one', async () => {
+    const t = await ticketFrom(acme, 'T-2b', 'u-2b');
+    await prisma.ticket.update({ where: { id: t.id }, data: { assigneeId: developerId } });
+    const names = ['1.txt', '2.txt', '3.txt', '4.txt', '5.txt'];
+    const rs = await Promise.all(names.map((x) => sendFile(acme, fileBody('T-2b', 'u-2b', Buffer.from(`content of ${x}`), x, 'text/plain'))));
+    expect(rs.map((r) => r.status)).toEqual([201, 201, 201, 201, 201]);
+    for (const who of [admin, developer]) expect((await who.get(`/tickets/${t.id}`)).body.attachments.map((x: { fileName: string }) => x.fileName).sort()).toEqual(names);
+  });
+
   it('waits for the ticket to arrive: 404 until ticket.created has been processed', async () => {
     const early = await sendFile(acme, fileBody('T-3', 'u-3', PNG));
     expect([early.status, early.body.error.code]).toEqual([404, 'TICKET_NOT_FOUND']);

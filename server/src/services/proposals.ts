@@ -1,11 +1,12 @@
 import { PROPOSAL_LABEL, nextProposalStatuses, nextTechnicalStatuses, type NotificationType, type ProposalStatus } from '@sscc/shared';
 import { publicProposal } from '../integration/serializers.ts';
 import { badRequest, conflict, forbidden } from '../lib/errors.ts';
+import { assertWholeAmount } from '../lib/money.ts';
 import type { Prisma, Tx } from '../lib/prisma.ts';
 import type { Actor } from './context.ts';
 import { addActivity, audit, diff, emitEvent, nextNumber, notify } from './records.ts';
 import { usersWith } from './roles.ts';
-import { queuePaymentForInstallation, queueProposalDeleted, queueProposalForInstallation } from '../webhooks/outbound.ts';
+import { queuePaymentForInstallation, queueProposalDeleted, queueProposalForInstallation, queueProposalWithdrawn } from '../webhooks/outbound.ts';
 import { syncFromProposal } from './tickets.ts';
 
 const include = { customer: { select: { id: true, name: true, socialSellAccountId: true } }, ticket: { select: { id: true, number: true, externalRef: true, assigneeId: true, customerId: true } } } satisfies Prisma.ProposalInclude;
@@ -35,6 +36,7 @@ export async function updateProposal(tx: Tx, actor: Actor, id: string, data: Par
   if (!Object.keys(changes).length) return;
   // What the customer has been shown must not change underneath them; private notes can.
   if (p.status !== 'DRAFT' && Object.keys(changes).some((k) => k !== 'internalNotes')) throw conflict('Only draft proposals can be edited. Move it back to Draft first.');
+  if ('estimatedPrice' in changes || 'currency' in changes) assertWholeAmount(data.estimatedPrice === undefined ? p.estimatedPrice : data.estimatedPrice, data.currency ?? p.currency, 'estimatedPrice');
   if (data.ticketId) await assertTicketBelongs(tx, data.ticketId, p.customerId);
   await tx.proposal.update({ where: { id }, data });
   await audit(tx, actor, 'proposal.update', 'Proposal', { id, name: p.number }, { fields: Object.keys(changes) });
@@ -55,6 +57,8 @@ export async function setProposalStatus(tx: Tx, actor: Actor, id: string, to: Pr
   if (to === 'DRAFT' && (await tx.payment.count({ where: { proposalId: id, status: { in: ['SUCCESSFUL', 'REFUNDED'] } } }))) {
     throw conflict(`Proposal ${p.number} has been paid, so it cannot go back to draft. Create a new proposal instead.`, 'PROPOSAL_PAID');
   }
+  if (to === 'DRAFT' && (await isDecidedInSocialSell(tx, p))) throw conflict(`${p.number} already has a decision, so it cannot be changed. Make a new version instead.`, 'PROPOSAL_DECIDED');
+  if (to === 'SENT') assertWholeAmount(p.estimatedPrice, p.currency, 'estimatedPrice');
   const at = new Date();
   // A cancelled proposal is no longer offered for payment. A payment the provider still completes later is recorded.
   if (to === 'CANCELLED') await closePendingPayments(tx, id, 'The proposal was cancelled');
@@ -87,6 +91,40 @@ export async function setProposalStatus(tx: Tx, actor: Actor, id: string, to: Pr
     await syncFromProposal(tx, actor, p.ticketId, 'UNDER_REVIEW', ['PROPOSAL_SENT', 'AWAITING_APPROVAL']);
   }
   return next;
+}
+
+/**
+ * Whether SocialSell has this proposal and a decision was made on it. SocialSell treats a decision as final: it ignores
+ * any later version with the same ID, so a changed offer has to be a new proposal.
+ */
+export async function isDecidedInSocialSell(db: Tx, p: { id: string; status: string; decidedAt: Date | null }) {
+  if (!(p.status === 'REJECTED' || (p.status === 'CANCELLED' && p.decidedAt))) return false;
+  return (await db.webhookDelivery.count({ where: { installationId: { not: null }, status: { not: 'FAILED' }, event: { proposalId: p.id, type: 'proposal.sent' } } })) > 0;
+}
+
+/**
+ * Moves a proposal back to draft or, once it was decided in SocialSell, makes a new draft with the same details and
+ * leaves the decided one as it is. Asking again while that draft is still unsent returns the same draft.
+ * Returns the proposal to continue with.
+ */
+export async function draftAgain(tx: Tx, actor: Actor, id: string, o: { technical?: boolean } = {}) {
+  await tx.$queryRaw`SELECT "id" FROM "Proposal" WHERE "id" = ${id} FOR UPDATE`;
+  const p = await tx.proposal.findUniqueOrThrow({ where: { id } });
+  if (p.deletedAt || o.technical || !(await isDecidedInSocialSell(tx, p))) return { ...(await setProposalStatus(tx, actor, id, 'DRAFT', o)), created: false };
+  const last = await tx.auditLog.findFirst({ where: { entityType: 'Proposal', entityId: id, action: 'proposal.revise' }, orderBy: { createdAt: 'desc' }, select: { details: true } });
+  const lastId = (last?.details as { newId?: string } | null)?.newId;
+  const open = lastId ? await tx.proposal.findFirst({ where: { id: lastId, status: 'DRAFT', deletedAt: null } }) : null;
+  if (open) return { ...open, created: false };
+  // A decision staff recorded is unknown to SocialSell, where the old offer would stay open beside the new one.
+  const own = await tx.activity.count({ where: { proposalId: id, actorType: 'CUSTOMER', type: { in: ['PROPOSAL_ACCEPTED', 'PROPOSAL_REJECTED'] } } });
+  if (!own) await queueProposalWithdrawn(tx, id, actor);
+  const next = await createProposal(tx, actor, {
+    customerId: p.customerId, ticketId: p.ticketId, serviceId: p.serviceId, title: p.title, description: p.description,
+    estimatedPrice: p.estimatedPrice == null ? null : Number(p.estimatedPrice), currency: p.currency, estimatedDays: p.estimatedDays, internalNotes: p.internalNotes,
+  });
+  await addActivity(tx, actor, { customerId: p.customerId, ticketId: p.ticketId, proposalId: id, type: 'PROPOSAL_REVISED', summary: `Proposal ${p.number} is being revised as ${next.number}` });
+  await audit(tx, actor, 'proposal.revise', 'Proposal', { id, name: p.number }, { newId: next.id, 'New version': next.number });
+  return { ...next, created: true };
 }
 
 /**
@@ -158,11 +196,12 @@ export async function syncHistoricalProposals(tx: Tx, actor: Actor, o: { dryRun:
   const list = await tx.proposal.findMany({
     where: { deletedAt: null, sentAt: { not: null }, status: { not: 'DRAFT' }, customer: { installationId: { not: null }, sourceUserId: { not: null } }, ...(o.proposalIds && { id: { in: o.proposalIds } }) },
     orderBy: { sentAt: 'asc' },
-    select: { id: true, number: true, status: true, description: true, estimatedPrice: true, customer: { select: { installation: { select: { outboundUrl: true, isActive: true } } } } },
+    select: { id: true, number: true, status: true, description: true, estimatedPrice: true, ticket: { select: { installationId: true, sourceTicketId: true } }, customer: { select: { installationId: true, installation: { select: { outboundUrl: true, isActive: true } } } } },
   });
   const out: HistoricalSync = { checked: list.length, queued: [], skipped: [] };
   for (const p of list) {
     if (!p.customer.installation?.outboundUrl) { out.skipped.push({ number: p.number, reason: 'The installation has no update address' }); continue; }
+    if (!p.ticket?.sourceTicketId || p.ticket.installationId !== p.customer.installationId) { out.skipped.push({ number: p.number, reason: 'Not linked to a SocialSell ticket, so SocialSell cannot show it' }); continue; }
     if (p.estimatedPrice == null || !p.description.trim()) { out.skipped.push({ number: p.number, reason: 'No price or description; SocialSell would refuse it' }); continue; }
     const events = await tx.webhookDelivery.findMany({
       where: { installationId: { not: null }, event: { proposalId: p.id, type: { in: ['proposal.sent', 'proposal.withdrawn', 'proposal.status.updated'] } } },

@@ -5,7 +5,8 @@
 // transaction commits. Every API process LISTENs on one dedicated connection and pushes the affected
 // people's unread count to their open streams. The browser then reloads its notification lists through the
 // existing APIs, which stay the source of truth and the fallback when a stream is down.
-// The same streams tell Admins that someone punched in or out (signalAttendance), so their attendance screens reload.
+// The same streams tell Admins that someone punched in or out or asked for leave (signalAttendance), so their attendance screens reload,
+// and tell people that their own access has changed (signalAccess), so menus and pages follow without signing in again.
 // They also tell whoever may open a ticket that its files changed (signalTicket), so a ticket on screen follows SocialSell.
 import pg from 'pg';
 import type { Request, Response } from 'express';
@@ -21,7 +22,7 @@ const PER_USER = 10; // open tabs per person; the oldest is closed beyond this
 const CHUNK = 100; // user IDs per NOTIFY; well under Postgres's 8000-byte payload limit
 
 type Db = Pick<Tx, '$executeRaw'>;
-type Message = { n?: string[]; s?: string[]; a?: string[]; t?: string[]; ticketId?: string };
+type Message = { n?: string[]; s?: string[]; a?: string[]; p?: string[]; t?: string[]; ticketId?: string };
 
 async function send(db: Db, kind: Exclude<keyof Message, 'ticketId'>, userIds: string[], also: Pick<Message, 'ticketId'> = {}) {
   const ids = [...new Set(userIds)];
@@ -37,6 +38,9 @@ export const signalAttendance = (db: Db, userIds: string[]) => send(db, 'a', use
 
 /** The files of a ticket these people may open have changed. Says only which ticket: the browser reloads it through the API, which checks access. */
 export const signalTicket = (db: Db, ticketId: string, userIds: string[]) => send(db, 't', userIds, { ticketId });
+
+/** What these people may do has changed (their role, or its permissions). Says only that: the browser asks the API again. */
+export const signalAccess = (db: Db, userIds: string[]) => send(db, 'p', userIds);
 
 // ---------- Streams held by this process ----------
 
@@ -129,6 +133,7 @@ function onMessage(m: pg.Notification) {
   if (msg.n) schedule(msg.n);
   if (msg.a) scheduleAttendance(msg.a);
   if (msg.t && msg.ticketId) scheduleTicket(msg.ticketId, msg.t);
+  if (msg.p) for (const id of msg.p) for (const s of byUser.get(id) ?? []) write(s, 'event: access\ndata: {}\n\n');
   if (msg.s) recheck(msg.s.flatMap((id) => [...(byUser.get(id) ?? [])])).catch((e: unknown) => console.error('live: session recheck failed', e));
 }
 

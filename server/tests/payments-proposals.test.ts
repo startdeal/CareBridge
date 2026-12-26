@@ -566,6 +566,9 @@ describe('Razorpay payments (same workflow)', () => {
     payments.set('pay_Short1', { id: 'pay_Short1', order_id: o.orderId, amount: 100, currency: 'INR', status: 'captured' });
     expect((await verify(acme, { proposalId: p.id, ...checkoutResult(o.orderId, 'pay_Short1') })).body.status).toBe('PENDING');
     expect((await prisma.payment.findFirstOrThrow({ where: { proposalId: p.id } })).failureReason).toContain('different amount');
+    const told = await prisma.notification.findMany({ where: { type: 'PAYMENT_MISMATCH', proposalId: p.id } });
+    expect(told).toHaveLength(1); // the Admin, once
+    expect(told[0]!.body).toContain('not recorded as paid');
   });
 
   it('applies verified webhooks once each: capture, failure and refund', async () => {
@@ -660,6 +663,51 @@ describe('Razorpay payments (same workflow)', () => {
     expect((await webhook('payment.failed', failed, 'evt_r10_b')).body.outcome).toBe('duplicate');
     expect((await paymentOf(p.id)).status).toBe('PENDING');
     expect(await prisma.paymentWebhookEvent.findUnique({ where: { id: 'razorpay:evt_r10_b' } })).toBeNull(); // refused before anything is stored
+  });
+
+  it('records a refund that arrives before its payment, together with the payment', async () => {
+    const p = await accepted(acme, 'P-12', 'u-p12', 400);
+    const o = (await order(acme, { proposalId: p.id })).body;
+    const pay = { id: 'pay_Early', order_id: o.orderId, amount: 40000, currency: 'INR', status: 'captured' };
+    const refund = (id: string, ev: string) => webhook('refund.processed', { id }, ev, HOOK_SECRET, { refund: { entity: { id: ev, payment_id: id } } });
+    // Part of it first, then the rest; the payment's own news comes last and changes nothing.
+    payments.set('pay_Early', { ...pay, amount_refunded: 15000 });
+    expect((await refund('pay_Early', 'evt_early_1')).body.outcome).toBe('recorded');
+    expect(await paymentOf(p.id)).toMatchObject({ status: 'SUCCESSFUL', providerPaymentId: 'pay_Early', paidAt: expect.any(Date) });
+    expect((await paymentOf(p.id)).refundedAmount.toFixed(2)).toBe('150.00');
+    payments.set('pay_Early', { ...pay, status: 'refunded', amount_refunded: 40000 });
+    expect((await refund('pay_Early', 'evt_early_2')).body.outcome).toBe('recorded');
+    expect((await webhook('payment.captured', pay, 'evt_early_3')).body.outcome).toBe('already_recorded');
+    expect(await paymentOf(p.id)).toMatchObject({ status: 'REFUNDED', refundedAt: expect.any(Date) });
+    expect(await prisma.payment.count({ where: { proposalId: p.id } })).toBe(1);
+    expect(await prisma.activity.count({ where: { proposalId: p.id, type: 'PAYMENT_RECEIVED' } })).toBe(1);
+    await deliver();
+    expect(ofType('proposal.payment.updated').map((g) => g.body.data.payment.status)).toEqual(['PENDING', 'SUCCESSFUL', 'SUCCESSFUL', 'REFUNDED']);
+  });
+
+  it('never applies such a refund to another payment, another amount or an order CareBridge did not make', async () => {
+    const p = await accepted(acme, 'P-13', 'u-p13', 400);
+    const o = (await order(acme, { proposalId: p.id })).body;
+    const refund = (id: string) => webhook('refund.processed', { id }, undefined, HOOK_SECRET, { refund: { entity: { payment_id: id } } });
+    payments.set('pay_Wrong', { id: 'pay_Wrong', order_id: o.orderId, amount: 39900, currency: 'INR', status: 'refunded', amount_refunded: 39900 });
+    expect((await refund('pay_Wrong')).body.outcome).toBe('amount_mismatch');
+    expect((await paymentOf(p.id)).refundedAmount.toFixed(2)).toBe('0.00');
+    // The order is paid by one payment; a refund of a second payment on the same order is not this one's.
+    expect((await webhook('payment.captured', { id: 'pay_Main', order_id: o.orderId, amount: 40000, currency: 'INR', status: 'captured' })).body.outcome).toBe('recorded');
+    payments.set('pay_Second', { id: 'pay_Second', order_id: o.orderId, amount: 40000, currency: 'INR', status: 'refunded', amount_refunded: 40000 });
+    expect((await refund('pay_Second')).body.outcome).toBe('already_recorded');
+    expect(await paymentOf(p.id)).toMatchObject({ status: 'SUCCESSFUL', providerPaymentId: 'pay_Main' });
+    expect((await paymentOf(p.id)).refundedAmount.toFixed(2)).toBe('0.00');
+    payments.set('pay_Alien', { id: 'pay_Alien', order_id: 'order_Alien', amount: 100, currency: 'INR', status: 'refunded', amount_refunded: 100 });
+    expect((await refund('pay_Alien')).body.outcome).toBe('unknown_payment');
+  });
+
+  it('a checkout result read back after a refund records the payment and the refund', async () => {
+    const p = await accepted(acme, 'P-14', 'u-p14', 400);
+    const o = (await order(acme, { proposalId: p.id })).body;
+    payments.set('pay_Back', { id: 'pay_Back', order_id: o.orderId, amount: 40000, currency: 'INR', status: 'refunded', amount_refunded: 40000 });
+    expect((await verify(acme, { proposalId: p.id, ...checkoutResult(o.orderId, 'pay_Back') })).status).toBe(200);
+    expect(await paymentOf(p.id)).toMatchObject({ status: 'REFUNDED', providerPaymentId: 'pay_Back', paidAt: expect.any(Date) });
   });
 
   it('refuses everything when Razorpay is not configured', async () => {

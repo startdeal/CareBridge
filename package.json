@@ -14,7 +14,7 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "dev": "node scripts/localdb.mjs start && concurrently -k -n api,web -c green,cyan \"npm run dev -w server\" \"npm run dev -w web\"",
-    "build": "npm run typecheck && npm run build -w web && npm run build -w server",
+    "build": "npm run generate -w server && npm run typecheck && npm run build -w web && npm run build -w server",
     "start": "npm run start -w server",
     "start:worker": "npm run start:worker -w server",
     "typecheck": "npm run typecheck -w server && npm run typecheck -w web",

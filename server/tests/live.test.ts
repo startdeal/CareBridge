@@ -201,6 +201,47 @@ describe('notification stream', () => {
     expect((await call(sueCookie, 'GET', '/attendance?tz=UTC')).status).toBe(403);
   });
 
+  it('tells Admins about a new, changed, withdrawn or decided leave request, and the person who asked about the decision', async () => {
+    const role = await prisma.role.findFirstOrThrow({ where: { type: 'SALES' } });
+    const [lee, lou] = [await makeUser('Lee Leave', role.id), await makeUser('Lou Later', role.id)];
+    const seen = (s: Live) => (s.raw.match(/event: attendance\n/g) ?? []).length;
+    const leeCookie = await cookieFor(lee), adaCookie = await cookieFor(ada);
+    const boss = await stream(adaCookie), own = await stream(leeCookie), bystander = await stream(await cookieFor(lou));
+    const later = Date.now() + 20 * 86_400_000, monday = later + ((8 - new Date(later).getUTCDay()) % 7) * 86_400_000;
+    const day = (n: number) => new Date(monday + n * 86_400_000).toISOString().slice(0, 10);
+    const ask = async (n: number) => ((await (await call(leeCookie, 'POST', '/leave', { type: 'CASUAL', startDate: day(n), endDate: day(n), reason: 'Family' })).json()) as { id: string }).id;
+    const first = await ask(0);
+    await until(() => seen(boss) === 1);
+    await settle();
+    expect(seen(own)).toBe(0); // their own screen already follows what they did
+    expect((await call(leeCookie, 'PUT', `/leave/${first}`, { type: 'SICK', startDate: day(1), endDate: day(1), reason: 'Family' })).status).toBe(200);
+    await until(() => seen(boss) === 2);
+    const second = await ask(3);
+    await until(() => seen(boss) === 3);
+    expect((await call(leeCookie, 'POST', `/leave/${second}/withdraw`)).status).toBe(200);
+    await until(() => seen(boss) === 4);
+    expect((await call(adaCookie, 'POST', `/leave/${first}/decision`, { decision: 'REJECTED', comment: 'Busy week' })).status).toBe(200);
+    await until(() => seen(boss) === 5 && seen(own) === 1);
+    expect(seen(bystander)).toBe(0);
+  });
+
+  it('tells people at once that their own access changed, and nobody else', async () => {
+    const role = await makeRole('Changing', ['tickets.view']), cy = await makeUser('Cy Changing', role.id);
+    const cookie = await cookieFor(cy), mine = await stream(cookie), other = await stream(await cookieFor(max));
+    const told = (s: Live) => s.raw.split('event: access').length - 1;
+    expect((await call(cookie, 'GET', '/customers')).status).toBe(403);
+    expect((await admin.patch(`/roles/${role.id}`, { permissions: ['tickets.view', 'customers.view'] })).status).toBe(200);
+    await until(() => told(mine) === 1);
+    expect((await call(cookie, 'GET', '/customers')).status).toBe(200);
+    // Refused changes say nothing; moving to another role does.
+    expect((await admin.patch(`/roles/${role.id}`, { permissions: ['roles.manage'] })).status).toBe(400);
+    expect((await admin.patch(`/users/${cy.id}`, { roleId: (await makeRole('Next', ['tickets.view'])).id })).status).toBe(200);
+    await until(() => told(mine) === 2);
+    expect((await call(cookie, 'GET', '/customers')).status).toBe(403);
+    await settle();
+    expect([told(mine), told(other)]).toEqual([2, 0]);
+  });
+
   it('tells whoever may open a ticket, and nobody else, that its files changed in SocialSell', async () => {
     const company = (await admin.post('/companies', { name: 'Live Files' })).body.id;
     const c = (await admin.post(`/companies/${company}/installations`, { name: 'Main', ratePerMinute: 6000 })).body as { key: string; signingSecret: string };

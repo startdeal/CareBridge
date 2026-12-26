@@ -71,8 +71,9 @@ describe('deleting a role', () => {
 
   it('never deletes a built-in role, whoever asks', async () => {
     const ops = await signIn(await makeUser('Ops', (await makeRole('Everything', ALL_PERMISSIONS)).id));
-    for (const c of [admin, ops]) for (const id of [R.admin.id, R.manager.id]) {
-      const r = await c.delete(`/roles/${id}`);
+    for (const id of [R.admin.id, R.manager.id]) {
+      expect((await ops.delete(`/roles/${id}`)).status).toBe(403); // roles are Admin's alone, whatever is stored
+      const r = await admin.delete(`/roles/${id}`);
       expect(r.status).toBe(409);
       expect(r.body.error.code).toBe('SYSTEM_ROLE');
     }
@@ -88,15 +89,14 @@ describe('deleting a role', () => {
     const sales = await signIn(await makeUser('Sana Sales', (await makeRole('Sales Executive', ['dashboard.view', 'leads.view'])).id));
     for (const c of [manager, dev, sales]) expect((await c.delete(`/roles/${role.id}`)).status).toBe(403);
     expect((await new Client().delete(`/roles/${role.id}`)).status).toBe(401);
-    // Holds role management, but deleting a role with more access than their own is not theirs to do.
+    // Has role management stored from before it was Admin's alone: it no longer opens anything.
     const roleAdmin = await signIn(await makeUser('Rae Roles', (await makeRole('Role Keeper', ['roles.manage', 'users.view'])).id));
-    const r = await roleAdmin.delete(`/roles/${big.id}`);
-    expect([r.status, r.body.error.message]).toEqual([403, 'You cannot delete a role with more access than your own.']);
-    expect((await roleAdmin.delete(`/roles/${role.id}`)).status).toBe(403); // SUPPORT has ticket access Rae lacks
+    for (const id of [big.id, role.id]) expect((await roleAdmin.delete(`/roles/${id}`)).status).toBe(403);
     expect(await prisma.role.count({ where: { id: { in: [role.id, big.id] } } })).toBe(2);
     // Their own role has a holder (them), so it cannot go either.
     const own = await prisma.user.findFirstOrThrow({ where: { name: 'Rae Roles' } });
-    expect((await roleAdmin.delete(`/roles/${own.roleId}`)).body.error.code).toBe('ROLE_IN_USE');
+    expect((await roleAdmin.delete(`/roles/${own.roleId}`)).status).toBe(403);
+    expect((await admin.delete(`/roles/${own.roleId}`)).body.error.code).toBe('ROLE_IN_USE');
   });
 
   it('stays consistent when someone is given the role at the same moment', async () => {

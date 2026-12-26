@@ -7,7 +7,7 @@ import { useGet, withQuery, type Money } from '../api.ts';
 import { Bars } from '../components/charts.tsx';
 import { timeZone } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
-import { Ago, Empty, LeadBadge, Load, money, PageHeader, PriorityBadge, StatusBadge, sums } from '../ui.tsx';
+import { Ago, Empty, LeadBadge, Load, localTimes, money, PageHeader, PriorityBadge, StatusBadge, sums } from '../ui.tsx';
 import { Cards, Dashboard, Heading, LeadSection, Lines, SalesTable, type Data, type LineTicket } from './Dashboard.tsx';
 import { TodayCard } from './Attendance.tsx';
 import { FollowUp } from './Leads.tsx';
@@ -153,7 +153,7 @@ function SalesDashboard() {
               <section><Heading to="/leads?sort=updatedAt" more="All leads">Recent lead activity</Heading>
                 {d.activity.length ? <ul>{d.activity.map((x) => (
                   <li key={x.id} className="border-b border-line"><Link to={`/leads/${x.lead.number}`} className="row flex items-start justify-between gap-3 py-2.5">
-                    <span className="min-w-0"><span className="block truncate">{x.summary}</span><span className="block truncate text-sm text-muted">{x.lead.businessName} · {x.actorName}</span></span>
+                    <span className="min-w-0"><span className="block truncate">{localTimes(x.summary)}</span><span className="block truncate text-sm text-muted">{x.lead.businessName} · {x.actorName}</span></span>
                     <Ago d={x.createdAt} className="shrink-0 text-sm text-muted" />
                   </Link></li>
                 ))}</ul> : <p className="py-3 text-muted">No activity on your leads yet.</p>}

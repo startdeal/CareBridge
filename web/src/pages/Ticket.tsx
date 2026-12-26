@@ -57,15 +57,17 @@ function Detail({ t }: { t: Ticket }) {
               ...(t.notes ? [{ key: 'notes' as const, label: 'Internal notes', count: t.notes.length }] : []),
               { key: 'history', label: 'History', count: t.activity.length },
             ]} /></div>
+            {/* The composers stay in place behind the other tabs, so nothing typed is lost by looking something up. */}
             {tab === 'conversation' && <>
               {t.replies.length ? <ol>{t.replies.map((r) => <Message key={r.id} r={r} t={t} />)}</ol> : <p className="py-6 text-muted">No messages yet.</p>}
-              {can('tickets.reply') && (t.status === 'CLOSED' || t.status === 'REJECTED' ? <p className="py-6 text-muted">This ticket is {STATUS_LABEL[t.status].toLowerCase()}. Reopen it to continue the conversation.</p> : <Composer t={t} kind="reply" />)}
+              {can('tickets.reply') && isEnded(t) && <p className="py-6 text-muted">This ticket is {STATUS_LABEL[t.status].toLowerCase()}. Reopen it to continue the conversation.</p>}
             </>}
+            {can('tickets.reply') && !isEnded(t) && <div hidden={tab !== 'conversation'}><Composer key={t.id} t={t} kind="reply" /></div>}
             {tab === 'notes' && t.notes && <>
               <p className="flex items-center gap-2 py-4 text-sm text-muted"><Lock size={14} />Only your team can see these. They are never sent to the customer.</p>
               {t.notes.length > 0 && <ol className="space-y-3 pb-3">{t.notes.map((n) => <NoteItem key={n.id} n={n} t={t} />)}</ol>}
-              <Composer t={t} kind="note" />
             </>}
+            {t.notes && <div hidden={tab !== 'notes'}><Composer key={t.id} t={t} kind="note" /></div>}
             {tab === 'history' && <div className="pt-5"><Timeline items={t.activity} /></div>}
           </section>
         </div>
@@ -190,19 +192,22 @@ function Estimate({ t }: { t: Ticket }) {
 
 function EstimateForm({ t, currency, onClose }: { t: Ticket; currency: string; onClose: () => void }) {
   const confirm = useConfirm();
-  const [v, set] = useState({ amount: t.estimateAmount != null ? String(Number(t.estimateAmount)) : '', currency, note: t.estimateNote });
-  const save = useAction((remove: boolean) => api.put(`/tickets/${t.number}/estimate`, { amount: remove || v.amount === '' ? null : Number(v.amount), currency: v.currency, note: remove ? '' : v.note }), { done: 'Estimate saved', quiet: true, onDone: onClose });
-  const e = save.error?.fields ?? {};
+  const has = t.estimateAmount != null;
+  const [v, set] = useState({ amount: has ? String(Number(t.estimateAmount)) : '', currency, note: t.estimateNote });
+  const save = useAction((remove: boolean) => api.put(`/tickets/${t.number}/estimate`, { amount: remove ? null : Number(v.amount), currency: v.currency, note: remove ? '' : v.note }), { done: 'Estimate saved', quiet: true, onDone: onClose });
+  // Left blank, there is nothing to save: an estimate is only ever removed with the button that says so.
+  const [blank, setBlank] = useState(false);
+  const e: Record<string, string> = { ...save.error?.fields, ...(blank && v.amount === '' && { amount: has ? 'Enter an amount, or use Remove estimate' : 'Enter an amount' }) };
   return (
-    <FormDialog title={`Cost estimate for ${t.number}`} onClose={onClose} onSubmit={() => save.mutate(false)} submit="Save estimate" busy={save.isPending}>
+    <FormDialog title={`Cost estimate for ${t.number}`} onClose={onClose} onSubmit={() => { if (v.amount === '') setBlank(true); else save.mutate(false); }} submit="Save estimate" busy={save.isPending}>
       <p className="text-sm text-muted">Shared with the customer{t.sourceTicketId ? ' in SocialSell' : ''}, marked as indicative. It is not a quote: the price they can accept and pay is set in a proposal.</p>
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,11rem)] gap-4">
-        <Field label="Estimated amount" error={e.amount}>{(p) => <input {...p} type="number" min={0} step="0.01" className="input num" value={v.amount} onChange={(x) => set({ ...v, amount: x.target.value })} />}</Field>
+        <Field label="Estimated amount" required error={e.amount}>{(p) => <input {...p} type="number" min={0} step="0.01" className="input num" value={v.amount} onChange={(x) => set({ ...v, amount: x.target.value })} />}</Field>
         <Field label="Currency" error={e.currency}>{(p) => <CurrencySelect {...p} value={v.currency} onChange={(c) => set({ ...v, currency: c })} />}</Field>
       </div>
       <Field label="Note for the customer" hint="Optional, e.g. what the figure covers" error={e.note}>{(p) => <textarea {...p} className="input" rows={2} maxLength={1000} value={v.note} onChange={(x) => set({ ...v, note: x.target.value })} />}</Field>
-      {t.estimateAmount != null && <Button kind="ghost" icon={Trash2} disabled={save.isPending} onClick={async () => { if (await confirm({ title: 'Remove this estimate?', body: `The customer${t.sourceTicketId ? ' in SocialSell' : ''} will no longer see it. You can add a new one later.`, confirm: 'Remove estimate', danger: true })) save.mutate(true); }}>Remove estimate</Button>}
+      {has && <Button kind="ghost" icon={Trash2} disabled={save.isPending} onClick={async () => { if (await confirm({ title: 'Remove this estimate?', body: `The customer${t.sourceTicketId ? ' in SocialSell' : ''} will no longer see it. You can add a new one later.`, confirm: 'Remove estimate', danger: true })) save.mutate(true); }}>Remove estimate</Button>}
     </FormDialog>
   );
 }
@@ -241,7 +246,7 @@ function FeeItem({ f, t }: { f: TicketFee; t: Ticket }) {
     <li className="py-2">
       <p className="flex flex-wrap items-baseline justify-between gap-x-3"><span className="font-medium break-words">{f.name}</span><span className="num font-medium">{money(f.amount, f.currency)}</span></p>
       <p className="text-sm text-muted"><span className="num">{f.number}</span> · {state} · applied by {f.createdByName} <Ago d={f.createdAt} /></p>
-      {f.payments.length > 0 && <PaymentList items={f.payments} admin={me.isAdmin} />}
+      {f.payments.length > 0 && <PaymentList items={f.payments} admin={me.permissions.includes('payments.refund')} />}
       {mayCancel && <Button sm kind="ghost" icon={Trash2} busy={cancel.isPending} onClick={async () => { if (await confirm({ title: `Cancel ${f.number}?`, body: <>The customer will no longer be asked to pay {money(f.amount, f.currency)} for {f.name}.{f.payments.some((p) => p.status === 'PENDING') && ' The payment they started is closed.'}</>, confirm: 'Cancel fee', danger: true })) cancel.mutate(); }}>Cancel fee</Button>}
     </li>
   );
@@ -342,6 +347,9 @@ const NoteItem = ({ n, t }: { n: Note; t: Ticket }) => (
   </li>
 );
 
+/** Closed or rejected: the conversation continues only after reopening it. */
+const isEnded = (t: Ticket) => t.status === 'CLOSED' || t.status === 'REJECTED';
+
 function Composer({ t, kind }: { t: Ticket; kind: 'reply' | 'note' }) {
   const [body, setBody] = useState('');
   const [files, setFiles] = useState<File[]>([]);
@@ -385,10 +393,11 @@ function EditTicket({ t, onClose }: { t: Ticket; onClose: () => void }) {
       <Field label="Subject" required error={e.subject}>{(p) => <input {...p} className="input" maxLength={200} value={v.subject} onChange={on('subject')} />}</Field>
       <Field label="Description" required error={e.description}>{(p) => <textarea {...p} className="input" rows={7} value={v.description} onChange={on('description')} />}</Field>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label="Category">{(p) => <select {...p} className="input" value={v.category} onChange={on('category')}>{TICKET_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select>}</Field>
-        <Field label="Application module">{(p) => <><input {...p} className="input" list={modules} value={v.module} onChange={on('module')} /><datalist id={modules}>{me.settings.modules.map((m) => <option key={m} value={m} />)}</datalist></>}</Field>
+        <Field label="Category" error={e.category}>{(p) => <select {...p} className="input" value={v.category} onChange={on('category')}>{TICKET_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select>}</Field>
+        <Field label="Application module" error={e.module}>{(p) => <><input {...p} className="input" list={modules} value={v.module} onChange={on('module')} /><datalist id={modules}>{me.settings.modules.map((m) => <option key={m} value={m} />)}</datalist></>}</Field>
       </div>
-      <Field label="Resolution" hint="The customer will be able to see this.">{(p) => <textarea {...p} className="input" rows={3} value={v.resolution} onChange={on('resolution')} />}</Field>
+      <Field label="Resolution" hint={isFinished(t.status) ? 'The customer sees this. A change is sent to them.' : 'The customer will be able to see this.'} error={e.resolution}>{(p) => <textarea {...p} className="input" rows={3} value={v.resolution} onChange={on('resolution')} />}</Field>
+      {t.attachments.length > 0 && <div><h3 className="mb-2 text-sm font-medium text-muted">Attachments ({t.attachments.length})</h3><FileList files={t.attachments} ticketId={t.id} showSource /></div>}
     </FormDialog>
   );
 }

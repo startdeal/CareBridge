@@ -117,6 +117,25 @@ model RolePermission {
   @@id([roleId, permission])
 }
 
+/// What the app declares in shared/src/permissions.ts, copied here when the server starts. The code decides what a
+/// permission does; this remembers which ones are new and which have gone. Rows are never deleted, and
+/// RolePermission keeps what roles hold even when a permission is retired.
+model Permission {
+  key         String    @id
+  module      String
+  feature     String
+  action      String
+  label       String
+  description String
+  adminOnly   Boolean   @default(false)
+  addedAt     DateTime  @default(now())
+  /// Null while it is new: no Admin has marked it as seen yet.
+  reviewedAt  DateTime?
+  /// Set when the app no longer declares it.
+  retiredAt   DateTime?
+  updatedAt   DateTime  @updatedAt
+}
+
 model User {
   id                 String    @id @default(uuid())
   name               String
@@ -980,10 +999,18 @@ enum LeaveType {
   OTHER
 }
 
+/// The half of the day that is off.
+enum LeaveHalf {
+  FIRST
+  SECOND
+}
+
 enum LeaveStatus {
   PENDING
   APPROVED
   REJECTED
+  /// Leave only: taken back by the employee before it was decided. Kept as history.
+  WITHDRAWN
 }
 
 /// One working day of a Sales Executive. Punch times are the server's clock, never the device's.
@@ -1080,6 +1107,10 @@ model LeaveRequest {
   type            LeaveType
   startDate       DateTime    @db.Date
   endDate         DateTime    @db.Date
+  /// Set for half a day off (startDate = endDate, by a check); null for whole days.
+  half            LeaveHalf?
+  /// Days of leave: the request's days without Sundays (requests decided before that rule keep the count they had).
+  /// A half day counts as 0.5 wherever it is shown.
   days            Int
   reason          String
   status          LeaveStatus @default(PENDING)

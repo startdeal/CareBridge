@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { ArrowDown, ArrowUp, ChartNoAxesColumn, CheckCircle2, CircleAlert, Goal, Phone, Plus, Target, UserPlus } from 'lucide-react';
+import { ChartNoAxesColumn, CheckCircle2, CircleAlert, Goal, Phone, Plus, Target, UserPlus } from 'lucide-react';
 import { LEAD_KIND_LABEL, LEAD_KINDS, LEAD_SOURCE_LABEL, LEAD_SOURCES, LEAD_STAGE_LABEL, LEAD_STAGES, OPEN_LEAD_STAGES, type LeadKind, type LeadSource, type LeadStage } from '@sscc/shared';
 import { api, useAction, useGet, withQuery, type Lead, type LeadRow, type Page, type Person } from '../api.ts';
 import { monthBounds, monthLabel, useFilters } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
-import { Ago, Avatar, Button, CurrencySelect, cx, Dialog, Empty, Field, fmtDate, FormDialog, LeadBadge, Load, money, PageHeader, Pager, RowLink, SearchBox, toast, useConfirm, Views } from '../ui.tsx';
+import { Ago, Avatar, Button, CurrencySelect, cx, Dialog, Empty, Field, fmtDate, FormDialog, LeadBadge, Load, money, PageHeader, Pager, RowLink, SearchBox, SortTh, toast, useConfirm, useLastPage, Views } from '../ui.tsx';
 import { LeadBoard, type BoardData } from './LeadBoard.tsx';
 
 /** "2026-12-20T10:30" for a datetime-local input, in the viewer's time zone. */
@@ -42,7 +42,7 @@ export function Leads() {
   const setQ = useCallback((v: string) => f.set({ q: v }), [f.set]);
   // Admins: select leads on the list and give them to one sales person. Converted leads keep their owner, so they
   // cannot be selected. Only leads on screen stay selected: a new page, sort or filter starts again.
-  const bulk = me.isAdmin && !board && !!owners;
+  const bulk = me.permissions.includes('leads.bulk_assign') && !board && !!owners;
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [assigning, setAssigning] = useState(false);
   const listKey = JSON.stringify([filters, f.get('page'), sort, dir, board]);
@@ -52,9 +52,8 @@ export function Leads() {
   const filtered = !!(f.get('q') || stage || f.get('source') || f.get('owner') || f.get('followUp') || f.get('kind') || closed.from);
   const clear = () => f.set({ q: '', stage: '', source: '', owner: '', followUp: '', kind: '', closed: '' });
   const listUrl = (s: LeadStage) => withQuery('/leads', { stage: s, q: f.get('q'), source: f.get('source'), kind: f.get('kind'), owner: f.get('owner'), followUp: f.get('followUp'), closed: f.get('closed') });
-  const Th = ({ k, children, className }: { k: string; children: string; className?: string }) => (
-    <th className={cx('th', className)} aria-sort={sort === k ? (dir === 'asc' ? 'ascending' : 'descending') : undefined}><button className="inline-flex items-center gap-1 hover:text-ink" onClick={() => f.set({ sort: k, dir: sort === k && dir === 'asc' ? 'desc' : 'asc' })}>{children}{sort === k && (dir === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />)}</button></th>
-  );
+  useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
+  const by = { sort, dir, onSort: (sort: string, dir: string) => f.set({ sort, dir }) };
   return (
     <>
       <PageHeader title="Leads" sub={all ? 'Every lead, across the sales team' : 'Your leads'} actions={<>
@@ -70,7 +69,7 @@ export function Leads() {
           <select aria-label="Source" className="input lg:!w-36" value={f.get('source')} onChange={(e) => f.set({ source: e.target.value })}><option value="">Any source</option>{LEAD_SOURCES.map((s) => <option key={s} value={s}>{LEAD_SOURCE_LABEL[s]}</option>)}</select>
           <select aria-label="Type" className="input lg:!w-40" value={f.get('kind')} onChange={(e) => f.set({ kind: e.target.value })}><option value="">Any type</option>{LEAD_KINDS.map((k) => <option key={k} value={k}>{LEAD_KIND_LABEL[k]}</option>)}</select>
           {owners && <select aria-label="Sales person" className="input lg:!w-40" value={f.get('owner')} onChange={(e) => f.set({ owner: e.target.value })}><option value="">Anyone</option><option value="me">Me</option><option value="none">Unassigned</option>{owners.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select>}
-          {!board && <select aria-label="Sort" className="input lg:!w-44 xl:hidden" value={`${sort}:${dir}`} onChange={(e) => { const [k, d] = e.target.value.split(':'); f.set({ sort: k!, dir: d! }); }}>{([['createdAt:desc', 'Newest first'], ['createdAt:asc', 'Oldest first'], ['nextFollowUpAt:asc', 'Next follow-up first'], ['businessName:asc', 'Business name A–Z'], ['stage:asc', 'By stage']] as const).map(([v, label]) => <option key={v} value={v}>{label}</option>)}{!['createdAt:desc', 'createdAt:asc', 'nextFollowUpAt:asc', 'businessName:asc', 'stage:asc'].includes(`${sort}:${dir}`) && <option value={`${sort}:${dir}`}>Sorted by the table</option>}</select>}
+          {!board && <select aria-label="Sort" className="input lg:!w-44 2xl:hidden" value={`${sort}:${dir}`} onChange={(e) => { const [k, d] = e.target.value.split(':'); f.set({ sort: k!, dir: d! }); }}>{([['createdAt:desc', 'Newest first'], ['createdAt:asc', 'Oldest first'], ['nextFollowUpAt:asc', 'Next follow-up first'], ['businessName:asc', 'Business name A–Z'], ['stage:asc', 'By stage']] as const).map(([v, label]) => <option key={v} value={v}>{label}</option>)}{!['createdAt:desc', 'createdAt:asc', 'nextFollowUpAt:asc', 'businessName:asc', 'stage:asc'].includes(`${sort}:${dir}`) && <option value={`${sort}:${dir}`}>Sorted by the table</option>}</select>}
         </div>
         {closed.from && <p className="mb-3 text-sm text-muted">Only leads converted or lost in {monthLabel(f.get('closed'))}. <button className="link" onClick={() => f.set({ closed: '' })}>Show any month</button></p>}
         {board ? <Load q={b} rows={10}>{(d) => <LeadBoard d={d} dim={b.isPlaceholderData} listUrl={listUrl} />}</Load> : <Load q={q} rows={10}>{(d) => !d.items.length ? (
@@ -85,19 +84,19 @@ export function Leads() {
             </div>
           )}
           <div className={cx('ledger', q.isPlaceholderData && 'opacity-60')}>
-            <table className="hidden w-full xl:table">
-              <thead><tr>{bulk && <th className="th w-10"><input type="checkbox" className="size-4" aria-label="Select all leads on this page" disabled={!d.items.some(pickable)} checked={d.items.some(pickable) && d.items.filter(pickable).every((l) => picked.has(l.id))} onChange={(e) => toggle(d.items.filter(pickable).map((l) => l.id), e.target.checked)} /></th>}<Th k="businessName">Lead</Th><th className="th">Contact</th><Th k="stage">Stage</Th><th className="th">Interested in</th><th className="th">Sales person</th><Th k="nextFollowUpAt">Next follow-up</Th><th className="th">Source</th><Th k="createdAt">Added</Th></tr></thead>
+            {/* Set widths, so long names are cut short instead of pushing the table past the screen. */}
+            <table className="hidden w-full table-fixed xl:table">
+              <thead><tr>{bulk && <th className="th w-10"><input type="checkbox" className="size-4" aria-label="Select all leads on this page" disabled={!d.items.some(pickable)} checked={d.items.some(pickable) && d.items.filter(pickable).every((l) => picked.has(l.id))} onChange={(e) => toggle(d.items.filter(pickable).map((l) => l.id), e.target.checked)} /></th>}<SortTh k="businessName" {...by}>Lead</SortTh><th className="th">Contact</th><SortTh k="stage" className="w-36" {...by}>Stage</SortTh><th className="th hidden min-[1366px]:table-cell">Interested in</th><th className="th w-40">Sales person</th><SortTh k="nextFollowUpAt" className="w-54" {...by}>Next follow-up</SortTh><SortTh k="createdAt" className="hidden w-28 2xl:table-cell" {...by}>Added</SortTh></tr></thead>
               <tbody>{d.items.map((l) => (
                 <RowLink key={l.id} to={`/leads/${l.number}`}>
                   {bulk && <td className="td w-10">{pickable(l) ? <input type="checkbox" className="size-4" aria-label={`Select ${l.number}`} checked={picked.has(l.id)} onChange={(e) => toggle([l.id], e.target.checked)} /> : <span className="sr-only">Converted leads keep their sales person</span>}</td>}
-                  <td className="td max-w-64"><Link to={`/leads/${l.number}`} className="block truncate font-medium">{l.businessName}</Link><span className="num block truncate text-sm text-muted">{l.number}{l.businessType && ` · ${l.businessType}`}</span></td>
-                  <td className="td max-w-56"><span className="block truncate">{l.contactName}</span><span className="block truncate text-sm text-muted">{l.email || l.phone}</span></td>
+                  <td className="td"><Link to={`/leads/${l.number}`} className="block truncate font-medium">{l.businessName}</Link><span className="num block truncate text-sm text-muted">{l.number}{l.businessType && ` · ${l.businessType}`}</span></td>
+                  <td className="td"><span className="block truncate">{l.contactName}</span><span className="block truncate text-sm text-muted">{l.email || l.phone}</span></td>
                   <td className="td"><LeadBadge s={l.stage} /></td>
-                  <td className="td max-w-48"><span className="block truncate">{l.interestedIn || <span className="text-faint">–</span>}</span>{l.expectedValue !== null && <span className="num block text-sm text-muted">{money(l.expectedValue, l.currency)}</span>}</td>
-                  <td className="td whitespace-nowrap">{l.owner ? <span className="flex items-center gap-2"><Avatar name={l.owner.name} size={22} />{l.owner.name}</span> : <span className="text-faint">Unassigned</span>}</td>
+                  <td className="td hidden min-[1366px]:table-cell"><span className="block truncate">{l.interestedIn || <span className="text-faint">–</span>}</span>{l.expectedValue !== null && <span className="num block text-sm text-muted">{money(l.expectedValue, l.currency)}</span>}</td>
+                  <td className="td whitespace-nowrap">{l.owner ? <span className="flex items-center gap-2"><Avatar name={l.owner.name} size={22} /><span className="truncate" title={l.owner.name}>{l.owner.name}</span></span> : <span className="text-faint">Unassigned</span>}</td>
                   <td className="td num"><FollowUp at={l.nextFollowUpAt} closed={l.stage === 'LOST'} />{l.lastContactedAt && <span className="block text-sm whitespace-nowrap text-muted">Last contact <Ago d={l.lastContactedAt} /></span>}</td>
-                  <td className="td text-muted">{LEAD_SOURCE_LABEL[l.source]}</td>
-                  <td className="td num whitespace-nowrap text-muted">{fmtDate(l.createdAt)}</td>
+                  <td className="td num hidden text-muted 2xl:table-cell"><span className="block whitespace-nowrap">{fmtDate(l.createdAt)}</span><span className="block truncate text-sm">{LEAD_SOURCE_LABEL[l.source]}</span></td>
                 </RowLink>
               ))}</tbody>
             </table>

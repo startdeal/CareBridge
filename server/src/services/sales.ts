@@ -53,8 +53,10 @@ const revenueRows = (a: Auth, from: Date, to: Date) => prisma.$queryRaw<Owned<Mo
   SELECT o."ownerId", p."currency", (p."amount" - p."refundedAmount") AS "amount", p."paidAt"
   FROM "Payment" p ${soldBy(Prisma.sql`p."customerId"`, Prisma.sql`p."paidAt"`)}
   WHERE p."status" IN ('SUCCESSFUL', 'REFUNDED') AND ${realMoney} AND p."paidAt" >= ${from} AND p."paidAt" < ${to} AND ${within(a, Prisma.sql`o."ownerId"`)}`;
-/** Customers won: one per customer. A further sale to a customer the team already had is not another customer. */
-const customersWon = (from: Date, to: Date) => Prisma.sql`(count(DISTINCT coalesce(l."customerId", l."id")) FILTER (WHERE l."stage" = 'WON' AND l."kind" = 'NEW_BUSINESS' AND l."convertedAt" >= ${from} AND l."convertedAt" < ${to}))::int`;
+/** The lead was linked to a customer who already existed, instead of creating one (recorded when it was converted). */
+export const reusedCustomer = Prisma.sql`EXISTS (SELECT 1 FROM "AuditLog" g WHERE g."entityType" = 'Lead' AND g."entityId" = l."id" AND g."action" = 'lead.convert' AND g."details"->>'reused' = 'true')`;
+/** Customers won: one per customer. A sale to a customer the team already had is not another customer. */
+const customersWon = (from: Date, to: Date) => Prisma.sql`(count(DISTINCT coalesce(l."customerId", l."id")) FILTER (WHERE l."stage" = 'WON' AND l."kind" = 'NEW_BUSINESS' AND NOT ${reusedCustomer} AND l."convertedAt" >= ${from} AND l."convertedAt" < ${to}))::int`;
 const targetsFor = (a: Auth, months: string[]) => prisma.salesTarget.findMany({ where: { month: { in: months }, ...(!seesTeam(a) && { userId: a.userId }) } });
 const targetOf = (t: { currency: string; revenue: Prisma.Decimal; conversions: number | null }) => ({ currency: t.currency, revenue: t.revenue.toFixed(2), conversions: t.conversions });
 const targetMoney = (rows: { currency: string; revenue: Prisma.Decimal }[]) => money(rows.map((t) => ({ currency: t.currency, amount: t.revenue })));

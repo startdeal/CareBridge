@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Building2, Plus, RotateCw, Send } from 'lucide-react';
 import { api, useAction, useGet, withQuery, type Page } from '../api.ts';
 import { useFilters } from '../filters.ts';
-import { ActiveBadge, Ago, Button, Empty, Field, fmtTime, FormDialog, Load, Pager, toast, useConfirm, Views } from '../ui.tsx';
+import { ActiveBadge, Ago, Button, Empty, Field, fmtTime, FormDialog, Load, Pager, toast, useConfirm, useLastPage, Views } from '../ui.tsx';
 import { SecretsDialog, type Secrets } from './Settings.tsx';
 
 interface Credential { id: string; keyId: string; expiresAt: string | null; revokedAt: string | null; lastUsedAt: string | null; createdAt: string }
@@ -154,6 +154,7 @@ export function WebhookMonitor() {
   const status = f.get('status') === 'all' ? '' : 'FAILED';
   const q = useGet<Monitor>('/webhook-monitor', { poll: 10_000 });
   const events = useGet<Page<Event>>(withQuery('/webhook-monitor/events', { status, page: f.get('page') || 1, pageSize: 25 }), { poll: 10_000, keep: true });
+  useLastPage(events.data, (p) => f.set({ page: String(p) }, true));
   const retry = useAction((id: string) => api.post(`/webhook-monitor/events/${id}/retry`), { done: 'Queued again' });
   const retryAll = useAction(() => api.post('/webhook-monitor/events/retry-failed'), { done: 'Queued again' });
   return (
@@ -207,6 +208,7 @@ function Updates({ failed, pending }: { failed?: number; pending?: number }) {
   const f = useFilters();
   const status = f.get('updates') === 'all' ? '' : 'FAILED';
   const list = useGet<Page<Delivery>>(withQuery('/webhook-monitor/deliveries', { status, page: f.get('updatesPage') || 1, pageSize: 25 }), { poll: 10_000, keep: true });
+  useLastPage(list.data, (p) => f.set({ updatesPage: String(p) }, true));
   const retry = useAction((id: string) => api.post(`/webhook-monitor/deliveries/${id}/retry`), { done: 'Queued again' });
   const retryAll = useAction(() => api.post('/webhook-monitor/deliveries/retry-failed'), { done: 'Queued again' });
   return (

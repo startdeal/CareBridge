@@ -7,6 +7,7 @@
 // to pay. A fee never changes the ticket's status, and paying it does not complete the ticket.
 import { REQUEST_MODULE } from '@sscc/shared';
 import { AppError, conflict } from '../lib/errors.ts';
+import { assertWholeAmount } from '../lib/money.ts';
 import type { Tx } from '../lib/prisma.ts';
 import { queuePaymentForInstallation, queueTicketFee } from '../webhooks/outbound.ts';
 import type { Actor } from './context.ts';
@@ -26,6 +27,7 @@ export async function applyFee(tx: Tx, actor: Actor, ticketId: string, supportFe
   if (t.module === REQUEST_MODULE) throw new AppError(422, 'FEE_NOT_PAYABLE_HERE', 'Fees can be applied to support tickets only. For an update request, send a proposal.');
   const fee = await tx.supportFee.findUnique({ where: { id: supportFeeId } });
   if (!fee || !fee.isActive) throw new AppError(404, 'NOT_FOUND', 'This fee is not in the list of active fees.');
+  assertWholeAmount(fee.amount, fee.currency, 'supportFeeId');
   const open = await tx.ticketFee.findFirst({ where: { ticketId, supportFeeId, status: 'OPEN', payments: { none: { status: { in: ['SUCCESSFUL', 'REFUNDED'] } } } }, select: { number: true } });
   if (open) throw conflict(`${fee.name} is already waiting to be paid on this ticket (${open.number}).`, 'FEE_ALREADY_APPLIED');
   const f = await tx.ticketFee.create({

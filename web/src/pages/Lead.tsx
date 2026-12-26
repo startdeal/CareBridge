@@ -4,7 +4,7 @@ import { CalendarClock, Check, CircleX, Handshake, Mail, MessageSquare, Notebook
 import { LEAD_INTERACTION_LABEL, LEAD_INTERACTIONS, LEAD_KIND_LABEL, LEAD_SOURCE_LABEL, LEAD_STAGE_LABEL, LOST_REASONS, OPEN_LEAD_STAGES, type LeadInteraction, type LeadStage } from '@sscc/shared';
 import { api, useAction, useGet, type Lead, type LeadMatches, type LeadRow, type Person } from '../api.ts';
 import { useCan } from '../session.tsx';
-import { Ago, Button, cx, Dialog, Empty, Field, fmtDate, FormDialog, LeadBadge, Load, money, PageHeader, toast } from '../ui.tsx';
+import { Ago, Button, cx, Dialog, Empty, Field, fmtDate, FormDialog, LeadBadge, Load, localTimes, money, PageHeader, toast } from '../ui.tsx';
 import { FollowUp, fromLocalInput, LeadForm, toLocalInput } from './Leads.tsx';
 
 export function LeadPage() {
@@ -147,7 +147,7 @@ function History({ l }: { l: Lead }) {
           <li key={h.id} className="flex gap-3 border-b border-line py-3">
             <span className="mt-0.5 grid size-7 shrink-0 place-items-center rounded-full bg-sunken text-muted">{Icon ? <Icon size={14} aria-hidden /> : h.type === 'CONVERTED' ? <UserRoundCheck size={14} aria-hidden /> : h.type === 'FOLLOW_UP_DONE' ? <Check size={14} aria-hidden /> : h.type === 'FOLLOW_UP' ? <CalendarClock size={14} aria-hidden /> : <Handshake size={14} aria-hidden />}</span>
             <span className="min-w-0">
-              <span className="block"><span className="font-medium">{h.summary}</span> <span className="text-sm text-muted">· {h.actorName} · <Ago d={h.createdAt} /></span></span>
+              <span className="block"><span className="font-medium">{localTimes(h.summary)}</span> <span className="text-sm text-muted">· {h.actorName} · <Ago d={h.createdAt} /></span></span>
               {h.body && <span className="block break-words whitespace-pre-wrap text-muted">{h.body}</span>}
             </span>
           </li>
@@ -188,16 +188,16 @@ function LastFollowUp({ l }: { l: Lead }) {
 
 function OwnerCard({ l }: { l: Lead }) {
   const can = useCan();
-  const owners = useGet<Person[]>(can('leads.assign') ? '/leads/owners' : null).data;
+  const owners = useGet<Person[]>(can('leads.assign') && can('leads.edit') ? '/leads/owners' : null).data;
   const assign = useAction((ownerId: string) => api.patch(`/leads/${l.number}`, { ownerId: ownerId || null }), { done: 'Sales person updated' });
   return (
     <section>
       <Heading>Sales person</Heading>
-      {owners ? (
+      {owners && !l.customer && !l.convertedAt ? (
         <select aria-label="Sales person" className="input" value={l.owner?.id ?? ''} disabled={assign.isPending} onChange={(e) => assign.mutate(e.target.value)}>
           <option value="">Unassigned</option>{[...owners, ...(l.owner && !owners.some((o) => o.id === l.owner!.id) ? [l.owner] : [])].map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
         </select>
-      ) : <p className="border-y border-line py-3">{l.owner?.name ?? <span className="text-muted">Unassigned</span>}</p>}
+      ) : <p className="border-y border-line py-3">{l.owner?.name ?? <span className="text-muted">Unassigned</span>}{owners && <span className="block text-sm text-muted">Converted leads stay with the sales person who converted them.</span>}</p>}
     </section>
   );
 }

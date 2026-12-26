@@ -4,7 +4,7 @@ import { PRIORITIES, PRIORITY_HELP, PRIORITY_LABEL, SLA_LIMITS, type AppSettings
 import { api, useAction, useGet, type PaymentSettings, type SupportFee } from '../api.ts';
 import { useFilters } from '../filters.ts';
 import { useMe } from '../session.tsx';
-import { ActiveBadge, Button, CurrencySelect, Dialog, Empty, Field, fmtDate, FormDialog, Load, money, PageHeader, Tag, toast, Views } from '../ui.tsx';
+import { ActiveBadge, Button, CurrencySelect, Dialog, Empty, Field, fmtDate, FormDialog, Load, money, PageHeader, Tag, toast, useConfirm, Views } from '../ui.tsx';
 import { Companies, WebhookMonitor } from './Companies.tsx';
 
 const TABS = [
@@ -192,9 +192,12 @@ function FeeForm({ fee, onClose }: { fee?: SupportFee; onClose: () => void }) {
 export type Secrets = { title: string; items: [string, string][] };
 
 export function SecretsDialog({ s, onClose }: { s: Secrets; onClose: () => void }) {
+  const confirm = useConfirm();
   const copy = (v: string) => void navigator.clipboard.writeText(v).then(() => toast.success('Copied'), () => toast.error('Could not copy. Select the text instead.'));
+  // They are shown only once, so a stray Escape must not lose them.
+  const leave = async () => { if (await confirm({ title: 'Have you saved these?', body: 'They cannot be shown again. If they are lost, a new key has to be made.', confirm: 'I have saved them' })) onClose(); };
   return (
-    <Dialog title={s.title} onClose={onClose} wide footer={<footer className="flex justify-end border-t border-line px-6 py-4"><Button kind="primary" onClick={onClose}>I have saved these</Button></footer>}>
+    <Dialog title={s.title} onClose={() => void leave()} wide footer={<footer className="flex justify-end border-t border-line px-6 py-4"><Button kind="primary" onClick={onClose}>I have saved these</Button></footer>}>
       <div className="space-y-5 p-6">
         <p className="note px-3 py-2.5">Copy these now. For your security they will not be shown again.</p>
         {s.items.map(([k, v]) => <div key={k}><p className="mb-1 text-sm font-medium">{k}</p><div className="flex gap-2"><code className="input flex !h-auto min-h-9 items-center text-sm break-all">{v}</code><Button icon={Copy} aria-label={`Copy ${k}`} onClick={() => copy(v)} /></div></div>)}

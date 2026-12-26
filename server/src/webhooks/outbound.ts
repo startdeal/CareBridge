@@ -50,6 +50,25 @@ export async function queueForInstallation(tx: Tx, type: OutboundEventType, tick
   }
 }
 
+/**
+ * Sends the corrected resolution of a finished ticket: `ticket.closed` again, with the time it was finished.
+ * SocialSell replaces the resolution it shows; the ticket's status does not change there.
+ */
+export async function queueResolutionForInstallation(tx: Tx, ticketId: string, actor: Actor) {
+  const t = await tx.ticket.findUniqueOrThrow({
+    where: { id: ticketId },
+    select: { id: true, number: true, status: true, resolution: true, sourceTicketId: true, customerId: true, assigneeId: true, resolvedAt: true, closedAt: true, installation: { select: { id: true, outboundUrl: true } } },
+  });
+  if (!t.installation?.outboundUrl) return;
+  const at = new Date();
+  const payload = {
+    ticketId: t.id, ticketNumber: t.number, externalTicketId: t.sourceTicketId, status: externalStatus(t.status, !!t.assigneeId),
+    resolution: { outcome: t.status, summary: t.resolution }, closedAt: t.closedAt ?? t.resolvedAt ?? at, closedBy: who(actor),
+  };
+  const e = await tx.outboundEvent.create({ data: { type: 'ticket.closed', customerId: t.customerId, ticketId: t.id, createdAt: at, payload: JSON.parse(JSON.stringify(payload)) as Prisma.InputJsonValue } });
+  await tx.webhookDelivery.create({ data: { eventId: e.id, installationId: t.installation.id } });
+}
+
 /** Who the proposal is for, in SocialSell's terms, or null when its customer cannot receive anything there. */
 async function proposalTarget(tx: Tx, proposalId: string) {
   const p = await tx.proposal.findUniqueOrThrow({
@@ -62,8 +81,7 @@ async function proposalTarget(tx: Tx, proposalId: string) {
   const installationId = p.customer.installationId;
   // As for tickets, nothing is queued while the installation has no update address.
   if (!installationId || !p.customer.sourceUserId || !p.customer.installation?.outboundUrl) return null;
-  // SocialSell finds the client by the ticket it raised; without one (or with a ticket made in CareBridge), by the
-  // person (requesterId), and then shows it to that person only. Only this installation's own ticket is referenced.
+  // SocialSell shows a proposal only to the client of the ticket it was made for. Only this installation's own ticket is referenced.
   const ticket = p.ticket && p.ticket.installationId === installationId && p.ticket.sourceTicketId
     ? { ticketId: p.ticket.id, ticketNumber: p.ticket.number, externalTicketId: p.ticket.sourceTicketId } : {};
   return { p, installationId, ref: { proposalId: p.id, ...ticket, requesterId: p.customer.sourceUserId } };
@@ -79,8 +97,9 @@ async function queueProposalEvent(tx: Tx, t: NonNullable<Awaited<ReturnType<type
  * (SocialSell docs/carebridge-proposals.md): `proposal.sent` when it is sent (again); `proposal.withdrawn` when a
  * sent proposal is moved back to draft or cancelled before the customer decided; `proposal.status.updated` for every
  * later change staff make (a decision they record, in progress, delivered, cancelled). The customer's own decision is
- * not echoed: SocialSell made it. Linked to a ticket or not. Internal notes are never included. Customers added in
+ * not echoed: SocialSell made it. Internal notes are never included. Customers added in
  * CareBridge itself have no installation, so nothing is sent for them. Returns whether anything was queued.
+ * Sending needs one of the customer's SocialSell tickets: SocialSell ignores a proposal without one.
  */
 export async function queueProposalForInstallation(tx: Tx, type: OutboundEventType, proposalId: string, previousStatus: ProposalStatus | undefined, actor?: Actor) {
   if (type !== 'proposal.sent' && type !== 'proposal.status_changed') return false;
@@ -89,6 +108,7 @@ export async function queueProposalForInstallation(tx: Tx, type: OutboundEventTy
   const { p, ref } = t;
   const at = new Date();
   if (type === 'proposal.sent') {
+    if (!('externalTicketId' in ref)) throw new AppError(422, 'PROPOSAL_NEEDS_TICKET', "Choose one of this customer's SocialSell tickets as the related ticket before sending. SocialSell shows a proposal only with the ticket it is for.");
     // SocialSell requires a price and a description; setProposalStatus refuses to send one without them.
     if (p.estimatedPrice == null || !p.description.trim()) throw new AppError(422, 'PROPOSAL_INCOMPLETE', 'Add an estimated price and a description before sending this proposal to the customer in SocialSell.');
     await queueProposalEvent(tx, t, 'proposal.sent', {
@@ -107,10 +127,23 @@ export async function queueProposalForInstallation(tx: Tx, type: OutboundEventTy
   return true;
 }
 
-/** Tells SocialSell a proposal was deleted (archived) in CareBridge, so it stops showing it. */
+/** Takes an offer back in SocialSell. It has no effect there once the customer has decided. */
+export async function queueProposalWithdrawn(tx: Tx, proposalId: string, actor: Actor) {
+  const t = await proposalTarget(tx, proposalId);
+  if (!t || !t.p.sentAt) return false;
+  const at = new Date();
+  await queueProposalEvent(tx, t, 'proposal.withdrawn', { ...t.ref, withdrawnAt: at, withdrawnBy: who(actor) }, at);
+  return true;
+}
+
+/**
+ * Tells SocialSell a proposal was deleted (archived) in CareBridge. It is withdrawn first: SocialSell acts on that, so
+ * the customer can no longer accept it. A draft that was sent before has been withdrawn already.
+ */
 export async function queueProposalDeleted(tx: Tx, proposalId: string, actor: Actor) {
   const t = await proposalTarget(tx, proposalId);
   if (!t || !t.p.sentAt) return false;
+  if (t.p.status !== 'DRAFT') await queueProposalWithdrawn(tx, proposalId, actor);
   const at = new Date();
   await queueProposalEvent(tx, t, 'proposal.deleted', { ...t.ref, deletedAt: at, deletedBy: who(actor) }, at);
   return true;

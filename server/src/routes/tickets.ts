@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { OPEN_STATUSES, PRIORITIES, PROPOSAL_TICKET_STATUSES, REQUEST_MODULE, seesTeamTickets, TICKET_CATEGORIES, TICKET_STATUSES } from '@sscc/shared';
 import { badRequest, forbidden, notFound } from '../lib/errors.ts';
+import { assertWholeAmount } from '../lib/money.ts';
 import { currencyField, csvEnum, dateFilter, dateRange, idField, pageFields, paged, paging, param, parse, required, text } from '../lib/http.ts';
 import { isUniqueViolation, Prisma, prisma, transaction } from '../lib/prisma.ts';
 import { receiveFiles, sendFile, withFiles, discardFiles } from '../lib/uploads.ts';
@@ -205,6 +206,7 @@ ticketsRouter.put('/:ref/estimate', requirePermission('tickets.edit', 'services.
     note: text(1000).default(''),
   }), req.body);
   const currency = body.currency ?? (await getSettings()).currency;
+  assertWholeAmount(body.amount, currency, 'amount');
   const changed = await transaction((tx) => tickets.setEstimate(tx, actorOf(req.auth), id, { amount: body.amount, currency, note: body.note }));
   res.json({ ok: true, changed });
 });

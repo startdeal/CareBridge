@@ -3,18 +3,18 @@
 // from tickets and leads. The server checks who may do what; this page only shows what it allows.
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
-import { CalendarCheck, CalendarPlus, CircleCheckBig, Clock, ExternalLink, Hourglass, ImageOff, LogIn, LogOut, MapPin, MapPinOff, Pencil, RefreshCw, TimerOff, UserX, type LucideIcon } from 'lucide-react';
+import { CalendarCheck, CalendarPlus, CircleCheckBig, Clock, ExternalLink, Hourglass, ImageOff, LogIn, LogOut, MapPin, MapPinOff, Pencil, RefreshCw, TimerOff, Undo2, UserX, type LucideIcon } from 'lucide-react';
 import {
-  ATTENDANCE_LIMITS, ATTENDANCE_ROLE_LABEL, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_STATE_LABEL, ATTENDANCE_TIMINGS, ATTENDANCE_TIMING_LABEL, LEAVE_STATUSES, LEAVE_STATUS_LABEL, LEAVE_TYPES, LEAVE_TYPE_LABEL, LOCATION_ERROR_LABEL,
-  type AttendanceState, type AttendanceTiming, type LeaveType, type LocationError,
+  ATTENDANCE_LIMITS, ATTENDANCE_ROLE_LABEL, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_STATE_LABEL, ATTENDANCE_TIMINGS, ATTENDANCE_TIMING_LABEL, isSunday, LEAVE_HALF_LABEL, LEAVE_HALVES, leaveDays, leaveLength, LEAVE_STATUSES, LEAVE_STATUS_LABEL, LEAVE_TYPES, LEAVE_TYPE_LABEL, PAST_LEAVE, pastLeave, LOCATION_ERROR_LABEL, SUNDAY_HOLIDAY,
+  type AttendanceState, type AttendanceTiming, type LeaveHalf, type LeaveType, type LocationError,
 } from '@sscc/shared';
 import { api, ApiError, queryClient, useAction, useGet, withQuery, type AttendanceRecord, type AttendanceRow, type AttendanceSummary as Summary, type EarlyCheckout, type Employee, type LeaveRequest, type LocationCheck, type MyDay, type Page, type Person, type Punch } from '../api.ts';
-import { isoDay, timeZone, useFilters } from '../filters.ts';
+import { isoDay, timeZone, useFilters, validDay } from '../filters.ts';
 import { keepsAttendance } from '../Layout.tsx';
 import { useLive } from '../live.ts';
 import { aboutDistance, mapLink, useMapConfig } from '../map.tsx';
 import { useMe } from '../session.tsx';
-import { AttendanceBadge, Button, cx, Dialog, Empty, Field, fmtDay, fmtTime, FormDialog, LeaveBadge, Load, PageHeader, Pager, TimingBadge, toast, Views } from '../ui.tsx';
+import { AttendanceBadge, Button, cx, DateFilter, Dialog, Empty, Field, fmtDay, fmtTime, FormDialog, LeaveBadge, Load, PageHeader, Pager, TimingBadge, toast, useConfirm, useLastPage, Views } from '../ui.tsx';
 import { OfficeLocation } from './AttendanceOffice.tsx';
 import { AttendanceSettings, timeLabel } from './AttendanceRules.tsx';
 import { Cards, Heading } from './Dashboard.tsx';
@@ -68,8 +68,9 @@ export function TodayCard({ compact }: { compact?: boolean }) {
               <p className="text-sm text-muted">
                 {fmtDay(d.date)}
                 {r ? <> · In {clock(r.punchInAt)}{r.punchOutAt && <> · Out {clock(r.punchOutAt)}</>}{r.date !== d.date && <> (started {fmtDay(r.date)})</>}</>
-                  : d.leave ? <> · {LEAVE_TYPE_LABEL[d.leave.type]} approved{d.leave.startDate !== d.leave.endDate && ` (${daySpan(d.leave.startDate, d.leave.endDate)})`}</> : ' · Not punched in yet'}
+                  : d.leave && !d.leave.half ? <> · {LEAVE_TYPE_LABEL[d.leave.type]} approved{d.leave.startDate !== d.leave.endDate && ` (${daySpan(d.leave.startDate, d.leave.endDate)})`}</> : d.state === 'weekly_holiday' ? ' · Sunday, no work expected' : ' · Not punched in yet'}
               </p>
+              {d.leave?.half && <p className="text-sm text-muted"><CalendarCheck size={14} className="mr-1 inline align-[-2px]" />{LEAVE_TYPE_LABEL[d.leave.type]} approved · {LEAVE_HALF_LABEL[d.leave.half]} off</p>}
               {r && r.verification === 'location_missing' && <p className="text-sm text-wait"><MapPinOff size={14} className="mr-1 inline align-[-2px]" />Recorded without a location</p>}
               {d.geofence && (d.canPunchIn || c) && <p className="text-sm text-muted"><MapPin size={14} className="mr-1 inline align-[-2px]" />Punch within {d.geofence.radius.toLocaleString()} m of the office, with location turned on</p>}
               {(d.canPunchIn || c) && <p className="text-sm text-muted"><Clock size={14} className="mr-1 inline align-[-2px]" />Working hours {timeLabel(d.hours.start)} – {timeLabel(d.hours.end)}{c && !d.canPunchOut && <> · Punch out from {clock(c.from)}</>}</p>}
@@ -90,7 +91,7 @@ export function TodayCard({ compact }: { compact?: boolean }) {
       }}</Load>
       {punching && <PunchDialog kind={punching} geofence={q.data?.geofence ?? null} onClose={() => setPunching(null)} />}
       {leave && <LeaveForm onClose={() => setLeave(false)} />}
-      {early && q.data?.checkout && <EarlyForm endsAt={q.data.checkout.endsAt} onClose={() => setEarly(false)} />}
+      {early && q.data?.checkout && <EarlyForm endsAt={q.data.checkout.endsAt} half={q.data.leave?.half === 'SECOND'} onClose={() => setEarly(false)} />}
     </section>
   );
 }
@@ -115,7 +116,7 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
   const [photo, setPhoto] = useState<{ blob: Blob; url: string; token: string } | null>(null);
   const [loc, setLoc] = useState<Loc>({ s: 'finding' });
   // With an office area set: whether this reading would be accepted (the server checks the punch again itself).
-  const [check, setCheck] = useState<Extract<LocationCheck, { required: true }> | null>(null);
+  const [check, setCheck] = useState<Extract<LocationCheck, { required: true }> | 'failed' | 'not_needed' | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const verb = kind === 'IN' ? 'Punch In' : 'Punch Out';
@@ -142,7 +143,7 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
         setLoc({ s: 'ok', latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy, at: p.timestamp || Date.now() });
         if (geofence) {
           api.post<LocationCheck>('/attendance/location-check', { latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) })
-            .then((c) => setCheck(c.required ? c : null), () => setCheck(null));
+            .then((c) => setCheck(c.required ? c : 'not_needed'), () => setCheck('failed'));
         }
       },
       (e) => setLoc({ s: 'error', error: e.code === e.PERMISSION_DENIED ? 'denied' : e.code === e.TIMEOUT ? 'timeout' : 'unavailable' }),
@@ -170,7 +171,9 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
   };
 
   // Where the office area is set, a punch needs a precise enough reading within it; the buttons wait for that.
-  const blocked = !!geofence && (loc.s === 'error' || (check !== null && (!check.accurate || !check.inside)));
+  // If the check itself fails, trying to punch is still allowed: the server decides either way.
+  const reading = typeof check === 'object' ? check : null;
+  const blocked = !!geofence && (loc.s === 'error' || (reading !== null && (!reading.accurate || !reading.inside)));
   const waiting = loc.s === 'finding' || (!!geofence && loc.s === 'ok' && check === null);
 
   const submit = async () => {
@@ -225,12 +228,17 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
           {loc.s === 'finding' && <p className="text-muted"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Finding your location…</p>}
           {loc.s === 'ok' && !geofence && <p className="text-good"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Location captured (within {Math.round(loc.accuracy).toLocaleString()} m)</p>}
           {loc.s === 'ok' && geofence && !check && <p className="text-muted"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Checking you are at the office…</p>}
-          {check && check.accurate && check.inside && <p className="text-good"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />At the office: {aboutDistance(check.distance)} from it (allowed within {check.radius.toLocaleString()} m)</p>}
-          {check && (!check.accurate || !check.inside) && <>
+          {geofence && check === 'not_needed' && <p className="text-good"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Location captured</p>}
+          {geofence && check === 'failed' && <>
+            <p role="alert" className="min-w-0 flex-1 text-wait"><MapPinOff size={15} className="mr-1.5 inline align-[-3px]" />Could not check whether you are at the office. Check your internet connection, then try again.</p>
+            <Button sm icon={RefreshCw} onClick={locate}>Try again</Button>
+          </>}
+          {reading && reading.accurate && reading.inside && <p className="text-good"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />At the office: {aboutDistance(reading.distance)} from it (allowed within {reading.radius.toLocaleString()} m)</p>}
+          {reading && (!reading.accurate || !reading.inside) && <>
             <p className="min-w-0 flex-1 text-urgent-text"><MapPinOff size={15} className="mr-1.5 inline align-[-3px]" />
-              {!check.accurate
-                ? `Your location is only precise to ${aboutDistance(loc.s === 'ok' ? loc.accuracy : 0)}; within ${check.maxAccuracy} m is needed to check you are at the office. Turn on precise location, or move near a window or outdoors, then try again.`
-                : `You are ${aboutDistance(check.distance)} from the office. Attendance can be marked only within ${check.radius.toLocaleString()} m of it.`}
+              {!reading.accurate
+                ? `Your location is only precise to ${aboutDistance(loc.s === 'ok' ? loc.accuracy : 0)}; within ${reading.maxAccuracy} m is needed to check you are at the office. Turn on precise location, or move near a window or outdoors, then try again.`
+                : `You are ${aboutDistance(reading.distance)} from the office. Attendance can be marked only within ${reading.radius.toLocaleString()} m of it.`}
             </p>
             <Button sm icon={RefreshCw} onClick={locate}>Try again</Button>
           </>}
@@ -255,40 +263,49 @@ const reloadOnConflict = (e: unknown): never => { if (e instanceof ApiError && e
 
 /** A new request, or (with `r`) a change to one that Admin has not decided yet. */
 function LeaveForm({ r, onClose }: { r?: LeaveRequest; onClose: () => void }) {
-  const today = isoDay(new Date());
-  const [v, set] = useState({ type: (r?.type ?? '') as LeaveType | '', startDate: r?.startDate ?? today, endDate: r?.endDate ?? today, multi: !!r && r.startDate !== r.endDate, reason: r?.reason ?? '' });
-  const end = v.multi ? v.endDate : v.startDate;
-  const days = v.startDate && end >= v.startDate ? Math.round((Date.parse(`${end}T00:00:00Z`) - Date.parse(`${v.startDate}T00:00:00Z`)) / 86_400_000) + 1 : 0;
-  const body = { type: v.type, startDate: v.startDate, endDate: end, reason: v.reason, tz: timeZone() };
+  // Today as the server counts it; the card on this page has already loaded it.
+  const today = useGet<MyDay>(withQuery('/attendance/me', { tz: timeZone() })).data?.date ?? isoDay(new Date());
+  const [v, set] = useState({ type: (r?.type ?? '') as LeaveType | '', startDate: r?.startDate ?? today, endDate: r?.endDate ?? today, span: (r?.half ? 'half' : r && r.startDate !== r.endDate ? 'several' : 'one') as 'one' | 'half' | 'several', half: (r?.half ?? 'FIRST') as LeaveHalf, reason: r?.reason ?? '' });
+  const multi = v.span === 'several', end = multi ? v.endDate : v.startDate;
+  const n = v.startDate && end >= v.startDate ? leaveDays(v.startDate, end) : null;
+  // Past dates and Sundays (holidays): said as soon as one is chosen, and a request for nothing else is not sent.
+  const past = v.startDate ? pastLeave(today, { startDate: v.startDate, endDate: end }, r) : null;
+  const holiday = !!n && !n.leave, [tried, setTried] = useState(false);
+  const refused: Record<string, string> | null = past ? { [past]: PAST_LEAVE } : holiday ? { startDate: SUNDAY_HOLIDAY } : null;
+  const sunday = (day: string) => (day && isSunday(day) ? SUNDAY_HOLIDAY : undefined);
+  const body = { type: v.type, startDate: v.startDate, endDate: end, half: v.span === 'half' ? v.half : null, reason: v.reason, tz: timeZone() };
   const save = useAction(() => (r ? api.put(`/leave/${r.id}`, body).catch(reloadOnConflict) : api.post('/leave', body)), { done: r ? 'Leave request updated' : 'Leave request sent', quiet: true, onDone: onClose });
-  const e = save.error?.fields ?? {};
+  const e: Record<string, string> = { ...save.error?.fields, ...(tried && refused) };
   return (
-    <FormDialog title={r ? 'Edit leave request' : 'Request leave'} onClose={onClose} onSubmit={() => save.mutate()} submit={r ? 'Save changes' : 'Send request'} busy={save.isPending}>
+    <FormDialog title={r ? 'Edit leave request' : 'Request leave'} onClose={onClose} onSubmit={() => { if (refused) setTried(true); else save.mutate(); }} submit={r ? 'Save changes' : 'Send request'} busy={save.isPending}>
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <Field label="Leave type" required error={e.type}>{(p) => <select {...p} className="input" value={v.type} onChange={(x) => set({ ...v, type: x.target.value as LeaveType })}><option value="" disabled>Choose…</option>{LEAVE_TYPES.map((t) => <option key={t} value={t}>{LEAVE_TYPE_LABEL[t]}</option>)}</select>}</Field>
-      <div role="group" aria-label="How long" className="flex gap-5">
-        <label className="flex items-center gap-2"><input type="radio" name="span" className="size-4" checked={!v.multi} onChange={() => set({ ...v, multi: false })} />One day</label>
-        <label className="flex items-center gap-2"><input type="radio" name="span" className="size-4" checked={v.multi} onChange={() => set({ ...v, multi: true, endDate: v.endDate < v.startDate ? v.startDate : v.endDate })} />Several days</label>
+      <div role="group" aria-label="How long" className="flex flex-wrap gap-x-5 gap-y-2">
+        <label className="flex items-center gap-2"><input type="radio" name="span" className="size-4" checked={v.span === 'one'} onChange={() => set({ ...v, span: 'one' })} />One day</label>
+        <label className="flex items-center gap-2"><input type="radio" name="span" className="size-4" checked={v.span === 'half'} onChange={() => set({ ...v, span: 'half' })} />Half day</label>
+        <label className="flex items-center gap-2"><input type="radio" name="span" className="size-4" checked={multi} onChange={() => set({ ...v, span: 'several', endDate: v.endDate < v.startDate ? v.startDate : v.endDate })} />Several days</label>
       </div>
       <div className="grid gap-4 sm:grid-cols-2">
-        <Field label={v.multi ? 'First day' : 'Day'} required error={e.startDate}>{(p) => <input {...p} type="date" className="input" value={v.startDate} onChange={(x) => set({ ...v, startDate: x.target.value })} />}</Field>
-        {v.multi && <Field label="Last day" required error={e.endDate}>{(p) => <input {...p} type="date" className="input" min={v.startDate} value={v.endDate} onChange={(x) => set({ ...v, endDate: x.target.value })} />}</Field>}
+        <Field label={multi ? 'First day' : 'Day'} required error={e.startDate} hint={past === 'startDate' ? PAST_LEAVE : sunday(v.startDate)}>{(p) => <input {...p} type="date" className="input" min={today} value={v.startDate} onChange={(x) => set({ ...v, startDate: x.target.value })} />}</Field>
+        {v.span === 'half' && <Field label="Which half" required error={e.half}>{(p) => <select {...p} className="input" value={v.half} onChange={(x) => set({ ...v, half: x.target.value as LeaveHalf })}>{LEAVE_HALVES.map((h) => <option key={h} value={h}>{LEAVE_HALF_LABEL[h]}</option>)}</select>}</Field>}
+        {multi && <Field label="Last day" required error={e.endDate} hint={past === 'endDate' ? PAST_LEAVE : v.endDate === v.startDate ? undefined : sunday(v.endDate)}>{(p) => <input {...p} type="date" className="input" min={v.startDate > today ? v.startDate : today} value={v.endDate} onChange={(x) => set({ ...v, endDate: x.target.value })} />}</Field>}
       </div>
-      {!v.multi && e.endDate && <p className="text-sm text-urgent-text">{e.endDate}</p>}
-      {days > 0 && <p className="text-sm text-muted">{plural(days, 'day')}, counted as calendar days{days > ATTENDANCE_LIMITS.leaveMaxDays && ` (at most ${ATTENDANCE_LIMITS.leaveMaxDays} in one request)`}.</p>}
+      {!multi && e.endDate && <p className="text-sm text-urgent-text">{e.endDate}</p>}
+      {!n || refused ? null : v.span === 'half' ? <p className="text-sm text-muted">{v.half === 'FIRST' ? 'You work the second half: punch in when you arrive.' : 'You work the first half: once approved, you can punch out from the middle of the working hours.'}</p>
+        : <p className="text-sm text-muted">{plural(n.leave, 'day')} of leave{n.sundays > 0 && `. Sunday is a weekly holiday, so ${plural(n.sundays, 'Sunday')} ${n.sundays === 1 ? 'is' : 'are'} not counted`}{n.total > ATTENDANCE_LIMITS.leaveMaxDays && `. One request can cover at most ${ATTENDANCE_LIMITS.leaveMaxDays} calendar days`}.</p>}
       <Field label="Reason" required error={e.reason}>{(p) => <textarea {...p} className="input" rows={3} maxLength={ATTENDANCE_LIMITS.reasonMax} value={v.reason} onChange={(x) => set({ ...v, reason: x.target.value })} />}</Field>
     </FormDialog>
   );
 }
 
 /** Asks Admin to allow punching out before the working hours end. */
-function EarlyForm({ endsAt, onClose }: { endsAt: string; onClose: () => void }) {
+function EarlyForm({ endsAt, half, onClose }: { endsAt: string; half: boolean; onClose: () => void }) {
   const [v, set] = useState(() => { const d = new Date(); return { time: `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`, reason: '' }; });
   const save = useAction(() => api.post('/attendance/early-checkout', { leaveAt: v.time ? new Date(`${isoDay(new Date())}T${v.time}`).toISOString() : '', reason: v.reason }), { done: 'Early checkout request sent', quiet: true, onDone: onClose });
   const e = save.error?.fields ?? {};
   return (
     <FormDialog title="Request early checkout" onClose={onClose} onSubmit={() => save.mutate()} submit="Send request" busy={save.isPending}>
-      <p className="text-sm text-muted">The working hours end at {clock(endsAt)}. Once Admin approves, you can punch out from the time you choose. You can ask once a day.</p>
+      <p className="text-sm text-muted">{half ? 'Your half-day leave starts' : 'The working hours end'} at {clock(endsAt)}. Once Admin approves, you can punch out from the time you choose. You can ask once a day.</p>
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <Field label="Checkout time" required error={e.leaveAt}>{(p) => <input {...p} type="time" className="input num" value={v.time} onChange={(x) => set({ ...v, time: x.target.value })} />}</Field>
       <Field label="Reason" required hint="Admin will see it." error={e.reason}>{(p) => <textarea {...p} className="input" rows={3} maxLength={ATTENDANCE_LIMITS.reasonMax} value={v.reason} onChange={(x) => set({ ...v, reason: x.target.value })} />}</Field>
@@ -344,13 +361,20 @@ function MyLeave() {
   const f = useFilters();
   const page = Number(f.get('page')) || 1;
   const q = useGet<Page<LeaveRequest>>(withQuery('/leave/me', { page }), { keep: true });
+  useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
   const [asking, setAsking] = useState(false);
   const [editing, setEditing] = useState<LeaveRequest | null>(null);
+  const confirm = useConfirm();
+  const withdraw = useAction((id: string) => api.post(`/leave/${id}/withdraw`).catch(reloadOnConflict), { done: 'Leave request withdrawn' });
+  const askWithdraw = async (r: LeaveRequest) => {
+    const body = <>{LEAVE_TYPE_LABEL[r.type]}, {daySpan(r.startDate, r.endDate)}. Admin will no longer be asked to decide it. It stays in your list as Withdrawn and cannot be reopened; you can send a new request.</>;
+    if (await confirm({ title: 'Withdraw this leave request?', body, confirm: 'Withdraw request', danger: true })) withdraw.mutate(r.id);
+  };
   return (
     <>
       <div className="flex justify-end pt-4"><Button icon={CalendarPlus} onClick={() => setAsking(true)}>Request leave</Button></div>
       <Load q={q}>{(d) => !d.items.length ? <Empty icon={CalendarPlus} title="No leave requests yet" /> : (
-        <><LeaveList items={d.items} edit={setEditing} /><Pager page={d.page} pageSize={d.pageSize} total={d.total} onPage={(p) => f.set({ page: String(p) }, true)} /></>
+        <><LeaveList items={d.items} edit={setEditing} withdraw={withdraw.isPending ? undefined : (r) => void askWithdraw(r)} /><Pager page={d.page} pageSize={d.pageSize} total={d.total} onPage={(p) => f.set({ page: String(p) }, true)} /></>
       )}</Load>
       {asking && <LeaveForm onClose={() => setAsking(false)} />}
       {editing && <LeaveForm r={editing} onClose={() => setEditing(null)} />}
@@ -381,7 +405,7 @@ function RecordTable({ rows, onOpen, people }: { rows: AttendanceRow[]; onOpen: 
             <td className="td num whitespace-nowrap">{clock(r?.punchInAt ?? null)}</td>
             <td className="td num whitespace-nowrap">{clock(r?.punchOutAt ?? null)}</td>
             <td className="td num whitespace-nowrap">{worked(r?.workedMinutes ?? null)}</td>
-            <td className="td"><AttendanceBadge s={x.state} />{r?.timing && <span className="block"><TimingBadge t={r.timing} /></span>}{r?.earlyCheckout && <span className="block text-sm whitespace-nowrap"><span className="text-muted">Early checkout:</span> <EarlyBadge r={r} /></span>}{x.leave && <span className="block text-sm text-muted">{LEAVE_TYPE_LABEL[x.leave.type]}</span>}</td>
+            <td className="td"><AttendanceBadge s={x.state} />{r?.timing && <span className="block"><TimingBadge t={r.timing} /></span>}{r?.earlyCheckout && <span className="block text-sm whitespace-nowrap"><span className="text-muted">Early checkout:</span> <EarlyBadge r={r} /></span>}{x.leave && <span className="block text-sm text-muted">{LEAVE_TYPE_LABEL[x.leave.type]}{x.leave.half && ` · ${LEAVE_HALF_LABEL[x.leave.half]} off`}</span>}</td>
             <td className="td hidden md:table-cell">{r ? <Verification r={r} /> : <span className="text-faint">–</span>}</td>
           </tr>
         );
@@ -437,7 +461,7 @@ function RecordDialog({ r, onClose }: { r: AttendanceRecord; onClose: () => void
   );
 }
 
-function LeaveList({ items, decide, edit }: { items: LeaveRequest[]; decide?: (r: LeaveRequest, d: 'APPROVED' | 'REJECTED') => void; edit?: (r: LeaveRequest) => void }) {
+function LeaveList({ items, decide, edit, withdraw }: { items: LeaveRequest[]; decide?: (r: LeaveRequest, d: 'APPROVED' | 'REJECTED') => void; edit?: (r: LeaveRequest) => void; withdraw?: (r: LeaveRequest) => void }) {
   return (
     <ul className="ledger">{items.map((r) => (
       <li key={r.id} className="grid gap-x-6 gap-y-2 border-b border-line py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
@@ -445,15 +469,15 @@ function LeaveList({ items, decide, edit }: { items: LeaveRequest[]; decide?: (r
           <p className="flex flex-wrap items-center gap-x-3 gap-y-1">
             {decide && <><span className="font-medium">{r.user.name}</span><span className="text-sm text-muted">{r.user.role.name}</span></>}
             <span className={cx(!decide && 'font-medium')}>{daySpan(r.startDate, r.endDate)}</span>
-            <span className="text-sm text-muted">{LEAVE_TYPE_LABEL[r.type]} · {plural(r.days, 'day')}</span>
+            <span className="text-sm text-muted">{LEAVE_TYPE_LABEL[r.type]} · {leaveLength(r)}</span>
             <LeaveBadge s={r.status} />
           </p>
           <p className="break-words whitespace-pre-line">{r.reason}</p>
-          <p className="text-sm text-muted">Asked {fmtTime(r.createdAt)}{r.status === 'PENDING' && Date.parse(r.updatedAt) - Date.parse(r.createdAt) > 1000 && <> · Edited {fmtTime(r.updatedAt)}</>}{r.decidedAt && <> · {r.status === 'APPROVED' ? 'Approved' : 'Rejected'} by {r.decidedBy?.name ?? 'a removed user'} {fmtTime(r.decidedAt)}</>}</p>
+          <p className="text-sm text-muted">Asked {fmtTime(r.createdAt)}{r.status === 'PENDING' && Date.parse(r.updatedAt) - Date.parse(r.createdAt) > 1000 && <> · Edited {fmtTime(r.updatedAt)}</>}{r.status === 'WITHDRAWN' && <> · Withdrawn {fmtTime(r.updatedAt)}</>}{r.decidedAt && <> · {r.status === 'APPROVED' ? 'Approved' : 'Rejected'} by {r.decidedBy?.name ?? 'a removed user'} {fmtTime(r.decidedAt)}</>}</p>
           {r.decisionComment && <p className="text-sm break-words"><span className="text-muted">Comment: </span>{r.decisionComment}</p>}
         </div>
         {decide && r.status === 'PENDING' && <div className="flex gap-2 sm:justify-end"><Button sm kind="primary" onClick={() => decide(r, 'APPROVED')}>Approve</Button><Button sm onClick={() => decide(r, 'REJECTED')}>Reject</Button></div>}
-        {edit && r.status === 'PENDING' && <div className="sm:justify-self-end"><Button sm icon={Pencil} onClick={() => edit(r)}>Edit</Button></div>}
+        {edit && r.status === 'PENDING' && <div className="flex gap-2 sm:justify-end"><Button sm icon={Pencil} onClick={() => edit(r)}>Edit</Button><Button sm icon={Undo2} disabled={!withdraw} onClick={() => withdraw?.(r)}>Withdraw</Button></div>}
       </li>
     ))}</ul>
   );
@@ -494,19 +518,20 @@ function WhoFilter() {
 function AdminRecords() {
   const f = useFilters();
   const today = isoDay(new Date());
-  const from = f.get('from') || today, to = f.get('to') || from;
+  const from = validDay(f.get('from')) || today, to = validDay(f.get('to')) || from;
   const status = f.get('status') as AttendanceState | '', timing = f.get('timing') as AttendanceTiming | '';
   // Reloaded when someone punches in or out (live.ts); polled only while live updates are not arriving.
   const q = useGet<Page<AttendanceRow> & { from: string; to: string; counts: Record<AttendanceState, number>; timings: Record<AttendanceTiming, number> }>(
     withQuery('/attendance', { tz: timeZone(), from, to, userId: f.get('user'), role: f.get('role'), status, timing, page: f.get('page') }), { keep: true, poll: useLive() ? undefined : 20_000 });
+  useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
   const [open, setOpen] = useState<AttendanceRecord | null>(null);
   const latest = open && (q.data?.items.find((x) => x.record?.id === open.id)?.record ?? open);
   return (
     <>
       <div className="filters flex flex-wrap items-center gap-2">
         <WhoFilter />
-        <input aria-label="From" type="date" className="input sm:!w-40" value={from} max={today} onChange={(e) => f.set({ from: e.target.value, to: e.target.value > to ? e.target.value : f.get('to') })} />
-        <input aria-label="To" type="date" className="input sm:!w-40" value={to} min={from} onChange={(e) => f.set({ to: e.target.value })} />
+        <DateFilter aria-label="From" className="input sm:!w-40" value={from} max={today} onChange={(d) => f.set({ from: d, to: d > to ? d : f.get('to') })} />
+        <DateFilter aria-label="To" className="input sm:!w-40" value={to} min={from} onChange={(d) => f.set({ to: d })} />
         <select aria-label="Status" className="input sm:!w-44" value={status} onChange={(e) => f.set({ status: e.target.value })}>
           <option value="">Any status</option>{ATTENDANCE_STATES.map((x) => <option key={x} value={x}>{ATTENDANCE_STATE_LABEL[x]}{q.data ? ` (${q.data.counts[x]})` : ''}</option>)}
         </select>
@@ -531,6 +556,7 @@ function AdminLeave() {
   const f = useFilters();
   const status = f.get('status') === 'all' ? '' : (f.get('status') || 'PENDING');
   const q = useGet<Page<LeaveRequest>>(withQuery('/leave', { status, userId: f.get('user'), role: f.get('role'), page: f.get('page') }), { keep: true });
+  useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
   const [deciding, setDeciding] = useState<{ r: LeaveRequest; d: 'APPROVED' | 'REJECTED' } | null>(null);
   return (
     <>
@@ -554,7 +580,7 @@ function Decision({ r, d, onClose }: { r: LeaveRequest; d: 'APPROVED' | 'REJECTE
   const e = save.error?.fields ?? {};
   return (
     <FormDialog title={`${d === 'APPROVED' ? 'Approve' : 'Reject'} leave for ${r.user.name}?`} onClose={onClose} onSubmit={() => save.mutate()} submit={d === 'APPROVED' ? 'Approve leave' : 'Reject leave'} busy={save.isPending}>
-      <p>{LEAVE_TYPE_LABEL[r.type]} · {daySpan(r.startDate, r.endDate)} ({plural(r.days, 'day')})</p>
+      <p>{LEAVE_TYPE_LABEL[r.type]} · {daySpan(r.startDate, r.endDate)} ({leaveLength(r)})</p>
       <p className="text-muted break-words whitespace-pre-line">{r.reason}</p>
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <Field label="Comment" required={d === 'REJECTED'} hint={`${r.user.name} will see it.`} error={e.comment}>{(p) => <textarea {...p} className="input" rows={3} maxLength={ATTENDANCE_LIMITS.commentMax} value={comment} onChange={(x) => setComment(x.target.value)} />}</Field>
@@ -573,7 +599,7 @@ export function AttendanceSummary() {
       <Cards cols="lg:grid-cols-5" cards={[
         card('Working', s.working, `Punched in, of ${plural(s.people, 'employee')}`, '/attendance?status=working', Clock, 'text-accent'),
         card('Completed', s.completed, 'Punched in and out today', '/attendance?status=completed', CircleCheckBig, 'text-good'),
-        card('Not started', s.not_started, 'No punch-in yet, not on leave', '/attendance?status=not_started', TimerOff),
+        card('Not started', s.not_started, s.weekly_holiday ? 'Weekly holiday today' : 'No punch-in yet, no full-day leave', '/attendance?status=not_started', TimerOff),
         card('On leave', s.on_leave, 'Approved leave today', '/attendance?status=on_leave', CalendarCheck),
         card('Leave requests', s.pendingLeave, 'Waiting for your approval', '/attendance?tab=leave', Hourglass, s.pendingLeave ? 'text-wait' : undefined),
       ]} />

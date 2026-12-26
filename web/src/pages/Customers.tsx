@@ -1,11 +1,11 @@
 import { useCallback, useState } from 'react';
 import { Link, useNavigate } from 'react-router';
-import { ArrowDown, ArrowUp, Plus, Users } from 'lucide-react';
+import { Plus, Users } from 'lucide-react';
 import { FOLLOW_UP_KIND_LABEL, FOLLOW_UP_KINDS } from '@sscc/shared';
 import { api, useAction, useGet, withQuery, type Customer, type CustomerRow, type Page, type User } from '../api.ts';
 import { useFilters } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
-import { ActiveBadge, Avatar, Button, cx, Empty, Field, fmtDate, fmtDay, FormDialog, Load, PageHeader, Pager, RowLink, SearchBox } from '../ui.tsx';
+import { ActiveBadge, Avatar, Button, cx, Empty, Field, fmtDate, fmtDay, FormDialog, Load, PageHeader, Pager, RowLink, SearchBox, SortTh, useLastPage } from '../ui.tsx';
 
 export function Customers() {
   const can = useCan();
@@ -16,9 +16,8 @@ export function Customers() {
   const q = useGet<Page<CustomerRow>>(withQuery('/customers', { page: f.get('page') || 1, q: f.get('q'), status: f.get('status'), plan: f.get('plan'), followUp: f.get('followUp'), sort, dir }), { keep: true });
   const setQ = useCallback((v: string) => f.set({ q: v }), [f.set]);
   const filtered = !!(f.get('q') || f.get('status') || f.get('plan') || f.get('followUp'));
-  const Th = ({ k, children }: { k: string; children: string }) => (
-    <th className="th" aria-sort={sort === k ? (dir === 'asc' ? 'ascending' : 'descending') : undefined}><button className="inline-flex items-center gap-1 hover:text-ink" onClick={() => f.set({ sort: k, dir: sort === k && dir === 'asc' ? 'desc' : 'asc' })}>{children}{sort === k && (dir === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />)}</button></th>
-  );
+  useLastPage(q.data, (p) => f.set({ page: String(p) }, true));
+  const by = { sort, dir, onSort: (sort: string, dir: string) => f.set({ sort, dir }) };
   return (
     <>
       <PageHeader title="Customers" actions={can('customers.create') && <Button kind="primary" icon={Plus} onClick={() => setAdding(true)}>Add customer</Button>} />
@@ -35,7 +34,7 @@ export function Customers() {
         ) : (
           <div className={cx('ledger', q.isPlaceholderData && 'opacity-60')}>
             <table className="hidden w-full xl:table">
-              <thead><tr><Th k="name">Customer</Th><th className="th">Contact</th><Th k="plan">Plan</Th><Th k="status">Status</Th>{can('tickets.view') && <th className="th !text-right">Tickets</th>}<Th k="purchaseDate">Purchased</Th><Th k="createdAt">Added</Th></tr></thead>
+              <thead><tr><SortTh k="name" {...by}>Customer</SortTh><th className="th">Contact</th><SortTh k="plan" {...by}>Plan</SortTh><SortTh k="status" {...by}>Status</SortTh>{can('tickets.view') && <th className="th !text-right">Tickets</th>}<SortTh k="purchaseDate" {...by}>Purchased</SortTh><SortTh k="createdAt" {...by}>Added</SortTh></tr></thead>
               <tbody>{d.items.map((c) => (
                 <RowLink key={c.id} to={`/customers/${c.id}`}>
                   <td className="td max-w-64"><span className="flex items-center gap-3"><Avatar name={c.name} size={32} /><span className="min-w-0"><Link to={`/customers/${c.id}`} className="block truncate font-medium">{c.name}</Link><span className="block truncate text-sm text-muted">{c.company}</span></span></span></td>
@@ -63,7 +62,7 @@ export function CustomerForm({ customer, onClose }: { customer?: Customer; onClo
     purchaseDate: customer?.purchaseDate?.slice(0, 10) ?? '', plan: customer?.plan ?? '', status: customer?.status ?? 'ACTIVE', notes: customer?.notes ?? '', accountManagerId: customer?.accountManager?.id ?? '',
   });
   // Only an Admin chooses who manages a customer (the server refuses anyone else); the choices are people who can be one.
-  const users = useGet<{ id: string; name: string }[]>(me.isAdmin ? '/customers/managers' : null).data;
+  const users = useGet<{ id: string; name: string }[]>(me.permissions.includes('customers.assign_manager') ? '/customers/managers' : null).data;
   const save = useAction(() => {
     const { accountManagerId, ...rest } = v;
     const body = users ? v : rest; // without the team list, leave the account manager as it is
@@ -86,7 +85,7 @@ export function CustomerForm({ customer, onClose }: { customer?: Customer; onClo
         <Field label="Plan" error={e.plan}>{(p) => <select {...p} className="input" value={v.plan} onChange={on('plan')}><option value="">No plan</option>{plans.map((x) => <option key={x}>{x}</option>)}</select>}</Field>
         <Field label="Purchase date" error={e.purchaseDate}>{(p) => <input {...p} type="date" className="input" value={v.purchaseDate} onChange={on('purchaseDate')} />}</Field>
         <Field label="Account status">{(p) => <select {...p} className="input" value={v.status} onChange={on('status')}><option value="ACTIVE">Active</option><option value="INACTIVE">Inactive</option></select>}</Field>
-        {users && <Field label="Account manager" hint="Can always see this customer and their tickets" error={e.accountManagerId}>{(p) => <select {...p} className="input" value={v.accountManagerId} onChange={on('accountManagerId')}><option value="">None</option>{users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
+        {users && <Field label="Account manager" hint="Can always see this customer and their tickets" error={e.accountManagerId}>{(p) => <select {...p} className="input" value={v.accountManagerId} onChange={on('accountManagerId')}><option value="">None</option>{customer?.accountManager && !users.some((u) => u.id === customer.accountManager!.id) && <option value={customer.accountManager.id}>{customer.accountManager.name} (no longer available)</option>}{users.map((u) => <option key={u.id} value={u.id}>{u.name}</option>)}</select>}</Field>}
       </div>
       <Field label="Notes" error={e.notes}>{(p) => <textarea {...p} className="input" rows={3} value={v.notes} onChange={on('notes')} />}</Field>
     </FormDialog>
