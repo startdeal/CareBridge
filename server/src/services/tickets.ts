@@ -263,6 +263,30 @@ export async function addCustomerFile(tx: Tx, actor: Actor, id: string, file: St
   return { attachmentId: a.id, fileName: a.fileName, duplicate: false };
 }
 
+/**
+ * A file the customer removed in SocialSell. Only a customer file on the ticket's request (no uploader, not on a reply
+ * or note) can be removed, so staff files are never reached. `careBridgeId` is the ID CareBridge answered when the file
+ * was stored; without it (the file was still on its way) the content's SHA-256 finds it, as it is stored once per
+ * ticket. A file that is no longer there is reported as such, so a repeated removal changes nothing.
+ * Returns the storage key to delete once the transaction has committed.
+ */
+export async function removeCustomerFile(tx: Tx, actor: Actor, id: string, file: { careBridgeId?: string; sha256: string }) {
+  const t = await lockTicket(tx, id);
+  const customerFile = { ticketId: id, replyId: null, noteId: null, uploadedById: null };
+  const found = file.careBridgeId
+    ? await tx.attachment.findFirst({ where: { id: file.careBridgeId, ticketId: id }, select: { id: true, fileName: true, sha256: true, storageKey: true, replyId: true, noteId: true, uploadedById: true } })
+    : await tx.attachment.findFirst({ where: { ...customerFile, sha256: file.sha256 }, select: { id: true, fileName: true, sha256: true, storageKey: true, replyId: true, noteId: true, uploadedById: true } });
+  if (!found) return { removed: false as const, attachmentId: file.careBridgeId ?? null, fileName: null, storageKey: null };
+  if (found.replyId || found.noteId || found.uploadedById || found.sha256 !== file.sha256.toLowerCase()) {
+    throw conflict('This file is not the customer file SocialSell described, so it was not removed.', 'ATTACHMENT_MISMATCH');
+  }
+  await tx.attachment.delete({ where: { id: found.id } });
+  await tx.ticket.update({ where: { id }, data: now() });
+  await addActivity(tx, actor, { ...ids(t), type: 'ATTACHMENT_REMOVED', summary: `${actor.name} removed ${found.fileName} from ${t.number} in SocialSell` });
+  await audit(tx, actor, 'ticket.detach', 'Ticket', entity(t), { files: [found.fileName], from: 'socialsell' });
+  return { removed: true as const, attachmentId: found.id, fileName: found.fileName, storageKey: found.storageKey };
+}
+
 /** Used when a proposal linked to the ticket moves; does nothing if the ticket is already finished or deleted. */
 export async function syncFromProposal(tx: Tx, actor: Actor, id: string, to: TicketStatus, only?: TicketStatus[]) {
   const t = await lockTicket(tx, id, { deleted: 'allow' });
