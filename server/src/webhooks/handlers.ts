@@ -190,3 +190,20 @@ export async function receiveCustomerFile(installationId: string, d: ReceivedFil
     throw e;
   }
 }
+
+export interface RemovedFile { ticketId: string; requesterId: string; attachment: { id: string; careBridgeId?: string; sha256: string } }
+
+/**
+ * A file the customer removed in SocialSell (POST /api/webhooks/socialsell/attachments/remove). Same reach as
+ * receiveCustomerFile: this installation's own ticket, for the person who raised it, and only a customer file on it.
+ * Answers once the file is gone (removed, or already removed); the stored bytes are deleted after the commit.
+ */
+export async function removeCustomerFile(installationId: string, d: RemovedFile) {
+  const t = await prisma.ticket.findUnique({ where: { installationId_sourceTicketId: { installationId, sourceTicketId: d.ticketId } }, select: { id: true, number: true, deletedAt: true, customer: { select: { name: true, sourceUserId: true } } } });
+  if (!t) throw new NotYet();
+  if (t.customer.sourceUserId !== d.requesterId) throw new AppError(403, 'NOT_OWNER', 'This ticket belongs to a different person.');
+  if (t.deletedAt) throw conflict('This ticket was deleted in SocialSell, so its files can no longer be changed.', 'TICKET_DELETED');
+  const r = await transaction((tx) => tickets.removeCustomerFile(tx, asCustomer(t.customer.name), t.id, d.attachment));
+  if (r.storageKey) await removeStored(r.storageKey).catch((e: unknown) => console.error(`removing stored file of attachment ${r.attachmentId}`, e));
+  return { status: r.removed ? 'removed' as const : 'already_removed' as const, attachmentId: r.attachmentId, fileName: r.fileName, ticketId: t.id, ticketNumber: t.number };
+}

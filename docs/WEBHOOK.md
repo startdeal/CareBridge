@@ -762,12 +762,43 @@ files added by staff are never sent to SocialSell.
 
 The ticket's history gets "*Customer* attached *file* to SS-… in SocialSell". Nothing is sent back to SocialSell.
 
+### Removing a file
+
+When the customer removes a file in SocialSell, it is removed here too: `POST /api/webhooks/socialsell/attachments/remove`,
+signed the same way:
+
+```json
+{
+  "ticketId": "<SocialSell's ticket or request ID>",
+  "requesterId": "<requester.id from ticket.created>",
+  "attachment": { "id": "<SocialSell's file ID>", "careBridgeId": "<attachmentId CareBridge answered when the file was stored>",
+                  "sha256": "<hex of the file's bytes>" }
+}
+```
+
+- `careBridgeId` is optional: without it (the file was removed before SocialSell learned it), the file is found by its
+  SHA-256, which is unique per ticket because the same content is stored once. It is never found by name.
+- Only a customer file on the ticket's request can be removed (no uploader, not on a reply or note): files staff
+  added are never reached. With `careBridgeId`, the file must belong to this ticket and have this SHA-256.
+- The file is deleted with its stored bytes; it leaves the ticket and can no longer be previewed or downloaded. The
+  history gets "*Customer* removed *file* from SS-… in SocialSell".
+- A file that is not (or no longer) there is answered `already_removed`, so a repeated removal is harmless.
+
+| Answer | Meaning | SocialSell should |
+|---|---|---|
+| `200 { status: "removed", attachmentId, fileName, ticketId, ticketNumber }` | Removed | Mark it removed |
+| `200 { status: "already_removed", … }` | Not there (removed before, or never stored) | Mark it removed |
+| `404 TICKET_NOT_FOUND` | The ticket's `ticket.created` is still being processed | Retry shortly |
+| `408`, `429` (`Retry-After`), `5xx`, no answer | Temporary | Retry with back-off |
+| `409 ATTACHMENT_MISMATCH` | `careBridgeId` names a staff file or a file with other content | Do not retry |
+| `403 NOT_OWNER`, `409 TICKET_DELETED`, `400`, `401` | Wrong person, deleted ticket, bad body, credentials | Do not retry |
+
 ## Missing functionality
 
 | Missing | Effect for SocialSell |
 |---|---|
 | Event status lookup or failure callback | A processed-then-failed event is invisible to SocialSell |
-| Attachments from CareBridge | Files staff add (on replies or the request) are not sent to SocialSell; customer files are (section 11) |
+| Attachments from CareBridge | Files staff add (on replies or the request) are not sent to SocialSell; customer files are, and removing one in SocialSell removes it here (section 11) |
 | Priority changes, unassignment and new-ticket confirmations | Not sent back. Every update carries the ticket number, so the first one tells SocialSell it |
 | Catch-up | Changes made while an installation has no update URL are never sent |
 | Updating a customer's details | Name, email or phone changes after the first ticket are ignored |

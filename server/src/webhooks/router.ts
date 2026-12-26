@@ -7,7 +7,7 @@ import { AppError } from '../lib/errors.ts';
 import { toAppError } from '../middleware/errors.ts';
 import { authenticate, readHeaders, Unauthenticated } from './credentials.ts';
 import { MAX_BODY_BYTES, parseEvent } from './events.ts';
-import { receiveCustomerFile } from './handlers.ts';
+import { receiveCustomerFile, removeCustomerFile } from './handlers.ts';
 import { UPLOAD } from '@sscc/shared';
 import { handleProviderWebhook, mockCheckoutForInstallation, orderForInstallation, statusForInstallation, verifyFromInstallation, type PaymentRef } from '../services/payments.ts';
 import { PROVIDER_NAMES } from '../services/payment-providers/index.ts';
@@ -120,6 +120,31 @@ webhooksRouter.post('/socialsell/attachments', measure, (req, res, next) => {
   const r = await receiveCustomerFile(caller.installationId, fileSchema.parse(body));
   res.locals.outcome = `file_${r.status}`;
   res.status(r.status === 'stored' ? 201 : 200).json(r);
+});
+
+const removedFileSchema = z.strictObject({
+  ticketId: z.string().min(1).max(200),
+  requesterId: z.string().min(1).max(200),
+  attachment: z.strictObject({
+    id: z.string().min(1).max(200), careBridgeId: z.string().uuid().optional(), sha256: z.string().regex(/^[a-fA-F0-9]{64}$/),
+  }),
+});
+/** A file the customer removed in SocialSell, signed like the files themselves (docs/WEBHOOK.md, section 11). */
+webhooksRouter.post('/socialsell/attachments/remove', measure, (req, res, next) => {
+  res.locals.auth = readHeaders(req);
+  next();
+}, express.raw({ type: 'application/json', limit: '16kb', inflate: false }), async (req, res) => {
+  if (!Buffer.isBuffer(req.body)) throw new AppError(415, 'UNSUPPORTED_MEDIA_TYPE', 'Send JSON with Content-Type: application/json.');
+  const caller = await authenticate(res.locals.auth as ReturnType<typeof readHeaders>, req.body, (id) => { res.locals.installationId = id; });
+  if (!(await withinRate(caller.installationId, caller.ratePerMinute))) {
+    res.set('Retry-After', String(retryAfterSeconds(caller.ratePerMinute)));
+    throw new AppError(429, 'RATE_LIMITED', `This installation may send ${caller.ratePerMinute} requests a minute. Wait, then retry.`);
+  }
+  let body: unknown;
+  try { body = JSON.parse(req.body.toString('utf8')); } catch { throw new AppError(400, 'BAD_REQUEST', 'The body is not valid JSON.'); }
+  const r = await removeCustomerFile(caller.installationId, removedFileSchema.parse(body));
+  res.locals.outcome = `file_${r.status}`;
+  res.json(r);
 });
 
 /**
