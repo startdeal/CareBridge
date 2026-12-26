@@ -3,7 +3,10 @@ import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import pg from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
+import { sign } from '../src/lib/crypto.ts';
 import { openStreams, stopLive } from '../src/services/live.ts';
+import { processDue } from '../src/webhooks/queue.ts';
 import { app, Client, makeRole, makeUser, PASSWORD, prisma, reset, signIn } from './helpers.ts';
 
 let server: Server, base: string;
@@ -196,6 +199,41 @@ describe('notification stream', () => {
     expect(new Set(admins.flatMap(seen))).toEqual(new Set(['{}']));
     expect(others.flatMap(seen)).toEqual([]);
     expect((await call(sueCookie, 'GET', '/attendance?tz=UTC')).status).toBe(403);
+  });
+
+  it('tells whoever may open a ticket, and nobody else, that its files changed in SocialSell', async () => {
+    const company = (await admin.post('/companies', { name: 'Live Files' })).body.id;
+    const c = (await admin.post(`/companies/${company}/installations`, { name: 'Main', ratePerMinute: 6000 })).body as { key: string; signingSecret: string };
+    const post = async (path: string, data: object) => {
+      const body = JSON.stringify(data), ts = String(Math.floor(Date.now() / 1000));
+      const r = await fetch(`${base}/api/webhooks/socialsell${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${c.key}`, 'x-carebridge-timestamp': ts, 'x-carebridge-signature': sign(c.signingSecret, ts, body) }, body });
+      return { status: r.status, body: (await r.json()) as { status: string; attachmentId: string } };
+    };
+    await post('', { id: 'evt-live-files', type: 'ticket.created', data: { ticketId: 'L-1', requester: { id: 'p-1', name: 'Pat', email: 'pat@shop.test' }, subject: 'Live files', description: 'Help' } });
+    while ((await processDue(10)).length);
+    const t = await prisma.ticket.findFirstOrThrow({ where: { sourceTicketId: 'L-1' } });
+    await prisma.ticket.update({ where: { id: t.id }, data: { assigneeId: ann.id } });
+    const files = (s: Live) => [...s.raw.matchAll(/event: ticket\ndata: (.*)\n/g)].map((m) => m[1]);
+    const other = await makeUser('Olly Other', (await makeRole('Other agent', ['tickets.view'])).id), blind = await makeUser('Bea Blind', (await makeRole('No tickets', ['customers.view'])).id);
+    const [boss, mine, others, none] = [await stream(await cookieFor(ada)), await stream(await cookieFor(ann)), await stream(await cookieFor(other)), await stream(await cookieFor(blind))];
+    const attachment = (name: string) => { const b = Buffer.from(`content of ${name}`); return { id: name, fileName: name, contentType: 'text/plain', size: b.length, sha256: createHash('sha256').update(b).digest('hex'), content: b.toString('base64') }; };
+    const add = (name: string) => post('/attachments', { ticketId: 'L-1', requesterId: 'p-1', attachment: attachment(name) });
+
+    const a = await add('a.txt');
+    expect(a.status).toBe(201);
+    await until(() => files(boss).length === 1 && files(mine).length === 1);
+    expect(files(boss)).toEqual([JSON.stringify({ id: t.id })]); // which ticket, nothing about the file
+    const gone = { ticketId: 'L-1', requesterId: 'p-1', attachment: { id: 'a.txt', careBridgeId: a.body.attachmentId, sha256: attachment('a.txt').sha256 } };
+    expect((await post('/attachments/remove', gone)).body.status).toBe('removed');
+    await until(() => files(boss).length === 2 && files(mine).length === 2);
+    // Nothing changed: a repeated removal, a file already there, a refused one.
+    await add('b.txt');
+    await until(() => files(boss).length === 3);
+    expect((await post('/attachments/remove', gone)).body.status).toBe('already_removed');
+    expect((await add('b.txt')).body.status).toBe('duplicate');
+    expect((await post('/attachments/remove', { ...gone, requesterId: 'someone-else' })).status).toBe(403);
+    await settle();
+    expect([boss, mine, others, none].map((s) => files(s).length)).toEqual([3, 3, 0, 0]);
   });
 
   it('closes a stream as soon as its session is signed out, leaving the person\'s other sessions open', async () => {

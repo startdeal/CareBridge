@@ -48,7 +48,7 @@ export function FileList({ files, ticketId, showSource }: { files: FileInfo[]; t
         })}
       </ul>
       {files.length > SHOWN && <button type="button" className="link mt-2 text-sm" aria-expanded={all} onClick={() => setAll(!all)}>{all ? 'Show fewer files' : `Show all ${files.length} files`}</button>}
-      {preview && <Preview f={preview} url={url(preview)} onClose={() => setPreview(null)} />}
+      {preview && files.some((f) => f.id === preview.id) && <Preview f={preview} url={url(preview)} onClose={() => setPreview(null)} />}
     </div>
   );
 }

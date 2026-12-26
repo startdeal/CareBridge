@@ -6,6 +6,7 @@
 // people's unread count to their open streams. The browser then reloads its notification lists through the
 // existing APIs, which stay the source of truth and the fallback when a stream is down.
 // The same streams tell Admins that someone punched in or out (signalAttendance), so their attendance screens reload.
+// They also tell whoever may open a ticket that its files changed (signalTicket), so a ticket on screen follows SocialSell.
 import pg from 'pg';
 import type { Request, Response } from 'express';
 import { config } from '../config.ts';
@@ -20,11 +21,11 @@ const PER_USER = 10; // open tabs per person; the oldest is closed beyond this
 const CHUNK = 100; // user IDs per NOTIFY; well under Postgres's 8000-byte payload limit
 
 type Db = Pick<Tx, '$executeRaw'>;
-type Message = { n?: string[]; s?: string[]; a?: string[] };
+type Message = { n?: string[]; s?: string[]; a?: string[]; t?: string[]; ticketId?: string };
 
-async function send(db: Db, kind: keyof Message, userIds: string[]) {
+async function send(db: Db, kind: Exclude<keyof Message, 'ticketId'>, userIds: string[], also: Pick<Message, 'ticketId'> = {}) {
   const ids = [...new Set(userIds)];
-  for (let i = 0; i < ids.length; i += CHUNK) await db.$executeRaw`SELECT pg_notify(${CHANNEL}, ${JSON.stringify({ [kind]: ids.slice(i, i + CHUNK) })})`;
+  for (let i = 0; i < ids.length; i += CHUNK) await db.$executeRaw`SELECT pg_notify(${CHANNEL}, ${JSON.stringify({ [kind]: ids.slice(i, i + CHUNK), ...also })})`;
 }
 /** These people's notifications or unread counts changed. Inside a transaction it is sent only on commit. */
 export const signalNotifications = (db: Db, userIds: string[]) => send(db, 'n', userIds);
@@ -33,6 +34,9 @@ export const signalSessions = (db: Db, userIds: string[]) => send(db, 's', userI
 
 /** Attendance these people (Admins) can see has changed. Says only that: the browser reloads it through the API, which checks access. */
 export const signalAttendance = (db: Db, userIds: string[]) => send(db, 'a', userIds);
+
+/** The files of a ticket these people may open have changed. Says only which ticket: the browser reloads it through the API, which checks access. */
+export const signalTicket = (db: Db, ticketId: string, userIds: string[]) => send(db, 't', userIds, { ticketId });
 
 // ---------- Streams held by this process ----------
 
@@ -86,6 +90,20 @@ function scheduleAttendance(userIds: string[]) {
   }, COALESCE_MS);
 }
 
+/** Several files added or removed together reach each screen as one update per ticket. */
+const ticketsPending = new Map<string, Set<string>>();
+let ticketsTimer: NodeJS.Timeout | undefined;
+function scheduleTicket(ticketId: string, userIds: string[]) {
+  const ids = userIds.filter((id) => byUser.has(id));
+  if (!ids.length) return;
+  ticketsPending.set(ticketId, new Set([...(ticketsPending.get(ticketId) ?? []), ...ids]));
+  ticketsTimer ??= setTimeout(() => {
+    ticketsTimer = undefined;
+    for (const [ticket, people] of ticketsPending) for (const id of people) for (const s of byUser.get(id) ?? []) write(s, `event: ticket\ndata: ${JSON.stringify({ id: ticket })}\n\n`);
+    ticketsPending.clear();
+  }, COALESCE_MS);
+}
+
 /** Closes streams whose session has ended, expired, or whose person was deactivated, the same rules as sign-in checks. */
 async function recheck(streams: Stream[]) {
   if (!streams.length) return;
@@ -110,6 +128,7 @@ function onMessage(m: pg.Notification) {
   try { msg = JSON.parse(m.payload) as Message; } catch { return; }
   if (msg.n) schedule(msg.n);
   if (msg.a) scheduleAttendance(msg.a);
+  if (msg.t && msg.ticketId) scheduleTicket(msg.ticketId, msg.t);
   if (msg.s) recheck(msg.s.flatMap((id) => [...(byUser.get(id) ?? [])])).catch((e: unknown) => console.error('live: session recheck failed', e));
 }
 
@@ -177,6 +196,7 @@ export async function stopLive() {
   clearTimeout(retryTimer);
   clearTimeout(flushTimer);
   clearTimeout(attendanceTimer);
+  clearTimeout(ticketsTimer);
   clearInterval(heartbeat);
   for (const s of all()) end(s);
   const c = client;

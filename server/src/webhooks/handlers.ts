@@ -183,7 +183,7 @@ export async function receiveCustomerFile(installationId: string, d: ReceivedFil
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(d.attachment.content) || d.attachment.content.length % 4) throw new AppError(422, 'UPLOAD', 'The file content is not valid base64.');
   const stored = await storeReceived({ ...d.attachment, content: Buffer.from(d.attachment.content, 'base64') });
   try {
-    const r = await transaction((tx) => tickets.addCustomerFile(tx, asCustomer(t.customer.name), t.id, stored));
+    const r = await transaction((tx) => tickets.addCustomerFile(tx, asCustomer(t.customer.name), t.id, stored, d.attachment.id));
     return { status: r.duplicate ? 'duplicate' as const : 'stored' as const, attachmentId: r.attachmentId, fileName: r.fileName, ticketId: t.id, ticketNumber: t.number };
   } catch (e) {
     await removeStored(stored.storageKey);

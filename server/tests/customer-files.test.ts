@@ -24,8 +24,11 @@ function signed(c: Creds, p: string, body: string, ts = String(Math.floor(Date.n
   return request(app).post(`/api/webhooks${p}`).set({ 'content-type': 'application/json', authorization: `Bearer ${c.key}`, 'x-carebridge-timestamp': ts, 'x-carebridge-signature': sign(c.signingSecret, ts, body) }).send(body);
 }
 const send = (c: Creds, type: string, data: object) => signed(c, '/socialsell', JSON.stringify({ id: `evt-file-${++n}`, type, data }));
+/** SocialSell's ID of the file last sent with this content on this ticket, as its removal names it. */
+const sentAs = new Map<string, string>();
 function fileBody(ticketId: string, requesterId: string, content: Buffer, fileName = 'checkout-error.png', contentType = 'image/png', extra: object = {}) {
-  return { ticketId, requesterId, attachment: { id: `att-${++n}`, fileName, contentType, size: content.length, sha256: sha(content), content: content.toString('base64'), ...extra } };
+  sentAs.set(`${ticketId} ${sha(content)}`, `att-${++n}`);
+  return { ticketId, requesterId, attachment: { id: `att-${n}`, fileName, contentType, size: content.length, sha256: sha(content), content: content.toString('base64'), ...extra } };
 }
 const sendFile = (c: Creds, body: object) => signed(c, '/socialsell/attachments', JSON.stringify(body));
 async function drain() { for (let i = 0; i < 50; i++) if (!(await processDue(10)).length) return; }
@@ -140,7 +143,7 @@ describe('files a customer attaches in SocialSell', () => {
 describe('files a customer removes in SocialSell', () => {
   const removeFile = (c: Creds, body: object) => signed(c, '/socialsell/attachments/remove', JSON.stringify(body));
   const removal = (ticketId: string, requesterId: string, content: Buffer, careBridgeId?: string) =>
-    ({ ticketId, requesterId, attachment: { id: `att-${++n}`, ...(careBridgeId ? { careBridgeId } : {}), sha256: sha(content) } });
+    ({ ticketId, requesterId, attachment: { id: sentAs.get(`${ticketId} ${sha(content)}`) ?? `att-${++n}`, ...(careBridgeId ? { careBridgeId } : {}), sha256: sha(content) } });
   const NOTES = Buffer.from('steps to reproduce: open checkout, pay, see error\n');
 
   it('removes only that file: gone from the ticket, its download and the disk, the others kept', async () => {
@@ -220,5 +223,55 @@ describe('files a customer removes in SocialSell', () => {
     expect((await send(acme, 'ticket.deleted', { ticketId: 'R-4', deletedAt: new Date().toISOString() })).status).toBe(202);
     await drain();
     expect((await removeFile(acme, removal('R-4', 'r-4', PNG, file.attachmentId))).body.error.code).toBe('TICKET_DELETED');
+  });
+
+  it('keeps a file attached again in SocialSell when an old removal of the earlier one arrives late', async () => {
+    const t = await ticketFrom(acme, 'R-5', 'r-5');
+    const first = (await sendFile(acme, fileBody('R-5', 'r-5', PNG, 'shot.png'))).body;
+    const old = removal('R-5', 'r-5', PNG, first.attachmentId), oldByContent = removal('R-5', 'r-5', PNG);
+    // Its removal never got through, and the customer attached the same picture again: SocialSell's new file, the same copy here.
+    const again = await sendFile(acme, fileBody('R-5', 'r-5', PNG, 'shot.png'));
+    expect(again.body).toMatchObject({ status: 'duplicate', attachmentId: first.attachmentId });
+    for (const late of [old, oldByContent, old]) expect((await removeFile(acme, late)).body.status).toBe('already_removed');
+    expect((await admin.get(`/tickets/${t.id}`)).body.attachments).toHaveLength(1);
+    expect(await prisma.activity.count({ where: { ticketId: t.id, type: 'ATTACHMENT_REMOVED' } })).toBe(0);
+    // Removing the file that is there now does remove it.
+    expect((await removeFile(acme, removal('R-5', 'r-5', PNG, first.attachmentId))).body.status).toBe('removed');
+    expect(await prisma.attachment.count({ where: { ticketId: t.id } })).toBe(0);
+  });
+
+  it('removes a file received before SocialSell IDs were kept, from an old removal or by attaching and removing it again', async () => {
+    const t = await ticketFrom(acme, 'R-6', 'r-6');
+    const before = async (content: Buffer, name: string, type: string) => {
+      const id = (await sendFile(acme, fileBody('R-6', 'r-6', content, name, type))).body.attachmentId as string;
+      const a = await prisma.auditLog.findFirstOrThrow({ where: { entityId: t.id, action: 'ticket.attach', details: { path: ['attachmentId'], equals: id } } });
+      await prisma.auditLog.update({ where: { id: a.id }, data: { details: { files: [name], from: 'socialsell' } } }); // as it was recorded then
+      return id;
+    };
+    const one = await before(PNG, 'old.png', 'image/png');
+    expect((await removeFile(acme, removal('R-6', 'r-6', PNG, one))).body.status).toBe('removed');
+    // Removed in SocialSell when it did not tell CareBridge yet: no removal exists, so it stays until one is sent.
+    const two = await before(NOTES, 'old.txt', 'text/plain');
+    const again = await sendFile(acme, fileBody('R-6', 'r-6', NOTES, 'old.txt', 'text/plain'));
+    expect(again.body).toMatchObject({ status: 'duplicate', attachmentId: two });
+    expect((await removeFile(acme, removal('R-6', 'r-6', NOTES, two))).body.status).toBe('removed');
+    expect((await admin.get(`/tickets/${t.id}`)).body.attachments).toEqual([]);
+    expect(await prisma.activity.count({ where: { ticketId: t.id, type: 'ATTACHMENT_REMOVED' } })).toBe(2);
+  });
+
+  it('answers 5xx and keeps everything when it cannot save, so the retry removes the file once', async () => {
+    const t = await ticketFrom(acme, 'R-7', 'r-7');
+    const file = (await sendFile(acme, fileBody('R-7', 'r-7', PNG, 'x.png'))).body;
+    const { storageKey } = await prisma.attachment.findUniqueOrThrow({ where: { id: file.attachmentId } });
+    const body = removal('R-7', 'r-7', PNG, file.attachmentId);
+    await prisma.$executeRawUnsafe(`ALTER TABLE "Activity" ADD CONSTRAINT "test_no_removal" CHECK ("type" <> 'ATTACHMENT_REMOVED') NOT VALID`);
+    try { expect((await removeFile(acme, body)).status).toBe(500); } finally { await prisma.$executeRawUnsafe('ALTER TABLE "Activity" DROP CONSTRAINT "test_no_removal"'); }
+    expect(await prisma.attachment.count({ where: { ticketId: t.id } })).toBe(1);
+    expect(existsSync(path.join(config.uploadDir, storageKey))).toBe(true);
+    // Two retries at once: one removes it, the other finds it gone. One line in the history.
+    const both = await Promise.all([removeFile(acme, body), removeFile(acme, body)]);
+    expect(both.map((r) => r.body.status).sort()).toEqual(['already_removed', 'removed']);
+    expect(existsSync(path.join(config.uploadDir, storageKey))).toBe(false);
+    expect(await prisma.activity.count({ where: { ticketId: t.id, type: 'ATTACHMENT_REMOVED' } })).toBe(1);
   });
 });

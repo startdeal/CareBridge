@@ -6,6 +6,7 @@ import { AppError, badRequest, conflict } from '../lib/errors.ts';
 import { Prisma, type Tx } from '../lib/prisma.ts';
 import { removeStored, type StoredFile } from '../lib/uploads.ts';
 import type { Actor } from './context.ts';
+import { signalTicket } from './live.ts';
 import { addActivity, audit, diff, emitEvent, nextNumber, notify } from './records.ts';
 import { usersWith } from './roles.ts';
 import { queueTicketEstimate } from '../webhooks/outbound.ts';
@@ -39,6 +40,13 @@ async function publish(tx: Tx, actor: Actor, type: OutboundEventType, t: { id: s
   await emitEvent(tx, type, ids(t), { ticket: publicTicket(fresh), ...extra }, actor);
 }
 const now = () => ({ lastActivityAt: new Date() });
+
+/** Open screens of everyone who may open this ticket (as ticketAccess in access.ts) reload it once the change is saved. */
+async function refreshScreens(tx: Tx, t: LoadedTicket) {
+  const own = [t.assigneeId, t.createdById, t.customer.accountManagerId];
+  const all = await usersWith(tx, 'tickets.view', 'tickets.view_all');
+  await signalTicket(tx, t.id, [...all, ...(await usersWith(tx, 'tickets.view')).filter((u) => own.includes(u.id))].map((u) => u.id));
+}
 
 /**
  * Stores each file once: the same content twice in one upload, or a file already attached to the ticket's request
@@ -249,41 +257,56 @@ export async function addAttachments(tx: Tx, actor: Actor, id: string, files: St
  * A file the customer attached in SocialSell, added to the ticket's request. The same content is stored once, so a
  * repeated delivery returns the file already there. No outbound event: SocialSell already has the file.
  */
-export async function addCustomerFile(tx: Tx, actor: Actor, id: string, file: StoredFile) {
+export async function addCustomerFile(tx: Tx, actor: Actor, id: string, file: StoredFile, socialSellId: string) {
   const t = await lockTicket(tx, id);
-  const existing = await tx.attachment.findFirst({ where: { ticketId: id, replyId: null, noteId: null, sha256: file.sha256 }, select: { id: true, fileName: true } });
+  const existing = await tx.attachment.findFirst({ where: { ticketId: id, replyId: null, noteId: null, sha256: file.sha256 }, select: { id: true, fileName: true, uploadedById: true } });
   if (existing) {
     await removeStored(file.storageKey);
+    // Attached again in SocialSell under a new ID: this copy now stands for that one (see removeCustomerFile).
+    if (!existing.uploadedById && (await socialSellFileId(tx, id, existing.id)) !== socialSellId) {
+      await audit(tx, actor, 'ticket.attach', 'Ticket', entity(t), { files: [existing.fileName], from: 'socialsell', attachmentId: existing.id, socialSellId });
+    }
     return { attachmentId: existing.id, fileName: existing.fileName, duplicate: true };
   }
   const a = await tx.attachment.create({ data: { ...file, ticketId: id, uploadedById: null } });
   await tx.ticket.update({ where: { id }, data: now() });
   await addActivity(tx, actor, { ...ids(t), type: 'ATTACHMENT_ADDED', summary: `${actor.name} attached ${file.fileName} to ${t.number} in SocialSell` });
-  await audit(tx, actor, 'ticket.attach', 'Ticket', entity(t), { files: [file.fileName], from: 'socialsell' });
+  await audit(tx, actor, 'ticket.attach', 'Ticket', entity(t), { files: [file.fileName], from: 'socialsell', attachmentId: a.id, socialSellId });
+  await refreshScreens(tx, t);
   return { attachmentId: a.id, fileName: a.fileName, duplicate: false };
+}
+
+/** SocialSell's own ID for a customer file, as it last sent it. Null for files received before this was kept. */
+async function socialSellFileId(tx: Tx, ticketId: string, attachmentId: string) {
+  const last = await tx.auditLog.findFirst({ where: { entityType: 'Ticket', entityId: ticketId, action: 'ticket.attach', details: { path: ['attachmentId'], equals: attachmentId } }, orderBy: { createdAt: 'desc' }, select: { details: true } });
+  return (last?.details as { socialSellId?: string } | null)?.socialSellId ?? null;
 }
 
 /**
  * A file the customer removed in SocialSell. Only a customer file on the ticket's request (no uploader, not on a reply
  * or note) can be removed, so staff files are never reached. `careBridgeId` is the ID CareBridge answered when the file
  * was stored; without it (the file was still on its way) the content's SHA-256 finds it, as it is stored once per
- * ticket. A file that is no longer there is reported as such, so a repeated removal changes nothing.
+ * ticket. A file that is no longer there is reported as such, so a repeated removal changes nothing. The same goes for a
+ * late removal of a file the customer has since attached again: the copy here belongs to the new one, so it stays.
  * Returns the storage key to delete once the transaction has committed.
  */
-export async function removeCustomerFile(tx: Tx, actor: Actor, id: string, file: { careBridgeId?: string; sha256: string }) {
+export async function removeCustomerFile(tx: Tx, actor: Actor, id: string, file: { id: string; careBridgeId?: string; sha256: string }) {
   const t = await lockTicket(tx, id);
   const customerFile = { ticketId: id, replyId: null, noteId: null, uploadedById: null };
   const found = file.careBridgeId
     ? await tx.attachment.findFirst({ where: { id: file.careBridgeId, ticketId: id }, select: { id: true, fileName: true, sha256: true, storageKey: true, replyId: true, noteId: true, uploadedById: true } })
     : await tx.attachment.findFirst({ where: { ...customerFile, sha256: file.sha256.toLowerCase() }, select: { id: true, fileName: true, sha256: true, storageKey: true, replyId: true, noteId: true, uploadedById: true } });
-  if (!found) return { removed: false as const, attachmentId: file.careBridgeId ?? null, fileName: null, storageKey: null };
+  const gone = { removed: false as const, attachmentId: file.careBridgeId ?? null, fileName: null, storageKey: null };
+  if (!found) return gone;
   if (found.replyId || found.noteId || found.uploadedById || found.sha256 !== file.sha256.toLowerCase()) {
     throw conflict('This file is not the customer file SocialSell described, so it was not removed.', 'ATTACHMENT_MISMATCH');
   }
+  if (((await socialSellFileId(tx, id, found.id)) ?? file.id) !== file.id) return gone;
   await tx.attachment.delete({ where: { id: found.id } });
   await tx.ticket.update({ where: { id }, data: now() });
   await addActivity(tx, actor, { ...ids(t), type: 'ATTACHMENT_REMOVED', summary: `${actor.name} removed ${found.fileName} from ${t.number} in SocialSell` });
-  await audit(tx, actor, 'ticket.detach', 'Ticket', entity(t), { files: [found.fileName], from: 'socialsell' });
+  await audit(tx, actor, 'ticket.detach', 'Ticket', entity(t), { files: [found.fileName], from: 'socialsell', attachmentId: found.id, socialSellId: file.id });
+  await refreshScreens(tx, t);
   return { removed: true as const, attachmentId: found.id, fileName: found.fileName, storageKey: found.storageKey };
 }
 

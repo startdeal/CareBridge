@@ -2,7 +2,9 @@
 // whenever it is down (reconnecting, server unavailable, older browser) the usual 20-second polling takes over.
 // The same stream says when attendance changes (for Admin, anyone's; otherwise a decision or new times), and the
 // attendance on screen is reloaded.
+// It also says when a ticket's files change in SocialSell, so an open ticket shows them without a manual refresh.
 import { useEffect, useSyncExternalStore } from 'react';
+import type { Query } from '@tanstack/react-query';
 import { queryClient } from './api.ts';
 
 let live = false;
@@ -24,6 +26,21 @@ const isNotices = (key: readonly unknown[]) => typeof key[0] === 'string' && key
  */
 const isAttendance = (key: readonly unknown[]) => typeof key[0] === 'string' && /^\/attendance(\/summary|\/me|\/me\/history|\/early-checkouts)?(\?|$)/.test(key[0]);
 
+/**
+ * A ticket's files changed in SocialSell (or, without an ID, may have while the stream was down). Its page may be under
+ * its ID or its number, so it is found by what was loaded. A ticket looked at earlier is forgotten, so opening it again
+ * never shows a removed file from memory; the ticket on screen, and the lists, which count files, are requested again.
+ */
+function ticketChanged(id?: string) {
+  const isTicket = (q: Query) => {
+    const data = q.state.data as { id?: string } | undefined;
+    return typeof q.queryKey[0] === 'string' && /^\/tickets\/[^/?]+$/.test(q.queryKey[0]) && (!data || (id ? data.id === id : !!data.id));
+  };
+  const isList = (q: Query) => typeof q.queryKey[0] === 'string' && /^\/tickets(\?|$)/.test(q.queryKey[0]);
+  queryClient.removeQueries({ type: 'inactive', predicate: isTicket });
+  void queryClient.invalidateQueries({ predicate: (q) => isTicket(q) || isList(q) }, { cancelRefetch: !!id });
+}
+
 /** Mount once for a signed-in person. Opens the stream while the tab is visible and closes it when hidden or signed out. */
 export function useNotificationStream() {
   useEffect(() => {
@@ -38,11 +55,13 @@ export function useNotificationStream() {
       const s = new EventSource('/api/notifications/stream'); // same origin, so the session cookie goes with it
       es = s;
       s.addEventListener('open', () => { wait = 5_000; });
+      s.addEventListener('ticket', (e) => ticketChanged((JSON.parse((e as MessageEvent<string>).data) as { id: string }).id));
       s.addEventListener('attendance', () => { void queryClient.invalidateQueries({ predicate: (q) => isAttendance(q.queryKey) }); });
       s.addEventListener('notifications', (e) => {
         // Live from the first message, which the server sends at once, not from the connection opening: a proxy that
         // holds messages back (Cloudflare Quick Tunnels do not support these streams) must leave polling on.
         if (!live && connected) void queryClient.invalidateQueries({ predicate: (q) => isAttendance(q.queryKey) }, { cancelRefetch: false });
+        if (!live && connected) ticketChanged();
         connected = true;
         setLive(true);
         const { unread } = JSON.parse((e as MessageEvent<string>).data) as { unread: number };

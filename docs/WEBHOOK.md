@@ -783,6 +783,15 @@ signed the same way:
 - The file is deleted with its stored bytes; it leaves the ticket and can no longer be previewed or downloaded. The
   history gets "*Customer* removed *file* from SS-… in SocialSell".
 - A file that is not (or no longer) there is answered `already_removed`, so a repeated removal is harmless.
+- `attachment.id` must be the file's own ID, as when it was sent. CareBridge keeps it (in the audit log) and answers
+  `already_removed` without touching anything when the copy it holds has since been attached again under another ID: a
+  late removal of the old file cannot take the new one. Files received before this was kept are matched without it.
+- CareBridge never works out removals itself. A file SocialSell removed without sending one (before it could) stays here
+  until SocialSell sends its removal, with the same fields. If SocialSell no longer has them, the customer can attach the
+  same file again (answered `duplicate`, with the `attachmentId`) and remove it.
+
+A ticket open in CareBridge shows a file added or removed here within a second or so: the change is announced on the
+staff's live stream (`event: ticket` with the ticket's ID, in API.md), to those who may open the ticket.
 
 | Answer | Meaning | SocialSell should |
 |---|---|---|
