@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useMemo, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router';
 import { Inbox, MessageSquare, Paperclip, Plus, SlidersHorizontal, UserPlus, X } from 'lucide-react';
-import { CATEGORY_LABEL, PRIORITIES, PRIORITY_HELP, PRIORITY_LABEL, REQUEST_MODULE, seesTeamTickets, STATUS_LABEL, TICKET_CATEGORIES, TICKET_STATUSES, type Priority } from '@sscc/shared';
+import { CATEGORY_LABEL, PRIORITIES, PRIORITY_HELP, PRIORITY_LABEL, REQUEST_MODULE, REQUEST_TYPE_LABEL, REQUEST_TYPES, seesTeamTickets, STATUS_LABEL, TICKET_CATEGORIES, TICKET_STATUSES, type Priority } from '@sscc/shared';
 import { api, useAction, useGet, withQuery, type Page, type Person, type TicketRow } from '../api.ts';
 import { BulkAssign } from '../components/BulkAssign.tsx';
 import { CustomerPicker } from '../components/CustomerPicker.tsx';
@@ -11,7 +11,7 @@ import { dayEnd, dayStart, useFilters } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
 import { Ago, Button, cx, DateFilter, DueBadge, Empty, Field, FormDialog, Load, PageHeader, Pager, PriorityBadge, RowLink, SearchBox, StatusBadge, useLastPage, Views, fmtDate } from '../ui.tsx';
 
-interface Queues { all: number; open: number; mine: number; unassigned: number; urgent: number; waiting: number; requests: number; deleted: number; overdue: number; dueSoon: number }
+interface Queues { all: number; open: number; mine: number; unassigned: number; urgent: number; waiting: number; services: number; requests: number; deleted: number; overdue: number; dueSoon: number }
 const QUEUES: { key: keyof Queues; label: string; set: Record<string, string> }[] = [
   { key: 'open', label: 'Open', set: { open: '1' } },
   { key: 'mine', label: 'Assigned to me', set: { open: '1', assignee: 'me' } },
@@ -21,15 +21,16 @@ const QUEUES: { key: keyof Queues; label: string; set: Record<string, string> }[
   { key: 'overdue', label: 'Overdue', set: { sla: 'overdue' } },
   { key: 'dueSoon', label: 'Due soon', set: { sla: 'due_soon' } },
   { key: 'waiting', label: 'Waiting for customer', set: { status: 'WAITING_FOR_CUSTOMER' } },
-  // SocialSell's "Request an update" requests: open ones, shown once there are any.
-  { key: 'requests', label: 'Update requests', set: { open: '1', module: REQUEST_MODULE } },
+  // Requests from SocialSell: open ones, shown once there are any.
+  { key: 'services', label: 'Service requests', set: { open: '1', requestType: 'SERVICE_REQUEST' } },
+  { key: 'requests', label: 'Update requests', set: { open: '1', requestType: 'UPDATE_REQUEST' } },
   { key: 'all', label: 'All', set: { view: 'all' } },
   { key: 'deleted', label: 'Deleted in SocialSell', set: { deleted: '1' } },
 ];
-const FILTER_KEYS = ['q', 'status', 'priority', 'category', 'assignee', 'customerId', 'open', 'from', 'to', 'view', 'deleted', 'module', 'awaiting', 'sla'];
+const FILTER_KEYS = ['q', 'status', 'priority', 'category', 'assignee', 'customerId', 'open', 'from', 'to', 'view', 'deleted', 'module', 'requestType', 'awaiting', 'sla'];
 const SLA_FILTER_LABEL: Record<string, string> = { overdue: 'Overdue', due_soon: 'Due soon' };
 /** Shown only while they have something in them, or are the current view. */
-const OCCASIONAL: (keyof Queues)[] = ['requests', 'deleted'];
+const OCCASIONAL: (keyof Queues)[] = ['services', 'requests', 'deleted'];
 
 export function Tickets() {
   const can = useCan();
@@ -55,7 +56,7 @@ export function Tickets() {
   const queues = useGet<Queues>('/tickets/queues', { poll: 30_000 }).data;
   const open = bare ? '1' : f.get('open');
   const page = Number(f.get('page') || 1);
-  const q = useGet<Page<TicketRow>>(withQuery('/tickets', { page, pageSize: 25, q: f.get('q'), status: f.get('status'), priority: f.get('priority'), category: f.get('category'), assignee: f.get('assignee'), customerId: f.get('customerId'), open, awaiting: f.get('awaiting'), module: f.get('module'), sla: f.get('sla'), deleted: f.get('deleted'), from: dayStart(f.get('from')), to: dayEnd(f.get('to')), sort: f.get('sort') || 'newest' }), { keep: true, poll: 30_000 });
+  const q = useGet<Page<TicketRow>>(withQuery('/tickets', { page, pageSize: 25, q: f.get('q'), status: f.get('status'), priority: f.get('priority'), category: f.get('category'), assignee: f.get('assignee'), customerId: f.get('customerId'), open, awaiting: f.get('awaiting'), module: f.get('module'), requestType: f.get('requestType'), sla: f.get('sla'), deleted: f.get('deleted'), from: dayStart(f.get('from')), to: dayEnd(f.get('to')), sort: f.get('sort') || 'newest' }), { keep: true, poll: 30_000 });
   useLastPage(q.data, (p) => f.set({ page: String(p), ...(bare && { open: '1' }) }, true));
   const setQ = useCallback((v: string) => f.set({ q: v }), [f.set]);
   // Only tickets on screen stay selected: a new page or filter starts again.
@@ -65,13 +66,13 @@ export function Tickets() {
 
   const current = useMemo(() => {
     if (bare) return 'open';
-    const on = Object.fromEntries(['open', 'assignee', 'priority', 'status', 'view', 'deleted', 'module', 'sla'].map((k) => [k, sp.get(k) ?? '']).filter(([, v]) => v));
+    const on = Object.fromEntries(['open', 'assignee', 'priority', 'status', 'view', 'deleted', 'module', 'requestType', 'sla'].map((k) => [k, sp.get(k) ?? '']).filter(([, v]) => v));
     return QUEUES.find((x) => JSON.stringify(Object.entries(x.set).sort()) === JSON.stringify(Object.entries(on).sort()))?.key;
   }, [sp, bare]);
   const pickQueue = (set: Record<string, string>) => setSp({ ...set, ...(sp.get('q') && { q: sp.get('q')! }), ...(sp.get('sort') && { sort: sp.get('sort')! }) });
   const clear = () => setSp({ view: 'all' });
-  const filtered = ['q', 'status', 'priority', 'category', 'assignee', 'customerId', 'from', 'to', 'awaiting', 'sla'].some((k) => f.get(k));
-  const extra = ['category', 'from', 'to'].filter((k) => f.get(k)).length;
+  const filtered = ['q', 'status', 'priority', 'category', 'assignee', 'customerId', 'from', 'to', 'awaiting', 'requestType', 'sla'].some((k) => f.get(k));
+  const extra = ['category', 'requestType', 'from', 'to'].filter((k) => f.get(k)).length;
   // Choosing an explicit status leaves the "open only" view, so finished statuses can be found.
   const setStatus = (v: string) => f.set({ status: v, open: '', view: v ? '' : 'all' });
 
@@ -92,6 +93,7 @@ export function Tickets() {
           {filtered && <Button kind="ghost" icon={X} className="!px-2.5" onClick={clear}>Clear</Button>}
           {(more || extra > 0) && (
             <div className="col-span-2 flex w-full flex-wrap items-center gap-2">
+              <select aria-label="Type" className="input sm:!w-48" value={f.get('requestType')} onChange={(e) => f.set({ requestType: e.target.value, ...(bare && { open: '1' }) })}><option value="">Any type</option>{REQUEST_TYPES.map((t) => <option key={t} value={t}>{REQUEST_TYPE_LABEL[t]}</option>)}</select>
               <select aria-label="Category" className="input sm:!w-48" value={f.get('category')} onChange={(e) => f.set({ category: e.target.value, ...(bare && { open: '1' }) })}><option value="">Any category</option>{TICKET_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select>
               <label className="flex items-center gap-2 text-muted">Created from<DateFilter className="input !w-40" value={f.get('from')} max={f.get('to') || undefined} onChange={(from) => f.set({ from, ...(bare && { open: '1' }) })} /></label>
               <label className="flex items-center gap-2 text-muted">to<DateFilter className="input !w-40" value={f.get('to')} min={f.get('from') || undefined} onChange={(to) => f.set({ to, ...(bare && { open: '1' }) })} /></label>
@@ -115,7 +117,7 @@ export function Tickets() {
                 <tbody>{d.items.map((t) => (
                   <RowLink key={t.id} to={`/tickets/${t.number}`}>
                     {bulk && <td className="td w-10">{pickable(t) && <input type="checkbox" className="size-4" aria-label={`Select ${t.number}`} checked={picked.has(t.id)} onChange={(e) => toggle([t.id], e.target.checked)} />}</td>}
-                    <td className="td max-w-0 w-[42%]"><Link to={`/tickets/${t.number}`} className="block truncate font-medium">{t.subject}</Link><span className="flex items-center gap-2.5 text-sm text-muted"><span className="num shrink-0">{t.number}</span><span className="truncate">{CATEGORY_LABEL[t.category]}{t.module && ` · ${t.module}`}</span><Counts t={t} /></span></td>
+                    <td className="td max-w-0 w-[42%]"><Link to={`/tickets/${t.number}`} className="block truncate font-medium">{t.subject}</Link><span className="flex items-center gap-2.5 text-sm text-muted"><span className="num shrink-0">{t.number}</span><span className="truncate">{t.requestType !== 'TECHNICAL_SUPPORT' && `${REQUEST_TYPE_LABEL[t.requestType]} · `}{CATEGORY_LABEL[t.category]}{t.module && t.module !== REQUEST_MODULE && ` · ${t.module}`}</span><Counts t={t} /></span></td>
                     <td className="td max-w-44"><span className="block truncate">{t.customer.name}</span><span className="block truncate text-sm text-muted">{t.customer.company}</span></td>
                     <td className="td"><PriorityBadge p={t.priority} /></td>
                     <td className="td"><StatusBadge s={t.status} /></td>

@@ -164,6 +164,8 @@ export const NOTIFICATION_TYPES = [
   'INTEGRATION_FAILED',
   /** The provider reported another amount than the order's, so the payment was not recorded (to Admins). */
   'PAYMENT_MISMATCH',
+  /** A colleague's internal message. One unread notice per conversation, however many messages arrive. */
+  'MESSAGE_RECEIVED',
 ] as const;
 export type NotificationType = (typeof NOTIFICATION_TYPES)[number];
 
@@ -175,6 +177,17 @@ export type OutboundEventType = (typeof OUTBOUND_EVENTS)[number];
 
 /** The module SocialSell gives its "Request an update" requests, which arrive as tickets. */
 export const REQUEST_MODULE = 'Update requests';
+
+/** What a ticket is. SocialSell sends service requests and update requests with the same module, so it is worked out (server services/request-type.ts). */
+export const REQUEST_TYPES = ['TECHNICAL_SUPPORT', 'SERVICE_REQUEST', 'UPDATE_REQUEST'] as const;
+export type RequestType = (typeof REQUEST_TYPES)[number];
+export const REQUEST_TYPE_LABEL: Record<RequestType, string> = { TECHNICAL_SUPPORT: 'Technical support', SERVICE_REQUEST: 'Service request', UPDATE_REQUEST: 'Update request' };
+
+/** Who a bulk message goes to. */
+export const MESSAGE_AUDIENCES = ['EVERYONE', 'DEVELOPERS', 'SALES', 'SELECTED'] as const;
+export type MessageAudience = (typeof MESSAGE_AUDIENCES)[number];
+export const MESSAGE_AUDIENCE_LABEL: Record<MessageAudience, string> = { EVERYONE: 'Everyone', DEVELOPERS: 'All Developers', SALES: 'All Sales Executives', SELECTED: 'Selected people' };
+export const MESSAGE_MAX = 5000;
 
 export const UPLOAD = { maxFiles: 5, maxBytes: 10 * 1024 * 1024, extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'avif', 'pdf', 'txt', 'csv', 'log', 'doc', 'docx', 'xls', 'xlsx', 'pptx', 'zip'] } as const;
 

@@ -10,6 +10,10 @@ import type { Auth } from './context.ts';
 export const effectivePermissions = (role: { key: string | null; permissions: { permission: string }[] }): Permission[] =>
   role.key === ADMIN_ROLE_KEY ? ALL_PERMISSIONS : role.permissions.map((x) => x.permission).filter(isPermission).filter((p) => !ADMIN_ONLY_PERMISSIONS.includes(p));
 
+/** What a person may do: their role's permissions, and bulk messaging when Admin allowed it for them. */
+export const personPermissions = (u: { bulkMessaging: boolean; role: Parameters<typeof effectivePermissions>[0] }): Permission[] =>
+  [...new Set([...effectivePermissions(u.role), ...(u.bulkMessaging ? ['messages.bulk' as const] : [])])];
+
 /** Nobody may hand out, or take control of, more access than they have themselves. */
 export function assertWithinOwnAccess(auth: Auth, perms: Permission[], message = 'You cannot grant permissions you do not have yourself.') {
   if (perms.some((p) => !auth.permissions.has(p))) throw forbidden(message);

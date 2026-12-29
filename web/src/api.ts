@@ -1,5 +1,5 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery } from '@tanstack/react-query';
-import type { AttendanceState, AttendanceTiming, LeaveHalf, LeaveStatus, LeaveType, LocationError, AppSettings, CustomerStatus, Permission, Priority, ProposalStatus, TicketCategory, TicketStatus, FollowUpKind, LeadKind, LeadSource, LeadStage, PermissionDef, RoleType, TicketSla } from '@sscc/shared';
+import type { AttendanceState, AttendanceTiming, LeaveHalf, LeaveStatus, LeaveType, LocationError, AppSettings, CustomerStatus, Permission, Priority, ProposalStatus, RequestType, TicketCategory, TicketStatus, FollowUpKind, LeadKind, LeadSource, LeadStage, PermissionDef, RoleType, TicketSla, MessageAudience } from '@sscc/shared';
 import { toast } from './ui.tsx';
 
 export class ApiError extends Error {
@@ -82,7 +82,7 @@ export interface FileInfo { id: string; fileName: string; mimeType: string; size
 export interface ActivityItem { id: string; type: string; summary: string; isInternal: boolean; actorType: 'USER' | 'CUSTOMER' | 'SYSTEM'; actorName: string; createdAt: string; ticket?: { number: string } | null; customer?: Person & { visible: boolean } }
 
 export interface TicketRow {
-  id: string; number: string; subject: string; category: TicketCategory; priority: Priority; status: TicketStatus; module: string; source: string; createdAt: string; lastActivityAt: string;
+  id: string; number: string; subject: string; category: TicketCategory; requestType: RequestType; priority: Priority; status: TicketStatus; module: string; source: string; createdAt: string; lastActivityAt: string;
   /** Set when the ticket was deleted in SocialSell: it is read-only and out of the usual lists. */
   deletedAt: string | null;
   customer: { id: string; name: string; company: string }; assignee: Person | null; _count: { replies: number; attachments: number };
@@ -92,22 +92,32 @@ export interface TicketRow {
 }
 /** Where a staff reply got to; NOT_SENT: only saved here, nothing could receive it. */
 export type ReplyDelivery = 'QUEUED' | 'DELIVERED' | 'FAILED' | 'NOT_SENT';
-export interface Reply { id: string; authorType: 'USER' | 'CUSTOMER'; authorName: string; /** The team member who recorded a customer's message; null when the customer sent it, and for staff replies. */ recordedBy: { id: string | null; name: string } | null; body: string; createdAt: string; attachments: FileInfo[]; /** Null for the customer's own message. */ delivery: ReplyDelivery | null }
+export interface Reply { id: string; authorType: 'USER' | 'CUSTOMER'; authorName: string; /** The team member who recorded a customer's message; null when the customer sent it, and for staff replies. */ recordedBy: { id: string | null; name: string } | null; /** Written by SocialSell's own support team, there. */ fromSocialSell: boolean; body: string; createdAt: string; attachments: FileInfo[]; /** Null for the customer's own message, and for one written in SocialSell. */ delivery: ReplyDelivery | null }
 export interface Note { id: string; author: Person; body: string; createdAt: string; attachments: FileInfo[] }
 export interface ProposalBrief { id: string; number: string; title: string; status: ProposalStatus; estimatedPrice: string | null; currency: string; estimatedDays?: number | null; createdAt: string }
 export interface Ticket extends Omit<TicketRow, 'customer' | '_count'> {
   description: string; resolution: string; externalRef: string | null; sourceTicketId: string | null; firstResponseAt: string | null; resolvedAt: string | null; closedAt: string | null; reopenCount: number; createdBy: Person | null;
   customer: { id: string; name: string; company: string; email: string; phone: string; plan: string; status: CustomerStatus; socialSellAccountId: string | null; accountManager: Person | null; /** Whether the person can open the customer's page. */ visible: boolean };
   replies: Reply[]; notes: Note[] | null; attachments: FileInfo[]; proposals: ProposalBrief[] | null; activity: ActivityItem[];
-  /** Indicative cost estimate shared with the customer; not a quote or an amount to pay. */
+  /** What the customer asked for in SocialSell: a catalogue service, or their own under "Other / Custom Service". */
+  service: { id: string; name: string; isActive: boolean } | null; customServiceName: string; customServiceDescription: string;
+  /** An indicative cost estimate from before proposals became the only quotation. Read-only. */
   estimateAmount: string | null; estimateCurrency: string | null; estimateNote: string; estimateUpdatedAt: string | null; estimateUpdatedBy: string | null;
-  /** Fixed fees for the customer to pay in SocialSell; feesAllowed is false for tickets not raised there. */
+  /** Fees for the customer to pay in SocialSell; feesAllowed is false for tickets not raised there. */
   fees: TicketFee[]; feesAllowed: boolean; paymentsEnabled: boolean;
+  /** The chosen service's fixed price, while it is not charged on this ticket. */
+  fixedPriceOffer: { name: string; amount: string; currency: string } | null;
+  /** Everything approved, paid and still to pay, as the server works it out. Null for those who may not see payments. */
+  balance: Balance | null;
 }
+interface BalanceTotal { currency: string; charged: string; paid: string; refunded: string; outstanding: string }
+export interface Balance extends Omit<BalanceTotal, 'currency'> { currency: string | null; eligible: boolean; reason: { code: string; message: string } | null; payableNow: string; combined: boolean; charges: { state: string }[]; otherCurrencies: BalanceTotal[] }
+/** GET /proposals/fees: what a ticket already charges, for the price of a proposal. */
+export interface TicketCharge { id: string; number: string; kind: 'FIXED_PRICE' | 'ADDITIONAL'; name: string; description: string; amount: string; currency: string; serviceId: string | null; paid: boolean; includedIn: { id: string; number: string } | null }
 /** A fixed fee admins set up, for staff to apply to tickets. */
 export interface SupportFee { id: string; name: string; description: string; amount: string; currency: string; isActive: boolean; _count?: { ticketFees: number } }
-/** A fee applied to a ticket: its own copy of the name and amount, and its payments. */
-export interface TicketFee { id: string; number: string; name: string; description: string; amount: string; currency: string; status: 'OPEN' | 'CANCELLED'; createdById: string | null; createdByName: string; cancelledAt: string | null; cancelledBy: string | null; createdAt: string; payments: PaymentInfo[] }
+/** A fee on a ticket: its own copy of the name and amount, whether the customer agreed to it, and its payments. */
+export interface TicketFee { id: string; number: string; kind: 'FIXED_PRICE' | 'ADDITIONAL'; supportFeeId: string | null; approval: 'PENDING' | 'APPROVED' | 'DECLINED'; approvalBy: string | null; /** `charged`: that quotation charges it now. */ includedIn: { id: string; number: string; charged: boolean } | null; name: string; description: string; amount: string; currency: string; status: 'OPEN' | 'CANCELLED'; createdById: string | null; createdByName: string; cancelledAt: string | null; cancelledBy: string | null; createdAt: string; payments: PaymentInfo[] }
 export interface CustomerRow { id: string; name: string; company: string; email: string; phone: string; socialSellAccountId: string | null; plan: string; status: CustomerStatus; purchaseDate: string | null; createdAt: string; accountManager: Person | null; _count: { tickets: number } }
 export interface Customer extends Omit<CustomerRow, '_count'> {
   notes: string; source: string; lastSyncedAt: string | null; createdBy: { name: string } | null;
@@ -142,7 +152,9 @@ type Match = { id: string; name: string; company: string; email: string; phone: 
 /** Customers a lead may already be. An email match the person cannot open is only reported as existing. */
 export interface LeadMatches { email: (Match & { visible: true }) | { visible: false } | null; others: Match[] }
 export interface Proposal extends ProposalBrief {
-  description: string; internalNotes: string; estimatedDays: number | null; sentAt: string | null; decidedAt: string | null; deliveredAt: string | null; customerId: string; ticketId: string | null; serviceId: string | null;
+  /** Fees of the ticket that the price already contains. */
+  includedFees: { id: string; number: string; name: string; amount: string; currency: string }[];
+  description: string; internalNotes: string; estimatedDays: number | null; sentAt: string | null; decidedAt: string | null; deliveredAt: string | null; customerId: string; ticketId: string | null; serviceId: string | null; /** A service outside the catalogue. */ customServiceName: string;
   customer: { id: string; name: string; company: string }; ticket: { id: string; number: string; subject: string } | null; service: Person | null; createdBy: Person; editable: boolean; /** The statuses this person may move it to. */ next: ProposalStatus[]; activity: ActivityItem[];
   /** Deleted (archived): kept for the record, hidden from the customer. */
   deletedAt: string | null; deletedByName: string | null; deletable: boolean;
@@ -151,24 +163,38 @@ export interface Proposal extends ProposalBrief {
   /** Delivery through the customer's SocialSell installation, and their response. */
   socialSell: {
     connected: boolean; installation: { name: string; canReceive: boolean } | null;
-    /** It must have one of the customer's SocialSell tickets before it can be sent. */ needsTicket: boolean;
+    /** Delivered without a ticket before SocialSell supported that, so it may not be shown there: it can be sent again. */ notShown: boolean;
     /** Decided there, which is final: changing it makes a new version. */ decided: boolean;
     deliveries: { type: string; status: 'PENDING' | 'DELIVERED' | 'FAILED'; attempts: number; deliveredAt: string | null; lastError: string | null; createdAt: string }[];
     viewedAt: string | null; decision: { status: 'ACCEPTED' | 'REJECTED'; by: 'customer' | 'staff'; name: string; at: string } | null;
   };
 }
-export interface Service { id: string; name: string; category: string; description: string; basePrice: string | null; /** What basePrice is in; the default currency does not change it. */ currency: string; estimatedDays: number | null; isActive: boolean; _count: { proposals: number } }
-export interface Notice { id: string; type: string; title: string; body: string; readAt: string | null; createdAt: string; ticket: { number: string } | null; proposal: { id: string } | null; lead?: { number: string } | null; customer: Person | null }
+export interface Service { id: string; name: string; category: string; description: string; basePrice: string | null; /** What basePrice is in; the default currency does not change it. */ currency: string; estimatedDays: number | null; isActive: boolean; /** Left out for someone who only makes technical proposals. */ _count?: { proposals: number; tickets: number } }
+export interface Notice { id: string; type: string; title: string; body: string; readAt: string | null; createdAt: string; ticket: { number: string } | null; proposal: { id: string } | null; lead?: { number: string } | null; /** Null once the person is no longer in it. */ conversation?: { id: string } | null; customer: Person | null }
+
+// ---------- Internal messages ----------
+export type ConversationKind = 'DIRECT' | 'GROUP' | 'ANNOUNCEMENT';
+/** Someone who can be written to. */
+export interface Colleague { id: string; name: string; role: string; roleType: RoleType }
+export interface Member { id: string; name: string; role: string; isActive: boolean }
+export interface ConversationRow { id: string; kind: ConversationKind; title: string; person: { id: string; name: string; isActive: boolean } | null; unread: number; lastMessageAt: string; last: { sender: string; mine: boolean; body: string; files: number } | null }
+export interface Conversation {
+  id: string; kind: ConversationKind; title: string; audience: MessageAudience | null; createdBy: Person; /** The other person of a direct conversation. */ person: Member | null;
+  /** Null for people who received an announcement: only its sender sees who else did. */ members: Member[] | null;
+  lastSeq: number; readSeq: number; canPost: boolean; canManage: boolean;
+}
+export interface ChatMessage { id: string; seq: number; body: string; createdAt: string; sender: Person; mine: boolean; replyTo: { id: string; seq: number; sender: string; body: string; files: number } | null; files: FileInfo[]; /** Your own: how many of the people it went to have read it. */ read: { by: number; of: number } | null }
+export interface FoundMessage { id: string; seq: number; createdAt: string; sender: string; mine: boolean; body: string; files: string[]; conversation: { id: string; kind: ConversationKind; title: string } }
 export interface Role { id: string; key: string | null; name: string; description: string; isSystem: boolean; type: RoleType; permissions: Permission[]; /** Stored but without effect: from a removed feature, or Admin's alone. */ kept: string[]; updatedAt: string; assignable: boolean; _count: { users: number } }
 /** Every permission the server has, new ones marked; and those it no longer has, which roles may still hold. */
 export interface PermissionList { permissions: (PermissionDef & { isNew: boolean; addedAt: string | null })[]; retired: { key: string; module: string; label: string; retiredAt: string | null }[] }
-export interface User { id: string; name: string; email: string; isActive: boolean; /** On the person's own page: whether you may change them (they have no more access than you). */ editable?: boolean; mustChangePassword: boolean; lastLoginAt: string | null; createdAt: string; role: { id: string; name: string; key: string | null }; _count: { assignedTickets: number } }
+export interface User { id: string; name: string; email: string; isActive: boolean; /** Allowed by Admin for this person. Admins always may. */ bulkMessaging: boolean; /** On the person's own page: whether you may change them (they have no more access than you). */ editable?: boolean; mustChangePassword: boolean; lastLoginAt: string | null; createdAt: string; role: { id: string; name: string; key: string | null }; _count: { assignedTickets: number } }
 export interface ManagerStat { id: string; name: string; isActive: boolean; assigned: number; open: number; urgent: number; completed: number; avgHours: number | null; avgFirstResponseHours: number | null; overdue: number; slaMet: number; slaMissed: number }
 export interface Breakdown { byStatus: { status: TicketStatus; count: number }[]; byPriority: { priority: Priority; count: number }[]; totals: { total: number; new: number; pending: number; inProgress: number; completed: number; urgent: number } }
 export type PaymentStatus = 'PENDING' | 'SUCCESSFUL' | 'FAILED' | 'REFUNDED';
 export type PaymentProviderName = 'mock' | 'razorpay';
 /** A payment through the configured provider. References and amounts only. */
-export interface PaymentInfo { id: string; provider: PaymentProviderName; providerLabel: string; mode: 'test' | 'live'; orderId: string; paymentId: string | null; amount: string; currency: string; status: PaymentStatus; method: string | null; bank: string | null; failureReason: string | null; refundedAmount: string; paidAt: string | null; failedAt: string | null; refundedAt: string | null; createdAt: string; updatedAt: string }
+export interface PaymentInfo { id: string; provider: PaymentProviderName; providerLabel: string; mode: 'test' | 'live'; orderId: string; paymentId: string | null; /** One of several charges paid with the same order. */ combined: boolean; amount: string; currency: string; status: PaymentStatus; method: string | null; bank: string | null; failureReason: string | null; refundedAmount: string; paidAt: string | null; failedAt: string | null; refundedAt: string | null; createdAt: string; updatedAt: string }
 /** GET /payments/settings (admins). Never contains a secret, only whether each is set. */
 export interface PaymentSettings {
   provider: PaymentProviderName | 'none'; mode: 'test' | 'live'; ready: boolean; problems: string[]; warnings: string[]; environment: string; methods: string[];

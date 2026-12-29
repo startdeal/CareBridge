@@ -12,6 +12,7 @@ import { useCan } from '../session.tsx';
 const target = (n: Notice, can: (p: Permission) => boolean) =>
   n.type === 'INTEGRATION_FAILED' && !n.proposal && can('settings.manage') ? '/settings?tab=activity'
     : (n.type === 'INTEGRATION_FAILED' || n.type === 'PAYMENT_MISMATCH') && n.proposal && can('services.view') ? `/services?proposal=${n.proposal.id}`
+    : n.type === 'MESSAGE_RECEIVED' ? (n.conversation ? `/messages/${n.conversation.id}` : null)
     : n.lead && can('leads.view') ? `/leads/${n.lead.number}`
     : n.ticket && can('tickets.view') ? `/tickets/${n.ticket.number}`
       : n.type === 'TICKETS_BULK_ASSIGNED' && can('tickets.view') ? '/tickets?open=1&assignee=me'
@@ -24,9 +25,9 @@ const target = (n: Notice, can: (p: Permission) => boolean) =>
 export function NoticeList({ items, onOpen }: { items: Notice[]; onOpen?: () => void }) {
   const go = useNavigate();
   const can = useCan();
-  const about = [can('tickets.view') && 'new tickets, assignments and replies', can('leads.view') && 'leads given to you and follow-ups that are due'].filter(Boolean).join(', and ');
+  const about = [can('tickets.view') && 'new tickets, assignments and replies', can('leads.view') && 'leads given to you and follow-ups that are due', 'messages from your team'].filter(Boolean).join(', and ');
   const mark = useAction((x: { id: string; read: boolean }) => api.patch(`/notifications/${x.id}`, { read: x.read }));
-  if (!items.length) return <Empty icon={Bell} title="Nothing here">{about && `You'll be told about ${about}.`}</Empty>;
+  if (!items.length) return <Empty icon={Bell} title="Nothing here">{`You'll be told about ${about}.`}</Empty>;
   return (
     <ul>
       {items.map((n) => (

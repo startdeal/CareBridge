@@ -8,6 +8,7 @@ const r = await transaction((tx) => syncHistoricalProposals(tx, { type: 'SYSTEM'
 console.log(`Checked ${r.checked} sent proposals of SocialSell customers.`);
 for (const q of r.queued) console.log(`  ${apply ? 'queued' : 'would send'} ${q.number}: ${[q.sent && 'the proposal', q.status && 'its current status'].filter(Boolean).join(' and ')}`);
 for (const s of r.skipped) console.log(`  skipped ${s.number}: ${s.reason}`);
-if (!r.queued.length) console.log('  SocialSell already has every one.');
+for (const n of r.waiting) console.log(`  on its way ${n}`);
+if (!r.queued.length) console.log('  Nothing to send.');
 else if (!apply) console.log('Nothing was sent. Run again with --apply to send them.');
 await prisma.$disconnect();

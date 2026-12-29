@@ -24,6 +24,10 @@ erDiagram
   Customer ||--o{ CustomerFollowUp : "is followed up"
   User ||--o{ SalesTarget : "aims for"
   User ||--o{ Notification : receives
+  Conversation ||--o{ ConversationParticipant : includes
+  User ||--o{ ConversationParticipant : "takes part as"
+  Conversation ||--o{ ConversationMessage : holds
+  ConversationMessage ||--o{ ConversationFile : has
   Customer ||--o{ OutboundEvent : "is told"
   OutboundEvent ||--o{ WebhookDelivery : "is sent by"
   WebhookEndpoint ||--o{ WebhookDelivery : receives
@@ -40,25 +44,29 @@ erDiagram
 |---|---|---|
 | `Role`, `RolePermission` | Roles and their permissions | Built-in roles have a `key` (`ADMIN`, `MANAGER`). Admin's permissions are not stored: it always has all |
 | `Permission` | The permissions the app declares ([PERMISSIONS.md](PERMISSIONS.md)) | Updated when the server starts; rows are never deleted. `reviewedAt` is null while it is new to Admins, `retiredAt` is set once the app no longer has it. `RolePermission.permission` holds the same key |
-| `User` | Team members | `email` unique; only a password hash is stored |
+| `User` | Team members | `email` unique; only a password hash is stored. `bulkMessaging`: Admin allowed this person to create message groups and send bulk messages |
 | `Session` | Signed-in sessions | The ID is a hash of the cookie |
 | `Customer` | Customers | `socialSellAccountId` unique: the link to SocialSell |
 | `CustomerNote`, `TicketNote` | Internal notes | Separate tables, never read by the integration |
 | `Lead`, `LeadActivity` | Possible sales and their history | `kind` and `forCustomerId` mark a further sale to an existing customer. `expectedValue` is an estimate, never revenue |
 | `CustomerFollowUp` | Onboarding, renewals, satisfaction checks | `remindedAt` stops a second reminder; a new date clears it |
 | `SalesTarget` | Monthly targets | One per person and month. Revenue is not stored: it is counted from `Payment` |
-| `Ticket` | Requests | `number` unique (`SS-2026-00001`). `priority` and `status` are separate. `externalRef` unique: SocialSell's ticket ID. `deletedAt`: deleted in SocialSell, kept read-only and left out of lists and counts. `sourceUpdatedAt`: time of the last SocialSell edit applied |
+| `Ticket` | Requests | `number` unique (`SS-2026-00001`). `priority` and `status` are separate. `externalRef` unique: SocialSell's ticket ID. `deletedAt`: deleted in SocialSell, kept read-only and left out of lists and counts. `sourceUpdatedAt`: time of the last SocialSell edit applied. `serviceId` or `customServiceName`: what the customer asked for. `estimate…`: from before proposals were the only quotation, read-only |
 | `TicketReply` | Conversation the customer can see | |
 | `Attachment` | File details | Files are in `UPLOAD_DIR`. A set `noteId` makes one private |
 | `Counter` | Yearly ticket and proposal numbers | |
-| `Service` | Catalogue of what you offer | |
-| `Proposal` | Offers to customers | `number` unique (`SP-2026-00001`). `internalNotes` is private |
+| `Service` | Catalogue of what you offer | The master catalogue, also sent to SocialSell. `name` unique |
+| `Proposal` | Offers to customers | `number` unique (`SP-2026-00001`). `internalNotes` is private. `serviceId`, or `customServiceName` for a service outside the catalogue |
 | `SupportFee` | Admins' list of fixed fees | `name` unique |
-| `TicketFee` | A fee applied to a ticket | `number` unique (`SF-2026-00001`). Name and amount are copied, so later changes to the list do not alter it |
-| `Payment` | A customer's payment for one proposal or one ticket fee | `orderId` and `providerPaymentId` unique; at most one pending per proposal or fee. `amount` and `refundedAmount` have two decimals. No card or account details |
+| `TicketFee` | A fee on a ticket: the fixed price of the chosen service (`kind` `FIXED_PRICE`, one open per ticket) or an additional one, with the customer's `approval`. `includedInId`: the proposal whose price contains it | `number` unique (`SF-2026-00001`). Name and amount are copied, so later changes to the list do not alter it |
+| `PaymentGroup` | One order for several charges of a ticket, with the provider's own order and payment ID and the total | `orderId` and `providerPaymentId` unique. Each charge has its own `Payment` with `groupId` |
+| `Payment` | A customer's payment for one proposal or one ticket fee | In a group the IDs have the charge's number behind them (`order_x:SF-2026-00001`). `orderId` and `providerPaymentId` unique; at most one pending per proposal or fee. `amount` and `refundedAmount` have two decimals. No card or account details |
 | `PaymentWebhookEvent` | Provider webhook events already handled, and refunds under way | The ID is `<provider>:<event ID>`, so a repeat is never applied twice |
 | `Activity` | Customer timeline and ticket history | `isInternal` entries need the notes permission |
-| `Notification` | Alerts in the app | |
+| `Notification` | Alerts in the app | `conversationId`: about internal messages; at most one unread per person and conversation |
+| `Conversation` | Internal messages between team members: direct, group or bulk (`ANNOUNCEMENT`) | Separate tables, never read by the integration. `uniqueKey` allows one direct conversation per pair, and stops a repeated request from creating a second group or bulk message. `lastSeq`: number of the latest message |
+| `ConversationParticipant` | Who is in it, and how far they have read | One per person and conversation. Unread is `lastSeq` minus `lastReadSeq`. `leftAt`: removed, without access; the row stays. `joinedSeq`: the latest message when they came in |
+| `ConversationMessage`, `ConversationFile` | Messages and their files | `seq` counts from 1 in each conversation. `clientId` is unique per sender and conversation, so a repeat is not stored twice. Never edited or deleted. Files are in `UPLOAD_DIR` |
 | `AuditLog` | Who changed what, and when | |
 | `Setting` | Company name, currency, plans, modules, the attendance office area and the working hours | `attendance.office` (latitude, longitude, radius) and `attendance.hours` (start, end, time zone) and `attendance.developersFrom` (when attendance began to cover Developers, so earlier days are not shown as missed) are read only by the attendance service and are not sent with the general settings |
 | `Attendance` | A Sales Executive's or Developer's working day | One per person and `date` (in `timeZone`: the company's, from `attendance.hours`, or `Asia/Kolkata` until Admin saves the hours; days from earlier versions may have the device's). `punchInAt`/`punchOutAt` are server times; a check keeps punch-out after punch-in. `timing`, `onTimeUntil` and `lateUntil` keep the punch-in result and the times it was judged by (null for days before time rules existed) |
@@ -68,7 +76,7 @@ erDiagram
 | `LeaveRequest` | Leave asked for, and the decision | Whole days, `startDate` to `endDate` included; a check keeps them in order. `days` leaves out Sundays (requests decided before that rule keep their count). `status` `WITHDRAWN`: taken back by the employee while pending, kept as history. `CANCELLED`: approved, then cancelled by Admin (`cancelledById`, `cancelledAt`, `cancelReason`); the approval stays. `half` (`FIRST`, `SECOND`) makes it half of a single day; null for whole days |
 | `ApiKey` | Keys for SocialSell | Key hashed; signing secret encrypted |
 | `IdempotencyRecord` | Recent SocialSell requests | Stops repeats from acting twice. Kept 7 days |
-| `OutboundEvent` | What SocialSell should be told | `seq` gives the order |
+| `OutboundEvent` | What SocialSell should be told | `seq` gives the order. About a customer, or (`serviceId`) about a catalogue service and then no customer, ticket or proposal; a check enforces it |
 | `WebhookEndpoint`, `WebhookDelivery` | Where events go, and each attempt. A delivery goes to an older endpoint or to one installation, never both | Secret encrypted. A trigger refuses a delivery to an installation the ticket did not come from |
 | `Company`, `Installation` | Businesses using SocialSell, and each copy of it, with the URL its ticket updates go to | Triggers fill in `companyId` on customers and tickets, and stop them changing company |
 | `InstallationCredential` | Webhook keys | Key hashed; signing secret encrypted |

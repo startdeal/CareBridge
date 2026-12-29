@@ -15,6 +15,7 @@ import { companiesRouter, installationsRouter, webhookMonitorRouter } from './ro
 import { customersRouter } from './routes/customers.ts';
 import { leadsRouter } from './routes/leads.ts';
 import { auditRouter, dashboardRouter, reportsRouter } from './routes/insights.ts';
+import { messagesRouter } from './routes/messages.ts';
 import { notificationsRouter } from './routes/notifications.ts';
 import { paymentsRouter, proposalsRouter, servicesRouter } from './routes/services.ts';
 import { settingsRouter } from './routes/settings.ts';
@@ -52,6 +53,7 @@ export function createApp() {
   api.use('/proposals', proposalsRouter);
   api.use('/payments', paymentsRouter);
   api.use('/notifications', notificationsRouter);
+  api.use('/messages', messagesRouter);
   api.use('/reports', reportsRouter);
   api.use('/users', usersRouter);
   api.use('/roles', rolesRouter);

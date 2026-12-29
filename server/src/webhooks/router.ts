@@ -9,7 +9,8 @@ import { authenticate, readHeaders, Unauthenticated } from './credentials.ts';
 import { MAX_BODY_BYTES, parseEvent } from './events.ts';
 import { receiveCustomerFile, removeCustomerFile } from './handlers.ts';
 import { UPLOAD } from '@sscc/shared';
-import { handleProviderWebhook, mockCheckoutForInstallation, orderForInstallation, statusForInstallation, verifyFromInstallation, type PaymentRef } from '../services/payments.ts';
+import { balanceForInstallation, handleProviderWebhook, mockCheckoutForInstallation, orderForInstallation, statusForInstallation, verifyFromInstallation, type PaymentRef } from '../services/payments.ts';
+import { combinedOrder, combinedStatus, mockCheckoutCombined, verifyCombined, type GroupRef } from '../services/payment-groups.ts';
 import { PROVIDER_NAMES } from '../services/payment-providers/index.ts';
 import { enqueue } from './queue.ts';
 import { retryAfterSeconds, withinRate } from './rate.ts';
@@ -54,22 +55,32 @@ webhooksRouter.post('/socialsell', measure, (req, res, next) => {
  * Paying an accepted proposal or a ticket fee (docs/PAYMENTS.md). SocialSell's server calls these with the same
  * installation key and signature as events, and gets an answer straight away: the order to open the provider's
  * checkout with, the verified outcome, the current status, and (mock payments only) the simulated checkout. Each
- * names exactly one proposal (proposalId) or fee (feeId). All are safe to repeat.
+ * names exactly one proposal (proposalId) or fee (feeId), or, with "combined": true, everything a ticket's customer
+ * can pay now (ticketId and requesterId). "balance" says what that is, and why when it is nothing. All are safe to repeat.
  */
 const ref = { proposalId: z.uuid().optional(), feeId: z.uuid().optional(), requesterId: z.string().min(1).max(200).optional(), ticketId: z.string().min(1).max(200).optional() };
-const oneOf = (d: { proposalId?: string; feeId?: string }) => !!d.proposalId !== !!d.feeId;
-const named = { message: 'Name either proposalId or feeId.', path: ['proposalId'] };
+const payable = { ...ref, combined: z.literal(true).optional() };
+type Payable = PaymentRef & { combined?: true };
+const oneOf = (d: Payable) => (d.combined ? !d.proposalId && !d.feeId && !!d.ticketId && !!d.requesterId : !!d.proposalId !== !!d.feeId);
+const named = { message: 'Name either proposalId or feeId, or combined with ticketId and requesterId.', path: ['proposalId'] };
+/** The combined call, or the one for a single proposal or fee. */
+const either = <D extends Payable, R>(one: (i: string, d: Omit<D, 'combined'>) => Promise<R>, all: (i: string, d: Omit<D, 'combined' | 'proposalId' | 'feeId'> & GroupRef) => Promise<unknown>) =>
+  (i: string, { combined, ...d }: D): Promise<unknown> => (combined ? all(i, d as unknown as Omit<D, 'combined' | 'proposalId' | 'feeId'> & GroupRef) : one(i, d));
 const providerId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
 const paymentCalls = {
-  order: { schema: z.strictObject(ref).refine(oneOf, named), run: (installationId: string, d: PaymentRef) => orderForInstallation(installationId, d) },
-  status: { schema: z.strictObject(ref).refine(oneOf, named), run: (installationId: string, d: PaymentRef) => statusForInstallation(installationId, d) },
+  order: { schema: z.strictObject(payable).refine(oneOf, named), run: either<Payable, unknown>(orderForInstallation, combinedOrder) },
+  status: { schema: z.strictObject(payable).refine(oneOf, named), run: either<Payable, unknown>(statusForInstallation, combinedStatus) },
+  balance: {
+    schema: z.strictObject(ref).refine((d) => (d.proposalId || d.feeId ? !d.proposalId !== !d.feeId : !!d.ticketId), { message: 'Name ticketId, proposalId or feeId.', path: ['ticketId'] }),
+    run: (installationId: string, d: PaymentRef) => balanceForInstallation(installationId, d),
+  },
   verify: {
-    schema: z.strictObject({ ...ref, orderId: providerId, providerPaymentId: providerId, signature: z.string().regex(/^[a-f0-9]{64}$/) }).refine(oneOf, named),
-    run: (installationId: string, d: Parameters<typeof verifyFromInstallation>[1]) => verifyFromInstallation(installationId, d),
+    schema: z.strictObject({ ...payable, orderId: providerId, providerPaymentId: providerId, signature: z.string().regex(/^[a-f0-9]{64}$/) }).refine(oneOf, named),
+    run: either<Payable & { orderId: string; providerPaymentId: string; signature: string }, unknown>(verifyFromInstallation, verifyCombined),
   },
   'mock-checkout': {
-    schema: z.strictObject({ ...ref, orderId: providerId, outcome: z.enum(['success', 'failure']), method: z.enum(PAYMENT_METHODS).optional(), bank: z.string().regex(/^[A-Z0-9_]{2,20}$/).optional() }).refine(oneOf, named),
-    run: (installationId: string, d: Parameters<typeof mockCheckoutForInstallation>[1]) => mockCheckoutForInstallation(installationId, d),
+    schema: z.strictObject({ ...payable, orderId: providerId, outcome: z.enum(['success', 'failure']), method: z.enum(PAYMENT_METHODS).optional(), bank: z.string().regex(/^[A-Z0-9_]{2,20}$/).optional() }).refine(oneOf, named),
+    run: either<Payable & { orderId: string; outcome: 'success' | 'failure'; method?: string; bank?: string }, unknown>(mockCheckoutForInstallation, (i, d) => mockCheckoutCombined(i, d, config.payments.methods)),
   },
 } as const;
 for (const [name, call] of Object.entries(paymentCalls)) {

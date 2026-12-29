@@ -1,19 +1,23 @@
 import { PROPOSAL_LABEL, nextProposalStatuses, nextTechnicalStatuses, type NotificationType, type ProposalStatus } from '@sscc/shared';
 import { publicProposal } from '../integration/serializers.ts';
-import { badRequest, conflict, forbidden } from '../lib/errors.ts';
+import { AppError, badRequest, conflict, forbidden } from '../lib/errors.ts';
 import { assertWholeAmount } from '../lib/money.ts';
 import type { Prisma, Tx } from '../lib/prisma.ts';
+import { closeOrders, covers, lockProposal, lockTicketCharges, settledWhere } from './charges.ts';
 import type { Actor } from './context.ts';
+import { checkIncludedFees, includedFeesChanged, setIncludedFees } from './fees.ts';
 import { addActivity, audit, diff, emitEvent, nextNumber, notify } from './records.ts';
 import { usersWith } from './roles.ts';
-import { queuePaymentForInstallation, queueProposalDeleted, queueProposalForInstallation, queueProposalWithdrawn } from '../webhooks/outbound.ts';
+import { failedWhere, isShownInSocialSell, NOT_SENT, queuePaymentForInstallation, queueProposalDeleted, queueProposalForInstallation, queueProposalWithdrawn, REPLACED } from '../webhooks/outbound.ts';
 import { syncFromProposal } from './tickets.ts';
 
 const include = { customer: { select: { id: true, name: true, socialSellAccountId: true } }, ticket: { select: { id: true, number: true, externalRef: true, assigneeId: true, customerId: true } } } satisfies Prisma.ProposalInclude;
 
 export interface ProposalInput {
-  customerId: string; ticketId?: string | null; serviceId?: string | null; title: string; description: string;
+  customerId: string; ticketId?: string | null; serviceId?: string | null; /** For a service outside the catalogue. */ customServiceName?: string; title: string; description: string;
   estimatedPrice?: number | null; currency: string; estimatedDays?: number | null; internalNotes: string;
+  /** Unpaid fees of the ticket whose amounts the price already contains. */
+  includedFeeIds?: string[];
 }
 
 export async function assertTicketBelongs(tx: Tx, ticketId: string, customerId: string) {
@@ -21,24 +25,37 @@ export async function assertTicketBelongs(tx: Tx, ticketId: string, customerId: 
   if (t?.customerId !== customerId) throw badRequest('That ticket belongs to a different customer.');
 }
 
-export async function createProposal(tx: Tx, actor: Actor, input: ProposalInput) {
+/** Prices are only ever the ones entered: none is taken from the catalogue or from the customer's request. */
+export async function createProposal(tx: Tx, actor: Actor, { includedFeeIds, ...input }: ProposalInput) {
   if (input.ticketId) await assertTicketBelongs(tx, input.ticketId, input.customerId);
-  const p = await tx.proposal.create({ data: { ...input, number: await nextNumber(tx, 'SP'), createdById: actor.id! } });
+  if (includedFeeIds?.length) await lockTicketCharges(tx, [input.ticketId]);
+  const p = await tx.proposal.create({ data: { ...input, customServiceName: input.serviceId ? '' : input.customServiceName, number: await nextNumber(tx, 'SP'), createdById: actor.id! } });
+  if (includedFeeIds?.length) await setIncludedFees(tx, p, includedFeeIds);
   await addActivity(tx, actor, { customerId: p.customerId, ticketId: p.ticketId, proposalId: p.id, type: 'PROPOSAL_CREATED', summary: `Proposal ${p.number} created: ${p.title}` });
   await audit(tx, actor, 'proposal.create', 'Proposal', { id: p.id, name: p.number });
   return p;
 }
 
-export async function updateProposal(tx: Tx, actor: Actor, id: string, data: Partial<Omit<ProposalInput, 'customerId'>>) {
+export async function updateProposal(tx: Tx, actor: Actor, id: string, input: Partial<Omit<ProposalInput, 'customerId'>>) {
+  await lockProposal(tx, id);
   const p = await tx.proposal.findUniqueOrThrow({ where: { id } });
+  const { includedFeeIds, ...data } = input;
+  if (data.serviceId) data.customServiceName = '';
+  // A catalogue service's price does not carry over to a custom one: its price has to be entered.
+  if (data.serviceId === null && p.serviceId && data.estimatedPrice === undefined) data.estimatedPrice = null;
   if (p.deletedAt) throw conflict(`Proposal ${p.number} was deleted and can no longer be changed.`, 'PROPOSAL_DELETED');
   const changes = diff(p, data);
+  const included = (await tx.ticketFee.findMany({ where: { includedInId: id }, select: { id: true } })).map((f) => f.id).sort();
+  // The fees belong to the ticket: another ticket starts without any.
+  const fees = includedFeeIds ?? ('ticketId' in changes ? [] : undefined);
+  if (fees && String([...new Set(fees)].sort()) !== String(included)) changes.includedFees = { from: included, to: fees };
   if (!Object.keys(changes).length) return;
   // What the customer has been shown must not change underneath them; private notes can.
   if (p.status !== 'DRAFT' && Object.keys(changes).some((k) => k !== 'internalNotes')) throw conflict('Only draft proposals can be edited. Move it back to Draft first.');
   if ('estimatedPrice' in changes || 'currency' in changes) assertWholeAmount(data.estimatedPrice === undefined ? p.estimatedPrice : data.estimatedPrice, data.currency ?? p.currency, 'estimatedPrice');
   if (data.ticketId) await assertTicketBelongs(tx, data.ticketId, p.customerId);
-  await tx.proposal.update({ where: { id }, data });
+  const next = await tx.proposal.update({ where: { id }, data });
+  if (changes.includedFees) await setIncludedFees(tx, next, fees!);
   await audit(tx, actor, 'proposal.update', 'Proposal', { id, name: p.number }, { fields: Object.keys(changes) });
 }
 
@@ -47,7 +64,7 @@ export async function updateProposal(tx: Tx, actor: Actor, id: string, data: Par
  * a decision, and the people who manage proposals are told when one is sent.
  */
 export async function setProposalStatus(tx: Tx, actor: Actor, id: string, to: ProposalStatus, o: { technical?: boolean } = {}) {
-  await tx.$queryRaw`SELECT "id" FROM "Proposal" WHERE "id" = ${id} FOR UPDATE`;
+  await lockProposal(tx, id);
   const p = await tx.proposal.findUniqueOrThrow({ where: { id }, include });
   if (p.status === to) return p;
   if (p.deletedAt) throw conflict(`Proposal ${p.number} was deleted, so its status can no longer change.`, 'PROPOSAL_DELETED');
@@ -58,7 +75,12 @@ export async function setProposalStatus(tx: Tx, actor: Actor, id: string, to: Pr
     throw conflict(`Proposal ${p.number} has been paid, so it cannot go back to draft. Create a new proposal instead.`, 'PROPOSAL_PAID');
   }
   if (to === 'DRAFT' && (await isDecidedInSocialSell(tx, p))) throw conflict(`${p.number} already has a decision, so it cannot be changed. Make a new version instead.`, 'PROPOSAL_DECIDED');
-  if (to === 'SENT') assertWholeAmount(p.estimatedPrice, p.currency, 'estimatedPrice');
+  if (to === 'SENT') {
+    // What the customer accepts is the final price, so there has to be one.
+    if (p.estimatedPrice == null) throw new AppError(422, 'PROPOSAL_INCOMPLETE', 'Enter the final price and a description before sending this proposal to the customer.');
+    assertWholeAmount(p.estimatedPrice, p.currency, 'estimatedPrice');
+    await checkIncludedFees(tx, p);
+  }
   const at = new Date();
   // A cancelled proposal is no longer offered for payment. A payment the provider still completes later is recorded.
   if (to === 'CANCELLED') await closePendingPayments(tx, id, 'The proposal was cancelled');
@@ -90,6 +112,10 @@ export async function setProposalStatus(tx: Tx, actor: Actor, id: string, to: Pr
   if (p.ticketId && released && !(await tx.proposal.count({ where: { ticketId: p.ticketId, status: 'SENT', deletedAt: null, id: { not: id } } }))) {
     await syncFromProposal(tx, actor, p.ticketId, 'UNDER_REVIEW', ['PROPOSAL_SENT', 'AWAITING_APPROVAL']);
   }
+  // The fees in its price are charged by the proposal while it is offered or accepted, and by themselves otherwise.
+  const charges = async (status: string) => covers({ status, deletedAt: null, payments: await tx.payment.findMany({ where: { proposalId: id, ...settledWhere }, select: { id: true }, take: 1 }) });
+  const now = await charges(to);
+  if (now !== (await charges(p.status))) await includedFeesChanged(tx, id, now);
   return next;
 }
 
@@ -108,7 +134,7 @@ export async function isDecidedInSocialSell(db: Tx, p: { id: string; status: str
  * Returns the proposal to continue with.
  */
 export async function draftAgain(tx: Tx, actor: Actor, id: string, o: { technical?: boolean } = {}) {
-  await tx.$queryRaw`SELECT "id" FROM "Proposal" WHERE "id" = ${id} FOR UPDATE`;
+  await lockProposal(tx, id);
   const p = await tx.proposal.findUniqueOrThrow({ where: { id } });
   if (p.deletedAt || o.technical || !(await isDecidedInSocialSell(tx, p))) return { ...(await setProposalStatus(tx, actor, id, 'DRAFT', o)), created: false };
   const last = await tx.auditLog.findFirst({ where: { entityType: 'Proposal', entityId: id, action: 'proposal.revise' }, orderBy: { createdAt: 'desc' }, select: { details: true } });
@@ -119,8 +145,9 @@ export async function draftAgain(tx: Tx, actor: Actor, id: string, o: { technica
   const own = await tx.activity.count({ where: { proposalId: id, actorType: 'CUSTOMER', type: { in: ['PROPOSAL_ACCEPTED', 'PROPOSAL_REJECTED'] } } });
   if (!own) await queueProposalWithdrawn(tx, id, actor);
   const next = await createProposal(tx, actor, {
-    customerId: p.customerId, ticketId: p.ticketId, serviceId: p.serviceId, title: p.title, description: p.description,
+    customerId: p.customerId, ticketId: p.ticketId, serviceId: p.serviceId, customServiceName: p.customServiceName, title: p.title, description: p.description,
     estimatedPrice: p.estimatedPrice == null ? null : Number(p.estimatedPrice), currency: p.currency, estimatedDays: p.estimatedDays, internalNotes: p.internalNotes,
+    includedFeeIds: (await tx.ticketFee.findMany({ where: { includedInId: id, status: 'OPEN', payments: { none: settledWhere } }, select: { id: true } })).map((f) => f.id),
   });
   await addActivity(tx, actor, { customerId: p.customerId, ticketId: p.ticketId, proposalId: id, type: 'PROPOSAL_REVISED', summary: `Proposal ${p.number} is being revised as ${next.number}` });
   await audit(tx, actor, 'proposal.revise', 'Proposal', { id, name: p.number }, { newId: next.id, 'New version': next.number });
@@ -135,27 +162,33 @@ export async function draftAgain(tx: Tx, actor: Actor, id: string, o: { technica
  * copies were superseded.
  */
 export async function resendProposal(tx: Tx, actor: Actor, id: string) {
-  await tx.$queryRaw`SELECT "id" FROM "Proposal" WHERE "id" = ${id} FOR UPDATE`;
+  await lockProposal(tx, id);
   const p = await tx.proposal.findUniqueOrThrow({ where: { id }, select: { number: true, status: true, deletedAt: true } });
   if (p.deletedAt) throw conflict(`Proposal ${p.number} was deleted.`, 'PROPOSAL_DELETED');
   if (p.status !== 'SENT') throw conflict(`Only a proposal waiting for the customer can be sent again; ${p.number} is ${PROPOSAL_LABEL[p.status].toLowerCase()}.`, 'PROPOSAL_NOT_OPEN');
-  const superseded = await tx.webhookDelivery.updateMany({
-    where: { status: 'PENDING', installationId: { not: null }, event: { proposalId: id } },
-    data: { status: 'FAILED', lastError: `Replaced by a new copy sent by ${actor.name}` },
-  });
+  const old = await replaceCopies(tx, actor, id);
   if (!(await queueProposalForInstallation(tx, 'proposal.sent', id, 'SENT', actor))) throw conflict('This customer cannot receive proposals in SocialSell (added in CareBridge, or no update address).', 'NOT_CONNECTED');
+  await old.sendPayments();
   await audit(tx, actor, 'proposal.resend', 'Proposal', { id, name: p.number });
-  return superseded.count;
+  return old.count;
 }
 
-/** Pending orders are no longer offered (a late capture is still recorded as paid). */
-async function closePendingPayments(tx: Tx, proposalId: string, reason: string) {
-  const pending = await tx.payment.findMany({ where: { proposalId, status: 'PENDING' }, select: { id: true } });
-  for (const p of pending) {
-    await tx.payment.update({ where: { id: p.id }, data: { status: 'FAILED', failedAt: new Date(), failureReason: reason } });
-    await queuePaymentForInstallation(tx, p.id); // SocialSell stops offering the checkout too
-  }
+/**
+ * Marks what has not reached SocialSell about a proposal as replaced, before a fresh copy is queued: everything still
+ * waiting (it would hold the fresh copy back), and what failed. Payment updates among what was waiting are not part of the fresh copy, so
+ * sendPayments() queues them again after it, as the payments are now.
+ */
+async function replaceCopies(tx: Tx, actor: Actor, proposalId: string) {
+  const old = await tx.webhookDelivery.findMany({
+    where: { installationId: { not: null }, event: { proposalId }, OR: [{ status: 'PENDING' }, { AND: [failedWhere, { event: { type: { not: 'proposal.payment.updated' } } }] }] },
+    select: { id: true, event: { select: { type: true, payload: true } } },
+  });
+  const { count } = await tx.webhookDelivery.updateMany({ where: { id: { in: old.map((d) => d.id) }, status: { not: 'DELIVERED' } }, data: { status: 'FAILED', lastError: `${REPLACED} a new copy sent by ${actor.name}` } });
+  const payments = new Set(old.filter((d) => d.event.type === 'proposal.payment.updated').map((d) => (d.event.payload as { payment: { id: string } }).payment.id));
+  return { count, sendPayments: async () => { for (const id of payments) await queuePaymentForInstallation(tx, id); } };
 }
+
+const closePendingPayments = (tx: Tx, proposalId: string, reason: string) => closeOrders(tx, { proposalId }, reason);
 
 /**
  * Deletes (archives) a proposal: it stays in the database with its history, audit entries and payments, but is left
@@ -163,7 +196,7 @@ async function closePendingPayments(tx: Tx, proposalId: string, reason: string) 
  * visible with the status Cancelled. Refused once it has been paid. The caller checks who may do it.
  */
 export async function deleteProposal(tx: Tx, actor: Actor, id: string, reason: string) {
-  await tx.$queryRaw`SELECT "id" FROM "Proposal" WHERE "id" = ${id} FOR UPDATE`;
+  await lockProposal(tx, id);
   const p = await tx.proposal.findUniqueOrThrow({ where: { id }, select: { id: true, number: true, title: true, status: true, sentAt: true, deletedAt: true, customerId: true, ticketId: true } });
   if (p.deletedAt) return false;
   const paid = await tx.payment.findFirst({ where: { proposalId: id, status: 'SUCCESSFUL' }, select: { id: true } });
@@ -173,35 +206,38 @@ export async function deleteProposal(tx: Tx, actor: Actor, id: string, reason: s
   await addActivity(tx, actor, { customerId: p.customerId, ticketId: p.ticketId, proposalId: id, type: 'PROPOSAL_DELETED', summary: `Proposal ${p.number} deleted: ${p.title}${reason ? ` (${reason})` : ''}`, isInternal: true });
   await audit(tx, actor, 'proposal.delete', 'Proposal', { id, name: p.number }, { status: p.status, ...(reason ? { reason } : {}) });
   // Earlier copies not delivered yet are not sent after the deletion.
-  await tx.webhookDelivery.updateMany({ where: { status: 'PENDING', installationId: { not: null }, event: { proposalId: id } }, data: { status: 'FAILED', lastError: `Not sent: the proposal was deleted by ${actor.name}` } });
+  await tx.webhookDelivery.updateMany({ where: { status: 'PENDING', installationId: { not: null }, event: { proposalId: id } }, data: { status: 'FAILED', lastError: `${NOT_SENT} the proposal was deleted by ${actor.name}` } });
   await queueProposalDeleted(tx, id, actor);
   // An offer the customer was still considering no longer holds the ticket.
   if (p.ticketId && p.status === 'SENT' && !(await tx.proposal.count({ where: { ticketId: p.ticketId, status: 'SENT', deletedAt: null, id: { not: id } } }))) {
     await syncFromProposal(tx, actor, p.ticketId, 'UNDER_REVIEW', ['PROPOSAL_SENT', 'AWAITING_APPROVAL']);
   }
+  await includedFeesChanged(tx, id, false);
   return true;
 }
 
-export interface HistoricalSync { checked: number; queued: { number: string; sent: boolean; status: boolean }[]; skipped: { number: string; reason: string }[] }
+/** `waiting`: nothing to send, but SocialSell has not received everything yet (it is delivered by itself). */
+export interface HistoricalSync { checked: number; queued: { number: string; sent: boolean; status: boolean }[]; waiting: string[]; skipped: { number: string; reason: string }[] }
 
 /**
  * Brings SocialSell up to date with proposals sent before proposals reached it, or whose delivery was refused or
  * stopped: every sent, not deleted proposal of a customer who came from SocialSell (only to that customer's own
  * installation). One that never arrived is sent again with its current details, followed by its current status if
- * that is no longer Sent; one that arrived but whose later status never did gets that status. Earlier copies still
- * waiting are replaced. SocialSell keeps one proposal per ID, so running this again, or after a retry, never creates a
+ * that is no longer Sent; one that arrived but whose later status never did gets that status. One withdrawn and sent
+ * again counts as arrived only if the copy from the last sending did, not an earlier one. Earlier copies still
+ * waiting are replaced. One with no ticket that was delivered before SocialSell supported those is sent once
+ * more, as it may not have been kept. SocialSell keeps one proposal per ID, so running this again, or after a retry, never creates a
  * second one. With dryRun nothing is queued. Internal notes are never sent.
  */
 export async function syncHistoricalProposals(tx: Tx, actor: Actor, o: { dryRun: boolean; proposalIds?: string[] }): Promise<HistoricalSync> {
   const list = await tx.proposal.findMany({
     where: { deletedAt: null, sentAt: { not: null }, status: { not: 'DRAFT' }, customer: { installationId: { not: null }, sourceUserId: { not: null } }, ...(o.proposalIds && { id: { in: o.proposalIds } }) },
     orderBy: { sentAt: 'asc' },
-    select: { id: true, number: true, status: true, description: true, estimatedPrice: true, ticket: { select: { installationId: true, sourceTicketId: true } }, customer: { select: { installationId: true, installation: { select: { outboundUrl: true, isActive: true } } } } },
+    select: { id: true, number: true, status: true, sentAt: true, description: true, estimatedPrice: true, customer: { select: { installation: { select: { outboundUrl: true } } } } },
   });
-  const out: HistoricalSync = { checked: list.length, queued: [], skipped: [] };
+  const out: HistoricalSync = { checked: list.length, queued: [], waiting: [], skipped: [] };
   for (const p of list) {
     if (!p.customer.installation?.outboundUrl) { out.skipped.push({ number: p.number, reason: 'The installation has no update address' }); continue; }
-    if (!p.ticket?.sourceTicketId || p.ticket.installationId !== p.customer.installationId) { out.skipped.push({ number: p.number, reason: 'Not linked to a SocialSell ticket, so SocialSell cannot show it' }); continue; }
     if (p.estimatedPrice == null || !p.description.trim()) { out.skipped.push({ number: p.number, reason: 'No price or description; SocialSell would refuse it' }); continue; }
     const events = await tx.webhookDelivery.findMany({
       where: { installationId: { not: null }, event: { proposalId: p.id, type: { in: ['proposal.sent', 'proposal.withdrawn', 'proposal.status.updated'] } } },
@@ -212,7 +248,8 @@ export async function syncHistoricalProposals(tx: Tx, actor: Actor, o: { dryRun:
     // A waiting copy that keeps being refused (e.g. one in the format SocialSell rejected) holds every later update
     // for the proposal behind it, so the proposal is sent afresh and everything still waiting is replaced.
     const stuck = events.some((d) => d.status === 'PENDING' && d.attempts > 0);
-    const needSent = stuck || !live.some((d) => d.event.type === 'proposal.sent');
+    const current = (payload: unknown) => { const at = (payload as { sentAt?: string } | null)?.sentAt; return !at || !p.sentAt || new Date(at) >= p.sentAt; };
+    const needSent = stuck || !live.some((d) => d.event.type === 'proposal.sent' && isShownInSocialSell(d.event.payload) && current(d.event.payload));
     // The last status SocialSell has (or will have, once what is waiting arrives). Withdrawn there is Cancelled here.
     const latest = live[0];
     let known: ProposalStatus = needSent || !latest || latest.event.type === 'proposal.sent' ? 'SENT'
@@ -223,14 +260,13 @@ export async function syncHistoricalProposals(tx: Tx, actor: Actor, o: { dryRun:
       if (own) known = own.type === 'PROPOSAL_ACCEPTED' ? 'ACCEPTED' : 'REJECTED';
     }
     const needStatus = p.status !== 'SENT' && known !== p.status;
-    if (!needSent && !needStatus) continue;
+    if (!needSent && !needStatus) { if (live.some((d) => d.status === 'PENDING')) out.waiting.push(p.number); continue; }
     out.queued.push({ number: p.number, sent: needSent, status: needStatus });
     if (o.dryRun) continue;
-    if (needSent) {
-      await tx.webhookDelivery.updateMany({ where: { status: 'PENDING', installationId: { not: null }, event: { proposalId: p.id } }, data: { status: 'FAILED', lastError: `Replaced by a new copy sent by ${actor.name}` } });
-      await queueProposalForInstallation(tx, 'proposal.sent', p.id, 'SENT', actor);
-    }
+    const old = needSent ? await replaceCopies(tx, actor, p.id) : null;
+    if (needSent) await queueProposalForInstallation(tx, 'proposal.sent', p.id, 'SENT', actor);
     if (needStatus) await queueProposalForInstallation(tx, 'proposal.status_changed', p.id, known, actor);
+    await old?.sendPayments();
   }
   if (!o.dryRun && out.queued.length) await audit(tx, actor, 'proposal.sync_socialsell', 'Proposal', { name: `${out.queued.length} proposals` }, { proposals: out.queued.map((q) => q.number) });
   return out;

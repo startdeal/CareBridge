@@ -264,31 +264,75 @@ describe('historical sync', () => {
     await deliver();
     expect(got.filter((g) => [waiting.id, working.id].includes(g.body.data.proposalId))).toHaveLength(0);
   });
+
+  it('sends one with no ticket too, and once more when it was delivered before SocialSell could show it', async () => {
+    const t = await ticketFrom(acme, 'H-2', 'u-h2');
+    const p = await proposal(admin, { customerId: t.customerId, title: 'No ticket' });
+    await setStatus(p.id, 'SENT');
+    await deliver();
+    // As sent before standalone proposals: SocialSell answered 200, but had no way to tell whose it was.
+    const e = await prisma.outboundEvent.findFirstOrThrow({ where: { proposalId: p.id, type: 'proposal.sent', deliveries: { some: { installationId: acme.id } } } });
+    const { standalone: _s, ...old } = e.payload as Record<string, unknown>;
+    await prisma.outboundEvent.update({ where: { id: e.id }, data: { payload: old as object } });
+    expect((await admin.get(`/proposals/${p.id}`)).body.socialSell.notShown).toBe(true);
+    got = [];
+    const mine = async (dryRun: boolean) => {
+      const r = (await admin.post('/proposals/sync-socialsell', { dryRun })).body;
+      expect(r.skipped.map((s: { number: string }) => s.number)).not.toContain(p.number);
+      return r.queued.filter((q: { number: string }) => q.number === p.number);
+    };
+    expect(await mine(true)).toEqual([{ number: p.number, sent: true, status: false }]);
+    expect(await mine(false)).toEqual([{ number: p.number, sent: true, status: false }]);
+    expect(await mine(false)).toEqual([]); // already waiting to be delivered
+    await deliver();
+    expect(got.filter((g) => g.body.data.proposalId === p.id).map((g) => [g.body.type, g.body.data.standalone, g.body.data.requesterId])).toEqual([['proposal.sent', true, 'u-h2']]);
+    expect(await mine(false)).toEqual([]);
+    expect((await admin.get(`/proposals/${p.id}`)).body.socialSell.notShown).toBe(false);
+  });
 });
 
-describe('ticket cost estimate', () => {
-  it('is set by staff who can edit tickets, sent to the ticket\'s installation marked indicative, and removable', async () => {
+describe('Sync to SocialSell for a proposal that was withdrawn and sent again', () => {
+  it('sends the last copy when only an earlier one arrived, says what is still on its way, and never sends twice', async () => {
+    const t = await ticketFrom(acme, 'H-3', 'u-h3');
+    const p = await proposal(admin, { customerId: t.customerId, ticketId: t.id, title: 'Sent again' });
+    const mine = async (dryRun: boolean) => {
+      const r = (await admin.post('/proposals/sync-socialsell', { dryRun })).body;
+      return { queued: r.queued.filter((q: { number: string }) => q.number === p.number), waiting: r.waiting.includes(p.number) };
+    };
+    await setStatus(p.id, 'SENT');
+    expect(await mine(true)).toEqual({ queued: [], waiting: true });
+    await deliver();
+    expect(await mine(true)).toEqual({ queued: [], waiting: false });
+    await setStatus(p.id, 'DRAFT');
+    expect((await admin.patch(`/proposals/${p.id}`, { estimatedPrice: 900 })).status).toBe(200);
+    await deliver();
+    await setStatus(p.id, 'SENT');
+    // The new copy is given up on: SocialSell still has the withdrawn one.
+    await prisma.webhookDelivery.updateMany({ where: { status: 'PENDING', event: { proposalId: p.id } }, data: { status: 'FAILED', attempts: 8, lastError: 'The server answered 503.' } });
+    got = [];
+    expect(await mine(true)).toEqual({ queued: [{ number: p.number, sent: true, status: false }], waiting: false });
+    expect(await mine(false)).toEqual({ queued: [{ number: p.number, sent: true, status: false }], waiting: false });
+    expect(await mine(false)).toEqual({ queued: [], waiting: true });
+    await deliver();
+    expect(got.filter((g) => g.body.data.proposalId === p.id).map((g) => [g.body.type, g.body.data.amount])).toEqual([['proposal.sent', '900.00']]);
+    expect(await mine(false)).toEqual({ queued: [], waiting: false });
+  });
+});
+
+describe('ticket cost estimate (retired: a proposal is the only quotation)', () => {
+  it('can no longer be set, changed or removed; one made before stays readable, and nothing is sent', async () => {
     const t = await ticketFrom(acme, 'E-1', 'u-e1');
+    await prisma.ticket.update({ where: { id: t.id }, data: { estimateAmount: 2000, estimateCurrency: 'INR', estimateNote: 'Depends on the design', estimateUpdatedAt: new Date(), estimateUpdatedBy: 'Ada Admin' } });
     const viewer = await signIn(await makeUser('Vic Viewer', (await prisma.role.create({ data: { name: 'Viewer', permissions: { create: [{ permission: 'tickets.view' }, { permission: 'tickets.view_all' }] } } })).id));
     expect((await viewer.put(`/tickets/${t.number}/estimate`, { amount: 2000, currency: 'INR' })).status).toBe(403);
-    expect((await admin.put(`/tickets/${t.number}/estimate`, { amount: -1 })).status).toBe(400);
-    expect((await admin.put(`/tickets/${t.number}/estimate`, { amount: 2000, currency: 'inr', note: 'Depends on the design' })).body).toEqual({ ok: true, changed: true });
-    expect((await admin.put(`/tickets/${t.number}/estimate`, { amount: 2000, currency: 'INR', note: 'Depends on the design' })).body.changed).toBe(false);
+    await deliver(); got = [];
+    for (const amount of [2750.5, null]) {
+      const r = await admin.put(`/tickets/${t.number}/estimate`, { amount, currency: 'INR' });
+      expect([r.status, r.body.error.code]).toEqual([410, 'ESTIMATES_RETIRED']);
+    }
     expect((await admin.get(`/tickets/${t.number}`)).body).toMatchObject({ estimateAmount: '2000', estimateCurrency: 'INR', estimateNote: 'Depends on the design', estimateUpdatedBy: 'Ada Admin' });
     await deliver();
-    expect(ofType('ticket.estimate.updated').map((g) => g.body.data)).toEqual([expect.objectContaining({ ticketId: t.id, externalTicketId: 'E-1', estimate: expect.objectContaining({ indicative: true, amount: '2000.00', currency: 'INR', note: 'Depends on the design' }) })]);
-    // A change is sent too, after the first one.
-    got = [];
-    expect((await admin.put(`/tickets/${t.number}/estimate`, { amount: 2750.5, currency: 'INR' })).body.changed).toBe(true);
-    await deliver();
-    expect(ofType('ticket.estimate.updated').map((g) => g.body.data.estimate)).toEqual([expect.objectContaining({ indicative: true, amount: '2750.50', currency: 'INR', note: null })]);
-    // Not a proposal, a fee or a payment: nothing else is created or sent.
-    expect(await Promise.all([prisma.proposal.count({ where: { ticketId: t.id } }), prisma.ticketFee.count({ where: { ticketId: t.id } }), prisma.payment.count({ where: { ticketFee: { ticketId: t.id } } })])).toEqual([0, 0, 0]);
-    expect(got.every((g) => g.body.type === 'ticket.estimate.updated')).toBe(true);
-    got = [];
-    expect((await admin.put(`/tickets/${t.number}/estimate`, { amount: null })).body.changed).toBe(true);
-    await deliver();
-    expect(ofType('ticket.estimate.updated')[0]!.body.data.estimate).toBeNull();
+    expect(got).toEqual([]);
   });
 });
 

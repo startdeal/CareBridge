@@ -118,7 +118,7 @@ describe('privacy', () => {
     await admin.patch(`/customers/${id}`, { notes: 'SECRET-FIELD' });
     await admin.post(`/tickets/${n}/replies`, { body: 'Public answer' });
     await admin.post('/proposals', { customerId: id, title: 'SECRET-DRAFT' });
-    const p = (await admin.post('/proposals', { customerId: id, title: 'Offer', internalNotes: 'SECRET-MARGIN' })).body;
+    const p = (await admin.post('/proposals', { customerId: id, title: 'Offer', estimatedPrice: 100, internalNotes: 'SECRET-MARGIN' })).body;
     await admin.put(`/proposals/${p.id}/status`, { status: 'SENT' });
     const all = await Promise.all(['/customers/C1', '/customers/C1/tickets', `/customers/C1/tickets/${n}`, '/customers/C1/proposals', '/events?limit=200'].map((u) => call('get', u)));
     const text = all.map((r) => { expect(r.status).toBe(200); return r.text; }).join('\n');

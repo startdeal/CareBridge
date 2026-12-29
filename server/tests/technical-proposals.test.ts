@@ -117,7 +117,7 @@ describe('what it does not open', () => {
     const t = await ticket(devId);
     const byAdmin = await make(admin, t, { title: 'Commercial offer', estimatedPrice: 99999 });
     const own = await make(dev, t);
-    await admin.put(`/tickets/${t.id}/estimate`, { amount: 4321, currency: 'INR', note: 'Rough' });
+    await prisma.ticket.update({ where: { id: t.id }, data: { estimateAmount: 4321, estimateCurrency: 'INR', estimateNote: 'Rough' } });
     const r = await dev.get(`/tickets/${t.id}`);
     expect(r.body.proposals.map((x: { id: string }) => x.id)).toEqual([own.id]);
     expect(r.body).toMatchObject({ estimateAmount: null, fees: [], feesAllowed: false });

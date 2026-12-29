@@ -1,9 +1,8 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { OPEN_STATUSES, PRIORITIES, PROPOSAL_TICKET_STATUSES, REQUEST_MODULE, seesTeamTickets, TICKET_CATEGORIES, TICKET_STATUSES } from '@sscc/shared';
-import { badRequest, forbidden, notFound } from '../lib/errors.ts';
-import { assertWholeAmount } from '../lib/money.ts';
-import { currencyField, csvEnum, dateFilter, dateRange, idField, pageFields, paged, paging, param, parse, required, text } from '../lib/http.ts';
+import { OPEN_STATUSES, ADMIN_ROLE_KEY, PRIORITIES, PROPOSAL_TICKET_STATUSES, REQUEST_TYPES, seesTeamTickets, TICKET_CATEGORIES, TICKET_STATUSES } from '@sscc/shared';
+import { AppError, badRequest, forbidden, notFound } from '../lib/errors.ts';
+import { csvEnum, currencyField, dateFilter, dateRange, idField, pageFields, paged, paging, param, parse, required, text } from '../lib/http.ts';
 import { isUniqueViolation, Prisma, prisma, transaction } from '../lib/prisma.ts';
 import { receiveFiles, sendFile, withFiles, discardFiles } from '../lib/uploads.ts';
 import { requirePermission } from '../middleware/auth.ts';
@@ -13,14 +12,15 @@ import { replyDeliveries } from '../webhooks/outbound.ts';
 import { usersWith } from '../services/roles.ts';
 import { getSettings } from '../services/settings.ts';
 import * as tickets from '../services/tickets.ts';
-import { applyFee, cancelFee } from '../services/fees.ts';
+import { balanceOf, coveredBy, includedInSelect, presentBalance } from '../services/charges.ts';
+import { applyCustomFee, applyFee, cancelFee, chargeFixedPrice } from '../services/fees.ts';
 import { paymentsEnabled, paymentView } from '../services/payments.ts';
 import { BULK_ASSIGN_MAX, bulkAssign, bulkAssignOptions, bulkAssignReach } from '../services/bulk-assign.ts';
 import { getSla, slaWhere, withSla } from '../services/sla.ts';
 
 const person = { select: { id: true, name: true } };
 const listSelect = {
-  id: true, number: true, subject: true, category: true, priority: true, status: true, module: true, source: true, createdAt: true, lastActivityAt: true, deletedAt: true,
+  id: true, number: true, subject: true, category: true, requestType: true, priority: true, status: true, module: true, source: true, createdAt: true, lastActivityAt: true, deletedAt: true,
   resolvedAt: true, customer: { select: { id: true, name: true, company: true } }, assignee: person, _count: { select: { replies: true, attachments: true } },
 } satisfies Prisma.TicketSelect;
 
@@ -40,9 +40,10 @@ const listQuery = z.object({
   status: csvEnum(TICKET_STATUSES),
   priority: csvEnum(PRIORITIES),
   category: csvEnum(TICKET_CATEGORIES),
+  requestType: csvEnum(REQUEST_TYPES),
   assignee: idField.optional(), // user id, "me" or "none"
   customerId: idField.optional(),
-  /** Exact module, e.g. "Update requests" for SocialSell's update requests. */
+  /** Exact module, e.g. "Update requests" for everything raised with SocialSell's request form (see requestType). */
   module: text(100).optional(),
   open: z.enum(['1', '0']).optional(),
   /** "1" lists only the tickets deleted in SocialSell; otherwise they are left out. */
@@ -70,6 +71,7 @@ async function buildWhere(req: Express.Request & { query: unknown }): Promise<{ 
     q.open === '1' ? { status: { in: [...OPEN_STATUSES] } } : q.open === '0' ? { status: { notIn: [...OPEN_STATUSES] } } : {},
     q.priority.length ? { priority: { in: q.priority } } : {},
     q.category.length ? { category: { in: q.category } } : {},
+    q.requestType.length ? { requestType: { in: q.requestType } } : {},
     q.assignee ? { assigneeId: q.assignee === 'none' ? null : q.assignee === 'me' ? req.auth.userId : q.assignee } : {},
     q.customerId ? { customerId: q.customerId } : {},
     q.module ? { module: q.module } : {},
@@ -98,13 +100,13 @@ ticketsRouter.get('/queues', async (req, res) => {
   const count = (...w: Prisma.TicketWhereInput[]) => prisma.ticket.count({ where: { AND: [base, ...w] } });
   const sla = await getSla();
   const [overdueWhere, dueSoonWhere] = await Promise.all([slaWhere('overdue', sla), slaWhere('due_soon', sla)]);
-  const [all, openCount, mine, unassigned, urgent, waiting, requests, deleted, overdue, dueSoon] = await Promise.all([
+  const [all, openCount, mine, unassigned, urgent, waiting, services, requests, deleted, overdue, dueSoon] = await Promise.all([
     count(), count(open), count(open, { assigneeId: req.auth.userId }), count(open, { assigneeId: null }), count(open, { priority: 'URGENT' }), count({ status: 'WAITING_FOR_CUSTOMER' }),
-    count(open, { module: REQUEST_MODULE }),
+    count(open, { requestType: 'SERVICE_REQUEST' }), count(open, { requestType: 'UPDATE_REQUEST' }),
     prisma.ticket.count({ where: { AND: [ticketAccess(req.auth), { deletedAt: { not: null } }] } }),
     count(overdueWhere), count(dueSoonWhere),
   ]);
-  res.json({ all, open: openCount, mine, unassigned, urgent, waiting, requests, deleted, overdue, dueSoon });
+  res.json({ all, open: openCount, mine, unassigned, urgent, waiting, services, requests, deleted, overdue, dueSoon });
 });
 
 /** People a ticket can be assigned to; also feeds the assignee filter. Not for those who only have their own tickets. */
@@ -166,65 +168,83 @@ ticketsRouter.get('/:ref', async (req, res) => {
     include: {
       customer: { select: { id: true, name: true, company: true, email: true, phone: true, plan: true, status: true, socialSellAccountId: true, accountManager: person } },
       assignee: person, createdBy: person,
+      // What the customer asked for in SocialSell. Its price is not theirs to see here: the proposal form has it.
+      service: { select: { id: true, name: true, isActive: true, basePrice: true, currency: true } },
       replies: { orderBy: { createdAt: 'asc' }, include: { attachments: file } },
       attachments: { where: { replyId: null, noteId: null }, orderBy: { createdAt: 'asc' }, ...file },
       // With tickets.propose alone, only their own proposals (proposalScope).
       ...((pricing || can(a, 'tickets.propose')) && { proposals: { where: { AND: [{ deletedAt: null }, proposalScope(a)] }, orderBy: { createdAt: 'desc' as const }, select: { id: true, number: true, title: true, status: true, estimatedPrice: true, currency: true } } }),
     },
   });
-  const [internalNotes, activity, fees, origin, openable, delivery, recordedBy] = await Promise.all([
+  const [internalNotes, activity, fees, origin, openable, delivery, recordedBy, balance] = await Promise.all([
     notes ? prisma.ticketNote.findMany({ where: { ticketId: id }, orderBy: { createdAt: 'asc' }, include: { author: person, attachments: file } }) : null,
     prisma.activity.findMany({ where: { AND: [{ ticketId: id }, activityScope(a)] }, orderBy: { createdAt: 'desc' }, take: 200, select: { id: true, type: true, summary: true, isInternal: true, actorType: true, actorName: true, createdAt: true } }),
-    pricing ? prisma.ticketFee.findMany({ where: { ticketId: id }, orderBy: { createdAt: 'desc' }, include: { payments: { orderBy: { createdAt: 'desc' } } } }) : [],
+    pricing ? prisma.ticketFee.findMany({ where: { ticketId: id }, orderBy: { createdAt: 'desc' }, include: feeInclude }) : [],
     prisma.ticket.findUniqueOrThrow({ where: { id }, select: { sourceTicketId: true, installation: { select: { outboundUrl: true } } } }),
     openableCustomers(a, [ticket.customer.id]),
     ticket.replies.some((r) => r.authorType !== 'CUSTOMER') ? replyDeliveries(prisma, id) : null,
     tickets.recorders(prisma, id, ticket.replies),
+    pricing ? balanceOf(prisma, { ticketId: id }) : null,
   ]);
+  const { service } = ticket, fixed = service?.isActive && service.basePrice?.gt(0) && !fees.some((f) => f.kind === 'FIXED_PRICE' && (f.status === 'OPEN' || f.payments.some((p) => p.status === 'SUCCESSFUL' || p.status === 'REFUNDED')));
+  const feesAllowed = pricing && !ticket.deletedAt && !!origin.sourceTicketId && !!origin.installation?.outboundUrl;
   const sla = (await withSla([ticket]))[0]!.sla;
   res.json({
-    ...ticket, sla, replies: ticket.replies.map((r) => ({ ...r, delivery: r.authorType === 'CUSTOMER' ? null : delivery!(r.id), recordedBy: recordedBy.get(r.id) ?? null })), customer: { ...ticket.customer, visible: openable.has(ticket.customer.id) },
+    ...ticket, service: service && { id: service.id, name: service.name, isActive: service.isActive }, sla, replies: ticket.replies.map((r) => ({ ...r, delivery: r.authorType === 'CUSTOMER' || tickets.isSocialSellReply(r) ? null : delivery!(r.id), fromSocialSell: tickets.isSocialSellReply(r), recordedBy: recordedBy.get(r.id) ?? null })), customer: { ...ticket.customer, visible: openable.has(ticket.customer.id) },
     ...(!pricing && { estimateAmount: null, estimateCurrency: null, estimateNote: '', estimateUpdatedAt: null, estimateUpdatedBy: null }),
     proposals: 'proposals' in ticket && (pricing || ticket.assigneeId === a.userId) ? ticket.proposals : null, notes: internalNotes, activity,
     // Fixed fees for the customer to pay in SocialSell, each with its payments.
     fees: fees.map(ticketFeeView),
-    feesAllowed: pricing && !ticket.deletedAt && ticket.module !== REQUEST_MODULE && !!origin.sourceTicketId && !!origin.installation?.outboundUrl,
+    feesAllowed,
+    /** The chosen service's fixed price, while it is not charged on this ticket (e.g. one from before it was charged by itself). */
+    fixedPriceOffer: feesAllowed && fixed ? { name: service.name, amount: service.basePrice!.toFixed(2), currency: service.currency } : null,
+    /** What the customer owes, as SocialSell is told. */
+    balance: balance && presentBalance(balance),
     paymentsEnabled: paymentsEnabled(),
   });
 });
 
 ticketsRouter.patch('/:ref', requirePermission('tickets.edit'), async (req, res) => {
   const id = await findTicketId(req.auth, param(req, 'ref'));
-  const body = parse(z.object({ ...ticketFields, resolution: text(10_000) }).partial(), req.body);
-  await transaction((tx) => tickets.updateTicket(tx, actorOf(req.auth), id, body));
+  const body = parse(z.object({ ...ticketFields, resolution: text(10_000), requestType: z.enum(REQUEST_TYPES) }).partial(), req.body);
+  await transaction((tx) => tickets.updateTicket(tx, actorOf(req.auth), id, { ...body, requestTypeSetBy: req.auth.name }));
   res.json({ ok: true });
 });
 
-/** The indicative cost estimate (not a quote), for those who also price work. amount null removes it. */
-ticketsRouter.put('/:ref/estimate', requirePermission('tickets.edit', 'services.create'), async (req, res) => {
-  const id = await findTicketId(req.auth, param(req, 'ref'));
-  const body = parse(z.object({
-    amount: z.number().nonnegative('The estimate cannot be negative').max(9_999_999_999.99, 'The estimate is too large').multipleOf(0.01, 'Use at most 2 decimals').nullable(),
-    currency: currencyField.optional(),
-    note: text(1000).default(''),
-  }), req.body);
-  const currency = body.currency ?? (await getSettings()).currency;
-  assertWholeAmount(body.amount, currency, 'amount');
-  const changed = await transaction((tx) => tickets.setEstimate(tx, actorOf(req.auth), id, { amount: body.amount, currency, note: body.note }));
-  res.json({ ok: true, changed });
+/** Indicative estimates are no longer made: a proposal is the only quotation. Those made before stay on their tickets, read-only. */
+ticketsRouter.put('/:ref/estimate', requirePermission('tickets.edit', 'services.create'), async (req) => {
+  await findTicketId(req.auth, param(req, 'ref'));
+  throw new AppError(410, 'ESTIMATES_RETIRED', 'Cost estimates are no longer used. Create a proposal with the final price instead.');
 });
 
-/** Applies a fixed fee from the admins' list for the customer to pay in SocialSell. */
-/** A ticket fee for staff: amount as a 2-decimal string, with its payments. */
-const ticketFeeView = ({ payments, amount, ...x }: Prisma.TicketFeeGetPayload<{ include: { payments: true } }>) =>
-  ({ ...x, amount: amount.toFixed(2), payments: payments.map(paymentView) });
+const feeInclude = { includedIn: includedInSelect, payments: { orderBy: { createdAt: 'desc' } } } satisfies Prisma.TicketFeeInclude;
+/** A ticket fee for staff: amount as a 2-decimal string, with its payments. `includedIn.charged`: that quotation charges it now. */
+const ticketFeeView = ({ payments, amount, includedInId: _includedInId, includedIn, ...x }: Prisma.TicketFeeGetPayload<{ include: typeof feeInclude }>) =>
+  ({ ...x, amount: amount.toFixed(2), includedIn: includedIn && { id: includedIn.id, number: includedIn.number, charged: !!coveredBy({ includedIn }) }, payments: payments.map(paymentView) });
 
+/**
+ * A fee for the customer to pay in SocialSell: one from the admins' list, the fixed price of the service they chose,
+ * or, for an Admin only, an additional charge with its own description and amount.
+ */
+const newFee = z.union([
+  z.strictObject({ supportFeeId: idField }),
+  z.strictObject({ fixedPrice: z.literal(true) }),
+  z.strictObject({
+    description: required(1000, 'Description'), currency: currencyField.optional(),
+    amount: z.coerce.number().positive('The amount must be more than 0').max(9_999_999_999.99, 'The amount is too large').multipleOf(0.01, 'Use at most 2 decimals'),
+  }),
+]);
 ticketsRouter.post('/:ref/fees', requirePermission('services.create'), async (req, res) => {
   const id = await findTicketId(req.auth, param(req, 'ref'));
-  const { supportFeeId } = parse(z.object({ supportFeeId: idField }), req.body);
-  const { id: feeId } = await transaction((tx) => applyFee(tx, actorOf(req.auth), id, supportFeeId));
+  const raw = (req.body ?? {}) as Record<string, unknown>;
+  // Parsed by the one kind that was meant, so its own messages are shown.
+  const body = parse('supportFeeId' in raw || !('description' in raw || 'amount' in raw || 'fixedPrice' in raw) ? newFee.options[0] : 'fixedPrice' in raw ? newFee.options[1] : newFee.options[2], raw) as z.output<typeof newFee>;
+  if ('description' in body && req.auth.roleKey !== ADMIN_ROLE_KEY) throw forbidden('Only an admin can add a charge that is not in the fee list.');
+  const currency = 'description' in body ? body.currency ?? (await getSettings()).currency : '';
+  const actor = actorOf(req.auth);
+  const fee = await transaction((tx) => ('supportFeeId' in body ? applyFee(tx, actor, id, body.supportFeeId) : 'fixedPrice' in body ? chargeFixedPrice(tx, actor, id) : applyCustomFee(tx, actor, id, { ...body, currency })));
   // The fee as saved, in the same shape as the ticket's fee list (id and number first, as before).
-  const f = await prisma.ticketFee.findUniqueOrThrow({ where: { id: feeId }, include: { payments: { orderBy: { createdAt: 'desc' } } } });
+  const f = await prisma.ticketFee.findUniqueOrThrow({ where: { id: fee!.id }, include: feeInclude });
   res.status(201).json(ticketFeeView(f));
 });
 

@@ -13,7 +13,7 @@ notificationsRouter.get('/', async (req, res) => {
   const q = parse(z.object({ ...pageFields, unread: z.enum(['1']).optional() }), req.query);
   const where = { userId: req.auth.userId, ...(q.unread && { readAt: null }) };
   const [items, total] = await Promise.all([
-    prisma.notification.findMany({ where, ...paging(q), orderBy: { createdAt: 'desc' }, select: { id: true, type: true, title: true, body: true, readAt: true, createdAt: true, ticket: { select: { id: true, number: true } }, proposal: { select: { id: true } }, lead: { select: { number: true } }, customer: { select: { id: true, name: true } } } }),
+    prisma.notification.findMany({ where, ...paging(q), orderBy: { createdAt: 'desc' }, select: { id: true, type: true, title: true, body: true, readAt: true, createdAt: true, ticket: { select: { id: true, number: true } }, proposal: { select: { id: true } }, lead: { select: { number: true } }, conversation: { select: { id: true, participants: { where: { userId: req.auth.userId, leftAt: null }, select: { userId: true } } } }, customer: { select: { id: true, name: true } } } }),
     prisma.notification.count({ where }),
   ]);
   // A notice is kept when the person can no longer open its record (a ticket given to someone else), but links nowhere.
@@ -28,6 +28,7 @@ notificationsRouter.get('/', async (req, res) => {
     ...n,
     ticket: n.ticket && open.has(n.ticket.id) ? { number: n.ticket.number } : null,
     proposal: n.proposal && open.has(n.proposal.id) ? n.proposal : null,
+    conversation: n.conversation?.participants.length ? { id: n.conversation.id } : null,
     customer: n.customer && customers.has(n.customer.id) ? n.customer : null,
   })), total, q));
 });

@@ -66,6 +66,8 @@ Locked out? Run `npm run admin:create` on the server. The app always keeps at le
 
 People whose role has the **Sales** or **Developer** type also punch in and out (with a live camera photo and, if allowed, the location) and ask for leave, under **Attendance**; they see only their own. Admin sees everyone's attendance, photos and locations, sets the punch-in times (on time until 9:05 and late until 9:30 unless changed, half day after that) and the working hours (9:00 AM to 6:00 PM unless changed; punching out earlier needs a request Admin approves), and approves or rejects leave. No permission grants this to anyone else.
 
+Everyone can write to any colleague under **Messages**. Groups, and bulk messages to all Developers, all Sales Executives or everyone, are for Admin and the people Admin allows, one by one, on their page under **Team**; no role includes it. These messages stay inside the team: customers and SocialSell never see them, and only the people in a conversation can open it.
+
 Every permission is checked by the API; hidden menu items are only a convenience. "View all" permissions lift the limit to one's own records. Nobody can grant, or change someone who has, more access than their own.
 
 ## Configuration

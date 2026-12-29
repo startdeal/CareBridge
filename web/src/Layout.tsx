@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
-import { Bell, Blocks, CalendarCheck, ChartNoAxesColumn, FileClock, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, Moon, Plus, Search, Settings, Sun, Target, UserCog, Users, X, type LucideIcon } from 'lucide-react';
+import { Bell, Blocks, CalendarCheck, ChartNoAxesColumn, FileClock, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, MessagesSquare, Moon, Plus, Search, Settings, Sun, Target, UserCog, Users, X, type LucideIcon } from 'lucide-react';
 import { isAttendanceRole, type Permission } from '@sscc/shared';
 import { api, queryClient, useAction, useGet, type Me, type Notice, type Page } from './api.ts';
 import { NoticeList } from './pages/Notifications.tsx';
@@ -15,6 +15,7 @@ export const NAV: NavItem[] = [
   { to: '/customers', label: 'Customers', icon: Users, p: 'customers.view' },
   { to: '/leads', label: 'Leads', icon: Target, p: 'leads.view' },
   { to: '/services', label: 'Services', icon: Blocks, p: 'services.view' },
+  { to: '/messages', label: 'Messages', icon: MessagesSquare, who: () => true },
   { to: '/attendance', label: 'Attendance', icon: CalendarCheck, who: (me) => keepsAttendance(me) },
   { to: '/reports', label: 'Reports', icon: ChartNoAxesColumn, p: 'reports.view', any: ['tickets.view', 'customers.view'] },
   { to: '/users', label: 'Team', icon: UserCog, p: 'users.view', admin: true },
@@ -51,6 +52,9 @@ export function ThemeToggle({ className }: { className?: string }) {
   const label = theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
   return <Button kind="ghost" icon={theme === 'dark' ? Sun : Moon} aria-label={label} title={label} onClick={toggle} className={className} />;
 }
+
+/** How many internal messages are waiting; nothing when none are. */
+const Unread = ({ n, className }: { n: number; className?: string }) => (n > 0 ? <span className={cx('num min-w-[18px] rounded-full bg-primary px-1 text-center text-[11px] leading-[18px] font-semibold text-on-primary', className)}>{n > 99 ? '99+' : n}<span className="sr-only"> unread</span></span> : null);
 
 /** Closes a popup on outside click or Escape. */
 function useDismiss(open: boolean, close: () => void) {
@@ -130,6 +134,8 @@ export function Layout() {
   const [menu, setMenu] = useState(false);
   const { pathname, search } = useLocation();
   const queues = useGet<{ open: number }>(can('tickets.view') ? '/tickets/queues' : null, { poll: 30_000 }).data;
+  // New messages arrive through the same live stream as notifications; polling only covers for it while it is down.
+  const unread = useGet<{ count: number }>('/messages/unread-count', { poll: useLive() ? undefined : 20_000 }).data?.count ?? 0;
   useEffect(() => { window.scrollTo(0, 0); setMenu(false); }, [pathname]);
   const items = NAV.filter((n) => opens(n, can, me));
   const main = items.filter((n) => !n.admin), admin = items.filter((n) => n.admin);
@@ -137,7 +143,7 @@ export function Layout() {
   // These pages have their own "New ticket" button.
   const ownButton = pathname === '/tickets' || pathname.startsWith('/customers/');
   const link = (n: NavItem) => (
-    <NavLink key={n.to} to={n.to} className="nav-item"><n.icon size={17} strokeWidth={1.6} />{n.label}{n.to === '/tickets' && !!queues?.open && <span className="num ml-auto text-sm" title={`${queues.open} open`}>{queues.open}</span>}</NavLink>
+    <NavLink key={n.to} to={n.to} className="nav-item"><n.icon size={17} strokeWidth={1.6} />{n.label}{n.to === '/tickets' && !!queues?.open && <span className="num ml-auto text-sm" title={`${queues.open} open`}>{queues.open}</span>}{n.to === '/messages' && <Unread n={unread} className="ml-auto" />}</NavLink>
   );
   // The bottom bar on phones and tablets has room for four pages; the rest are behind "More".
   const bar = main.slice(0, 4), rest = [...main.slice(4), ...admin];
@@ -169,13 +175,13 @@ export function Layout() {
           <div className="absolute inset-0 bg-black/40" onClick={() => setMenu(false)} />
           <div className="absolute inset-x-0 bottom-0 max-h-[80dvh] overflow-y-auto rounded-t-lg bg-bg px-5 pt-5 pb-24">
             {newTicket && <Link to="/tickets?new=1" onClick={() => setMenu(false)} className="btn btn-primary mb-3 w-full"><Plus size={16} />New ticket</Link>}
-            <nav aria-label="More" className="grid sm:grid-cols-2 sm:gap-x-8">{rest.map((n) => <NavLink key={n.to} to={n.to} onClick={() => setMenu(false)} className="flex items-center gap-3 border-b border-line py-3 font-medium aria-[current=page]:text-accent"><n.icon size={18} strokeWidth={1.6} />{n.label}</NavLink>)}</nav>
+            <nav aria-label="More" className="grid sm:grid-cols-2 sm:gap-x-8">{rest.map((n) => <NavLink key={n.to} to={n.to} onClick={() => setMenu(false)} className="flex items-center gap-3 border-b border-line py-3 font-medium aria-[current=page]:text-accent"><n.icon size={18} strokeWidth={1.6} />{n.label}{n.to === '/messages' && <Unread n={unread} className="ml-auto" />}</NavLink>)}</nav>
           </div>
         </div>
       )}
       <nav aria-label="Pages" className="fixed inset-x-0 bottom-0 z-50 flex border-t border-line bg-side pb-[env(safe-area-inset-bottom)] lg:hidden">
-        {bar.map((n) => <NavLink key={n.to} to={n.to} className={({ isActive }) => cell(isActive && !menu)}><n.icon size={20} strokeWidth={1.6} /><span className="max-w-full truncate px-1 py-px">{n.label}</span></NavLink>)}
-        {(rest.length > 0 || newTicket) && <button aria-expanded={menu} onClick={() => setMenu(!menu)} className={cell(menu || rest.some((n) => base(n, pathname)))}>{menu ? <X size={20} strokeWidth={1.6} /> : <Menu size={20} strokeWidth={1.6} />}<span className="py-px">{menu ? 'Close' : 'More'}</span></button>}
+        {bar.map((n) => <NavLink key={n.to} to={n.to} className={({ isActive }) => cell(isActive && !menu)}><span className="relative"><n.icon size={20} strokeWidth={1.6} />{n.to === '/messages' && <Unread n={unread} className="absolute -top-2 left-3" />}</span><span className="max-w-full truncate px-1 py-px">{n.label}</span></NavLink>)}
+        {(rest.length > 0 || newTicket) && <button aria-expanded={menu} onClick={() => setMenu(!menu)} className={cell(menu || rest.some((n) => base(n, pathname)))}>{menu ? <X size={20} strokeWidth={1.6} /> : <span className="relative"><Menu size={20} strokeWidth={1.6} />{rest.some((n) => n.to === '/messages') && <Unread n={unread} className="absolute -top-2 left-3" />}</span>}<span className="py-px">{menu ? 'Close' : 'More'}</span></button>}
       </nav>
     </div>
   );

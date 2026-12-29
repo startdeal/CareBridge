@@ -201,19 +201,19 @@ describe('applying and cancelling fees', () => {
     expect((await applyFee(maker, t.id, smallFee)).status).toBe(201); // a different fee is fine
     const inactive = (await admin.post('/payments/fees', { name: 'Retired', amount: 10, isActive: false })).body.id;
     expect((await applyFee(admin, t.id, inactive)).status).toBe(404);
-    // A ticket staff made in CareBridge (no SocialSell to pay it in), and an update request.
+    // A ticket staff made in CareBridge (no SocialSell to pay it in).
     const local = await ticketFrom(acme, 'F-3', 'u-f3');
     await prisma.ticket.update({ where: { id: local.id }, data: { sourceTicketId: null } });
     expect((await applyFee(admin, local.id)).body.error.code).toBe('FEE_NOT_PAYABLE_HERE');
     expect((await admin.get(`/tickets/${local.id}`)).body.feesAllowed).toBe(false);
     const req = await ticketFrom(acme, 'F-4', 'u-f4');
     await prisma.ticket.update({ where: { id: req.id }, data: { module: REQUEST_MODULE } });
-    expect((await applyFee(admin, req.id)).body.error.code).toBe('FEE_NOT_PAYABLE_HERE');
+    expect((await applyFee(admin, req.id)).status).toBe(201); // additional work on an update request, for the customer to approve
     // A ticket SocialSell deleted.
     const gone = await ticketFrom(acme, 'F-5', 'u-f5');
     await prisma.ticket.update({ where: { id: gone.id }, data: { deletedAt: new Date() } });
     expect((await applyFee(admin, gone.id)).status).toBeGreaterThanOrEqual(400);
-    expect(await prisma.ticketFee.count({ where: { ticketId: { in: [local.id, req.id, gone.id] } } })).toBe(0);
+    expect(await prisma.ticketFee.count({ where: { ticketId: { in: [local.id, gone.id] } } })).toBe(0);
   });
 
   it('only whoever applied it (or a services manager) cancels an unpaid fee; a pending payment fails with it', async () => {

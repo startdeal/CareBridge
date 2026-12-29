@@ -4,7 +4,7 @@ import { config } from '../config.ts';
 import { randomToken, sha256 } from '../lib/crypto.ts';
 import { AppError, forbidden, unauthorized } from '../lib/errors.ts';
 import { prisma, type Tx } from '../lib/prisma.ts';
-import { effectivePermissions } from '../services/roles.ts';
+import { personPermissions } from '../services/roles.ts';
 
 // Local addresses share cookies across ports, so the port keeps the real app and the demo signed in separately.
 const COOKIE = config.secureCookies ? '__Host-sscc_session' : `sscc_session_${new URL(config.appOrigin).port || '80'}`;
@@ -44,7 +44,7 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
   req.auth = {
     sessionId: id, userId: user.id, name: user.name, email: user.email, roleId: user.roleId, roleKey: user.role.key, roleName: user.role.name,
     roleType: user.role.key === ADMIN_ROLE_KEY ? 'GENERAL' : user.role.type,
-    mustChangePassword: user.mustChangePassword, permissions: new Set(effectivePermissions(user.role)), ip: req.ip,
+    mustChangePassword: user.mustChangePassword, permissions: new Set(personPermissions(user)), ip: req.ip,
   };
   next();
 }

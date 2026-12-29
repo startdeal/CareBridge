@@ -1,7 +1,7 @@
 import { useId, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Building2, CircleCheckBig, ClipboardPen, UserRound, FilePlus2, Lock, Mail, MessageSquare, Pencil, Phone, Play, Plus, RotateCcw, Trash2, Wrench } from 'lucide-react';
-import { CATEGORY_LABEL, isFinished, nextStatuses, PRIORITY_HELP, PROPOSAL_TICKET_STATUSES, STATUS_LABEL, TICKET_CATEGORIES, type Permission, type Priority, type TicketStatus } from '@sscc/shared';
+import { CATEGORY_LABEL, isFinished, nextStatuses, PRIORITY_HELP, PROPOSAL_TICKET_STATUSES, REQUEST_MODULE, REQUEST_TYPE_LABEL, REQUEST_TYPES, STATUS_LABEL, TICKET_CATEGORIES, type Permission, type Priority, type TicketStatus } from '@sscc/shared';
 import { api, ApiError, useAction, useGet, type Note, type Person, type Reply, type ReplyDelivery, type SupportFee, type Ticket, type TicketFee } from '../api.ts';
 import { Expandable } from '../components/Expandable.tsx';
 import { FileList, FilePicker, withFiles } from '../components/Files.tsx';
@@ -46,6 +46,7 @@ function Detail({ t }: { t: Ticket }) {
           <section className="order-1 min-w-0">
             <h2 className="sr-only">Request</h2>
             <Expandable text={t.description} lines={12} className="max-w-[70ch] leading-relaxed" />
+            <RequestedService t={t} />
             {t.attachments.length > 0 && <div className="mt-5"><h3 className="mb-2 text-sm font-medium text-muted">Attachments ({t.attachments.length})</h3><FileList files={t.attachments} ticketId={t.id} showSource /></div>}
           </section>
           {t.resolution && (
@@ -74,13 +75,26 @@ function Detail({ t }: { t: Ticket }) {
         <aside className="contents xl:sticky xl:top-[100px] xl:block xl:divide-y xl:divide-line xl:border-l xl:border-line xl:pl-8 xl:[&>section]:py-6 xl:[&>section:first-child]:pt-0">
           <Workflow t={t} done={done} />
           <CustomerCard t={t} />
-          <Estimate t={t} />
-          <Fees t={t} />
           {t.proposals && <Proposals t={t} />}
+          <Fees t={t} />
+          <BalanceCard t={t} />
+          <Estimate t={t} />
         </aside>
       </div>
       {editing && <EditTicket t={t} onClose={() => setEditing(false)} />}
     </>
+  );
+}
+
+/** What the customer chose in SocialSell: a catalogue service, or their own under "Other / Custom Service". */
+function RequestedService({ t }: { t: Ticket }) {
+  if (!t.service && !t.customServiceName) return null;
+  return (
+    <div className="mt-5 max-w-[70ch] rounded-md bg-sunken px-5 py-4">
+      <h3 className="text-sm font-medium text-muted">Requested service</h3>
+      <p className="mt-1 flex flex-wrap items-center gap-2 font-medium break-words"><span className="min-w-0 break-words">{t.service?.name ?? t.customServiceName}</span><Tag>{t.service ? 'From the catalogue' : 'Other / Custom service'}</Tag>{t.service && !t.service.isActive && <Tag>No longer offered</Tag>}</p>
+      {t.customServiceDescription && <Expandable text={t.customServiceDescription} lines={8} className="mt-1" />}
+    </div>
   );
 }
 
@@ -129,8 +143,9 @@ function Workflow({ t, done }: { t: Ticket; done: boolean }) {
         </>
       ) : t.assignee ? <span className="flex items-center gap-2"><Avatar name={t.assignee.name} size={26} />{t.assignee.name}</span> : <span className="text-muted">Unassigned</span>}</Field>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5 text-sm [&_dd]:text-right [&_dd]:break-words [&_dt]:text-muted">
+        <dt>Type</dt><dd>{REQUEST_TYPE_LABEL[t.requestType]}</dd>
         <dt>Category</dt><dd>{CATEGORY_LABEL[t.category]}</dd>
-        {t.module && <><dt>Module</dt><dd>{t.module}</dd></>}
+        {t.module && t.module !== REQUEST_MODULE && <><dt>Module</dt><dd>{t.module}</dd></>}
         <dt>Created</dt><dd>{fmtTime(t.createdAt)}</dd>
         {t.sla && <><dt>{t.sla.state === 'met' || t.sla.state === 'missed' ? 'Deadline' : 'Due'}</dt><dd>{fmtTime(t.sla.dueAt)}<DueBadge sla={t.sla} className="block" /></dd></>}
         {t.firstResponseAt && <><dt>First response</dt><dd>{fmtTime(t.firstResponseAt)}</dd></>}
@@ -169,56 +184,50 @@ function CustomerCard({ t }: { t: Ticket }) {
   );
 }
 
-/** A rough figure to share before any proposal. Shown to the customer in SocialSell as indicative, never as a quote. */
+/** An indicative estimate from before proposals became the only quotation. Kept for the record; it can no longer be changed. */
 function Estimate({ t }: { t: Ticket }) {
-  const can = useTicketCan(t);
-  const me = useMe();
-  const [editing, setEditing] = useState(false);
-  const has = t.estimateAmount != null;
-  const price = can('tickets.edit') && can('services.create');
-  if (!has && !price) return null;
+  if (t.estimateAmount == null) return null;
   return (
-    <section className="order-4 max-xl:border-t max-xl:border-line max-xl:pt-6">
-      <div className="flex items-center justify-between"><h2>Cost estimate</h2>{price && <Button sm icon={Pencil} onClick={() => setEditing(true)}>{has ? 'Change' : 'Add'}</Button>}</div>
-      {has ? <>
-        <p className="mt-1 num text-lg font-medium">{money(t.estimateAmount, t.estimateCurrency!)} <Tag>Indicative</Tag></p>
-        {t.estimateNote && <p className="mt-1 text-sm break-words whitespace-pre-wrap">{t.estimateNote}</p>}
-        <p className="mt-1 text-sm text-muted">{t.sourceTicketId ? 'Shown to the customer in SocialSell. ' : ''}Never charged: the customer pays an accepted proposal or a ticket fee. {t.estimateUpdatedBy && <>Set by {t.estimateUpdatedBy} </>}{t.estimateUpdatedAt && <Ago d={t.estimateUpdatedAt} />}</p>
-      </> : <p className="mt-1 text-sm text-muted">Optional. A rough, non-binding figure for the customer before a formal proposal. It is never charged.</p>}
-      {editing && <EstimateForm t={t} currency={t.estimateCurrency ?? me.settings.currency} onClose={() => setEditing(false)} />}
+    <section className="order-5 max-xl:border-t max-xl:border-line max-xl:pt-6">
+      <h2>Earlier estimate</h2>
+      <p className="mt-1 num text-lg font-medium">{money(t.estimateAmount, t.estimateCurrency!)} <Tag>Indicative</Tag></p>
+      {t.estimateNote && <p className="mt-1 text-sm break-words whitespace-pre-wrap">{t.estimateNote}</p>}
+      <p className="mt-1 text-sm text-muted">Kept for the record. The price the customer accepts and pays is the one in a proposal. {t.estimateUpdatedBy && <>Set by {t.estimateUpdatedBy} </>}{t.estimateUpdatedAt && <Ago d={t.estimateUpdatedAt} />}</p>
     </section>
   );
 }
 
-function EstimateForm({ t, currency, onClose }: { t: Ticket; currency: string; onClose: () => void }) {
-  const confirm = useConfirm();
-  const has = t.estimateAmount != null;
-  const [v, set] = useState({ amount: has ? String(Number(t.estimateAmount)) : '', currency, note: t.estimateNote });
-  const save = useAction((remove: boolean) => api.put(`/tickets/${t.number}/estimate`, { amount: remove ? null : Number(v.amount), currency: v.currency, note: remove ? '' : v.note }), { done: 'Estimate saved', quiet: true, onDone: onClose });
-  // Left blank, there is nothing to save: an estimate is only ever removed with the button that says so.
-  const [blank, setBlank] = useState(false);
-  const e: Record<string, string> = { ...save.error?.fields, ...(blank && v.amount === '' && { amount: has ? 'Enter an amount, or use Remove estimate' : 'Enter an amount' }) };
+/** What the customer owes for the fixed price, accepted quotations and approved fees together. The server works it out. */
+function BalanceCard({ t }: { t: Ticket }) {
+  const b = t.balance;
+  if (!b?.charges.length || !b.currency) return null;
+  const rows = [{ ...b, currency: b.currency }, ...b.otherCurrencies];
   return (
-    <FormDialog title={`Cost estimate for ${t.number}`} onClose={onClose} onSubmit={() => { if (v.amount === '') setBlank(true); else save.mutate(false); }} submit="Save estimate" busy={save.isPending}>
-      <p className="text-sm text-muted">Shared with the customer{t.sourceTicketId ? ' in SocialSell' : ''}, marked as indicative. It is not a quote: the price they can accept and pay is set in a proposal.</p>
-      {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
-      <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,11rem)] gap-4">
-        <Field label="Estimated amount" required error={e.amount}>{(p) => <input {...p} type="number" min={0} step="0.01" className="input num" value={v.amount} onChange={(x) => set({ ...v, amount: x.target.value })} />}</Field>
-        <Field label="Currency" error={e.currency}>{(p) => <CurrencySelect {...p} value={v.currency} onChange={(c) => set({ ...v, currency: c })} />}</Field>
-      </div>
-      <Field label="Note for the customer" hint="Optional, e.g. what the figure covers" error={e.note}>{(p) => <textarea {...p} className="input" rows={2} maxLength={1000} value={v.note} onChange={(x) => set({ ...v, note: x.target.value })} />}</Field>
-      {has && <Button kind="ghost" icon={Trash2} disabled={save.isPending} onClick={async () => { if (await confirm({ title: 'Remove this estimate?', body: `The customer${t.sourceTicketId ? ' in SocialSell' : ''} will no longer see it. You can add a new one later.`, confirm: 'Remove estimate', danger: true })) save.mutate(true); }}>Remove estimate</Button>}
-    </FormDialog>
+    <section className="order-5 max-xl:border-t max-xl:border-line max-xl:pt-6">
+      <h2>Balance</h2>
+      {rows.map((r) => (
+        <dl key={r.currency} className="mt-2 grid grid-cols-[1fr_auto] gap-x-4 gap-y-1 text-sm [&_dd]:text-right [&_dt]:text-muted">
+          <dt>Approved</dt><dd className="num">{money(r.charged, r.currency)}</dd>
+          <dt>Paid</dt><dd className="num">{money(r.paid, r.currency)}</dd>
+          {Number(r.refunded) > 0 && <><dt>Refunded</dt><dd className="num">{money(r.refunded, r.currency)}</dd></>}
+          <dt className="!text-ink font-medium">Still to pay</dt><dd className="num font-semibold">{money(r.outstanding, r.currency)}</dd>
+        </dl>
+      ))}
+      <p className="mt-1.5 text-sm text-muted">{b.reason ? b.reason.message : b.combined ? 'The customer can pay all of it in one payment.' : 'The customer can pay it in SocialSell.'}</p>
+    </section>
   );
 }
 
 /**
- * Fixed-price support: a fee from the admins' list, for the customer to pay in SocialSell. Custom work is priced with
- * an estimate and a proposal instead; only fees from the list can be applied here.
+ * The fixed price of the chosen service, and additional fees from the admins' list (or, for an Admin, with their own
+ * description and amount), for the customer to pay in SocialSell. Custom work is priced with a proposal instead.
  */
 function Fees({ t }: { t: Ticket }) {
   const can = useTicketCan(t);
   const [adding, setAdding] = useState(false);
+  const confirm = useConfirm();
+  const offer = t.fixedPriceOffer;
+  const chargeFixed = useAction(() => api.post(`/tickets/${t.number}/fees`, { fixedPrice: true }), { done: 'Fixed price charged; the customer can pay it in SocialSell' });
   const canApply = can('services.create') && t.feesAllowed;
   if (!t.fees.length && !canApply) return null;
   return (
@@ -226,7 +235,8 @@ function Fees({ t }: { t: Ticket }) {
       <div className="flex items-center justify-between"><h2>Fees</h2>{canApply && <Button sm icon={Plus} onClick={() => setAdding(true)}>Apply fee</Button>}</div>
       {t.fees.length
         ? <ul className="mt-2 divide-y divide-line">{t.fees.map((f) => <FeeItem key={f.id} f={f} t={t} />)}</ul>
-        : <p className="mt-1 text-sm text-muted">A fixed fee from your list, for the customer to pay in SocialSell. Custom work is priced with a proposal.</p>}
+        : <p className="mt-1 text-sm text-muted">An additional fee, for the customer to approve and pay in SocialSell. Custom work is priced with a proposal.</p>}
+      {canApply && offer && <p className="mt-1 text-sm text-muted">The fixed price of {offer.name} is not charged on this ticket. <button className="link" disabled={chargeFixed.isPending} onClick={async () => { if (await confirm({ title: `Charge ${money(offer.amount, offer.currency)}?`, body: <>The customer is asked to pay the fixed price of {offer.name}. Do this only if no quotation already contains it.</>, confirm: 'Charge fixed price' })) chargeFixed.mutate(); }}>Charge {money(offer.amount, offer.currency)}</button></p>}
       {!t.paymentsEnabled && t.fees.some((f) => f.status === 'OPEN') && <p className="mt-1 text-sm text-muted">Online payment is not set up, so the customer cannot pay yet. An admin can see why under Settings → Payments.</p>}
       {adding && <ApplyFee t={t} onClose={() => setAdding(false)} />}
     </section>
@@ -240,12 +250,13 @@ function FeeItem({ f, t }: { f: TicketFee; t: Ticket }) {
   const cancel = useAction(() => api.post(`/tickets/${t.number}/fees/${f.id}/cancel`, {}), { done: 'Fee cancelled' });
   const paid = f.payments.some((p) => p.status === 'SUCCESSFUL' || p.status === 'REFUNDED');
   const refunded = !f.payments.some((p) => p.status === 'SUCCESSFUL') && f.payments.some((p) => p.status === 'REFUNDED');
-  const state = f.status === 'CANCELLED' ? `Cancelled${f.cancelledBy ? ` by ${f.cancelledBy}` : ''}` : refunded ? 'Refunded' : paid ? 'Paid' : f.payments.length ? 'Not paid yet' : 'Waiting for the customer to pay';
+  const state = f.approval === 'DECLINED' ? `Declined by ${f.approvalBy ?? 'the customer'}` : f.status === 'CANCELLED' ? `Cancelled${f.cancelledBy ? ` by ${f.cancelledBy}` : ''}` : refunded ? 'Refunded' : paid ? 'Paid' : f.includedIn?.charged ? `Included in ${f.includedIn.number}, not charged separately` : t.deletedAt || t.status === 'REJECTED' ? 'Not charged' : f.approval === 'PENDING' ? 'Waiting for the customer to approve and pay' : f.payments.length ? 'Not paid yet' : 'Waiting for the customer to pay';
   const mayCancel = f.status === 'OPEN' && !paid && (can('services.manage') || (can('services.create') && f.createdById === me.id));
   return (
     <li className="py-2">
       <p className="flex flex-wrap items-baseline justify-between gap-x-3"><span className="font-medium break-words">{f.name}</span><span className="num font-medium">{money(f.amount, f.currency)}</span></p>
-      <p className="text-sm text-muted"><span className="num">{f.number}</span> · {state} · applied by {f.createdByName} <Ago d={f.createdAt} /></p>
+      {f.kind === 'ADDITIONAL' && !f.supportFeeId && <p className="text-sm break-words whitespace-pre-wrap">{f.description}</p>}
+      <p className="text-sm text-muted"><span className="num">{f.number}</span> · {f.kind === 'FIXED_PRICE' ? 'Fixed price' : 'Additional fee'} · {state} · {f.kind === 'FIXED_PRICE' && !f.createdById ? 'charged' : `applied by ${f.createdByName}`} <Ago d={f.createdAt} /></p>
       {f.payments.length > 0 && <PaymentList items={f.payments} admin={me.permissions.includes('payments.refund')} />}
       {mayCancel && <Button sm kind="ghost" icon={Trash2} busy={cancel.isPending} onClick={async () => { if (await confirm({ title: `Cancel ${f.number}?`, body: <>The customer will no longer be asked to pay {money(f.amount, f.currency)} for {f.name}.{f.payments.some((p) => p.status === 'PENDING') && ' The payment they started is closed.'}</>, confirm: 'Cancel fee', danger: true })) cancel.mutate(); }}>Cancel fee</Button>}
     </li>
@@ -257,20 +268,22 @@ function FeeItem({ f, t }: { f: TicketFee; t: Ticket }) {
  * the dialog itself (a native select's list opens outside it, at its own width), so long names and amounts stay
  * readable on small screens. The dialog scrolls when the list is long; its buttons stay in view.
  */
-function FeePicker({ fees, value, error, onChange }: { fees: SupportFee[]; value: string; error?: string; onChange: (id: string) => void }) {
+const OTHER = 'other';
+function FeePicker({ fees, other, value, error, onChange }: { fees: SupportFee[]; /** Offer an amount of one's own too. */ other: boolean; value: string; error?: string; onChange: (id: string) => void }) {
   const id = useId();
+  const rows = [...fees, ...(other ? [{ id: OTHER, name: 'Other amount', description: 'A charge with your own description and amount', amount: null, currency: '' }] : [])];
   return (
     <fieldset aria-describedby={error ? `${id}-e` : undefined} aria-invalid={!!error}>
       <legend className="mb-1.5 text-sm font-medium">Fee<span className="text-urgent-text"> *</span></legend>
       <div className={cx('divide-y divide-line overflow-hidden rounded-lg border', error ? 'border-urgent' : 'border-line-strong')}>
-        {fees.map((f) => (
+        {rows.map((f) => (
           <label key={f.id} className="flex cursor-pointer items-start gap-3 px-3.5 py-3 transition-colors hover:bg-hover has-[:checked]:bg-accent-soft has-[:focus-visible]:outline-2 has-[:focus-visible]:-outline-offset-2 has-[:focus-visible]:outline-primary">
             <input type="radio" name={`${id}-fee`} value={f.id} checked={value === f.id} onChange={() => onChange(f.id)} className="mt-[3px] size-4 shrink-0 accent-[var(--primary)]" />
             <span className="min-w-0 flex-1">
               <span className="block font-medium break-words">{f.name}</span>
               {f.description && <span className="mt-0.5 block text-sm break-words text-muted">{f.description}</span>}
             </span>
-            <span className="num shrink-0 font-semibold whitespace-nowrap">{money(f.amount, f.currency)}</span>
+            <span className="num shrink-0 font-semibold whitespace-nowrap">{f.amount !== null && money(f.amount, f.currency)}</span>
           </label>
         ))}
       </div>
@@ -284,21 +297,29 @@ function ApplyFee({ t, onClose }: { t: Ticket; onClose: () => void }) {
   const q = useGet<SupportFee[]>('/payments/fees');
   const [feeId, setFeeId] = useState('');
   const [missing, setMissing] = useState(false);
-  const apply = useAction(() => api.post(`/tickets/${t.number}/fees`, { supportFeeId: feeId }), { done: 'Fee applied; the customer can pay it in SocialSell', quiet: true, onDone: onClose });
+  const [own, setOwn] = useState({ description: '', amount: '', currency: me.settings.currency });
+  const other = feeId === OTHER;
+  const apply = useAction(() => api.post(`/tickets/${t.number}/fees`, other ? own : { supportFeeId: feeId }), { done: 'Fee applied; the customer can approve and pay it in SocialSell', quiet: true, onDone: onClose });
   const fees = (q.data ?? []).filter((f) => f.isActive);
   const chosen = fees.find((f) => f.id === feeId);
-  // Only fees from the admins' list can be applied. With none in the list there is nothing to apply, so the dialog
-  // says so instead of offering an Apply button that cannot do anything.
-  const empty = q.isSuccess && !fees.length;
+  const e = apply.error?.fields ?? {};
+  // Fees come from the admins' list; only an Admin can add another amount. With nothing to apply the dialog says so
+  // instead of offering an Apply button that cannot do anything.
+  const empty = q.isSuccess && !fees.length && !me.isAdmin;
   return (
-    <FormDialog title={`Apply a fee to ${t.number}`} onClose={onClose} onSubmit={() => { if (!chosen) { setMissing(true); return; } apply.mutate(); }} submit="Apply fee" busy={apply.isPending} disabled={!q.isSuccess || empty}>
-      <p className="text-sm text-muted">The customer sees the fee on this ticket in SocialSell and can pay it there. For custom work, add an estimate and send a proposal instead.</p>
-      {apply.error && <p role="alert" className="font-medium text-urgent-text">{apply.error.message}</p>}
-      <Load q={q} rows={2}>{() => fees.length
-        ? <FeePicker fees={fees} value={feeId} error={missing && !chosen ? 'Choose a fee to apply' : undefined} onChange={(id) => { setFeeId(id); setMissing(false); }} />
-        : <p role="status" className="text-sm">There are no active fees in the fee list yet, so there is nothing to apply. {me.isAdmin
-          ? <>Add one under <Link to="/settings?tab=payments" className="link">Settings → Payments → Ticket fees</Link>, then apply it here.</>
-          : 'Ask an admin to add one under Settings → Payments → Ticket fees.'}</p>}</Load>
+    <FormDialog title={`Apply a fee to ${t.number}`} onClose={onClose} onSubmit={() => { if (!chosen && !other) { setMissing(true); return; } apply.mutate(); }} submit="Apply fee" busy={apply.isPending} disabled={!q.isSuccess || empty}>
+      <p className="text-sm text-muted">The customer sees the fee on this ticket in SocialSell. It is collected only once they approve it. For custom work, send a proposal instead.</p>
+      {apply.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{apply.error.message}</p>}
+      <Load q={q} rows={2}>{() => !empty
+        ? <FeePicker fees={fees} other={me.isAdmin} value={feeId} error={missing && !chosen && !other ? 'Choose a fee to apply' : undefined} onChange={(id) => { setFeeId(id); setMissing(false); }} />
+        : <p role="status" className="text-sm">There are no active fees in the fee list yet, so there is nothing to apply. Ask an admin to add one under Settings → Payments → Ticket fees.</p>}</Load>
+      {other && <>
+        <Field label="Description" required hint="Shown to the customer" error={e.description}>{(p) => <textarea {...p} className="input" rows={2} maxLength={1000} value={own.description} onChange={(x) => setOwn({ ...own, description: x.target.value })} />}</Field>
+        <div className="grid grid-cols-2 gap-4">
+          <Field label="Amount" required error={e.amount}>{(p) => <input {...p} type="number" min={0} step="0.01" className="input num" value={own.amount} onChange={(x) => setOwn({ ...own, amount: x.target.value })} />}</Field>
+          <Field label="Currency" error={e.currency}>{(p) => <CurrencySelect {...p} value={own.currency} onChange={(currency) => setOwn({ ...own, currency })} />}</Field>
+        </div>
+      </>}
       {chosen && <p className="rounded-md bg-sunken px-3.5 py-2.5 text-sm">The customer will be asked to pay <span className="num font-semibold">{money(chosen.amount, chosen.currency)}</span> for {chosen.name} in SocialSell.</p>}
     </FormDialog>
   );
@@ -315,13 +336,13 @@ function Proposals({ t }: { t: Ticket }) {
   const row = 'block w-full py-2 text-left hover:underline';
   return (
     <section className="order-5 max-xl:border-t max-xl:border-line max-xl:pt-6">
-      <div className="flex flex-wrap items-center justify-between gap-2"><h2>{services ? 'Service proposals' : 'Proposals'}</h2>{(can('services.create') || technical) && <Button sm icon={FilePlus2} onClick={() => setAdding(true)}>{technical ? 'Create proposal' : 'Offer'}</Button>}</div>
+      <div className="flex flex-wrap items-center justify-between gap-2"><h2>Proposals</h2>{(can('services.create') || technical) && <Button sm icon={FilePlus2} onClick={() => setAdding(true)}>Create proposal</Button>}</div>
       {t.proposals!.length ? <ul className="mt-2 divide-y divide-line">{t.proposals!.map((p) => {
         const body = <><span className="block font-medium break-words">{p.title}</span><span className="mt-1 flex flex-wrap items-center gap-2 text-sm text-muted"><ProposalBadge s={p.status} />{money(p.estimatedPrice, p.currency)}</span></>;
         return <li key={p.id}>{services ? <Link to={`/services?proposal=${p.id}`} className={row}>{body}</Link> : <button className={row} onClick={() => setOpen(p.id)}>{body}</button>}</li>;
-      })}</ul> : <p className="mt-1 text-sm text-muted">{services ? 'Nothing offered on this ticket yet.' : 'You have not made a proposal for this ticket yet.'}</p>}
+      })}</ul> : <p className="mt-1 text-sm text-muted">{services ? 'No proposal yet. It is the final quotation: the customer can accept or reject it, and pays once they accept.' : 'You have not made a proposal for this ticket yet.'}</p>}
       {open && <ProposalView id={open} onClose={() => setOpen('')} />}
-      {adding && <ProposalForm onClose={() => setAdding(false)} customer={t.customer} ticket={t} />}
+      {adding && <ProposalForm onClose={() => setAdding(false)} onCreated={setOpen} customer={t.customer} ticket={t} requested={t} />}
     </section>
   );
 }
@@ -341,7 +362,7 @@ function Message({ r, t }: { r: Reply; t: Ticket }) {
     <li className="border-b border-line py-5">
       <p className="mb-1.5 flex flex-wrap items-baseline gap-x-2">{r.recordedBy
         ? <><span className="font-medium break-words"><ClipboardPen size={15} className="mr-1.5 inline align-[-2px] text-muted" aria-hidden />Recorded by {r.recordedBy.name}</span><span className="text-sm break-words text-muted">Customer message from {r.authorName}</span></>
-        : <><span className="font-medium break-words">{r.authorName}</span><span className={cx('text-sm', customer ? 'text-muted' : 'text-accent')}>{customer ? 'Customer' : 'Support'}</span></>}<Ago d={r.createdAt} className="ml-auto text-sm text-muted" /></p>
+        : <><span className="font-medium break-words">{r.authorName}</span><span className={cx('text-sm', customer ? 'text-muted' : 'text-accent')}>{customer ? 'Customer' : r.fromSocialSell ? 'SocialSell support' : 'Support'}</span></>}<Ago d={r.createdAt} className="ml-auto text-sm text-muted" /></p>
       <div className="min-w-0">
         <Expandable text={r.body} className="max-w-[70ch] leading-relaxed" />
         {r.attachments.length > 0 && <div className="mt-3"><FileList files={r.attachments} ticketId={t.id} /></div>}
@@ -406,7 +427,7 @@ const MaybeFiles = ({ allowed, children, ...p }: { allowed: boolean; files: File
 
 function EditTicket({ t, onClose }: { t: Ticket; onClose: () => void }) {
   const me = useMe();
-  const [v, set] = useState({ subject: t.subject, description: t.description, category: t.category as string, module: t.module, resolution: t.resolution });
+  const [v, set] = useState({ subject: t.subject, description: t.description, category: t.category as string, requestType: t.requestType as string, module: t.module, resolution: t.resolution });
   const save = useAction(() => api.patch(`/tickets/${t.id}`, v), { done: 'Ticket updated', onDone: onClose, quiet: true });
   const e = save.error?.fields ?? {};
   const on = (k: keyof typeof v) => (x: { target: { value: string } }) => set({ ...v, [k]: x.target.value });
@@ -416,7 +437,8 @@ function EditTicket({ t, onClose }: { t: Ticket; onClose: () => void }) {
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <Field label="Subject" required error={e.subject}>{(p) => <input {...p} className="input" maxLength={200} value={v.subject} onChange={on('subject')} />}</Field>
       <Field label="Description" required error={e.description}>{(p) => <textarea {...p} className="input" rows={7} value={v.description} onChange={on('description')} />}</Field>
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid gap-4 sm:grid-cols-3">
+        <Field label="Type" error={e.requestType}>{(p) => <select {...p} className="input" value={v.requestType} onChange={on('requestType')}>{REQUEST_TYPES.map((x) => <option key={x} value={x}>{REQUEST_TYPE_LABEL[x]}</option>)}</select>}</Field>
         <Field label="Category" error={e.category}>{(p) => <select {...p} className="input" value={v.category} onChange={on('category')}>{TICKET_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select>}</Field>
         <Field label="Application module" error={e.module}>{(p) => <><input {...p} className="input" list={modules} value={v.module} onChange={on('module')} /><datalist id={modules}>{me.settings.modules.map((m) => <option key={m} value={m} />)}</datalist></>}</Field>
       </div>

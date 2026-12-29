@@ -23,7 +23,7 @@ export interface PermissionSpec {
   requires?: string;
   /** Role types besides General that may hold it. None unless said, so a new one never reaches them by accident. */
   roleTypes?: readonly Exclude<RoleType, 'GENERAL'>[];
-  /** Held by the built-in Admin role alone. No other role can be given it. */
+  /** Held by the built-in Admin role alone. No other role can be given it (`messages.bulk` can also be allowed for one person at a time). */
   adminOnly?: true;
 }
 const permissions = <const T extends Record<string, PermissionSpec>>(module: string, list: T) => ({ module, list });
@@ -61,17 +61,21 @@ const MODULES = [
     'tickets.change_status': { feature: 'Workflow', action: 'Edit', label: 'Change status', description: 'Move tickets through the workflow, close and reopen', requires: 'tickets.view', roleTypes: ['DEVELOPER'] },
     'tickets.reply': { feature: 'Conversation', action: 'Create', label: 'Reply to customers', description: 'Post customer-visible replies and log customer messages', requires: 'tickets.view', roleTypes: ['DEVELOPER'] },
     'tickets.internal_notes': { feature: 'Conversation', action: 'Create', label: 'Ticket internal notes', description: 'Read and write private notes on tickets', requires: 'tickets.view', roleTypes: ['DEVELOPER'] },
-    'tickets.propose': { feature: 'Proposals', action: 'Create', label: 'Send technical proposals', description: 'Create proposals for tickets assigned to them, and send them to the customer. Only their own, without payments', requires: 'tickets.view', roleTypes: ['DEVELOPER'] },
+    'tickets.propose': { feature: 'Proposals', action: 'Create', label: 'Send technical proposals', description: 'Create proposals with their final price for tickets assigned to them, and send them to the customer. Only their own, without payments', requires: 'tickets.view', roleTypes: ['DEVELOPER'] },
   }),
   permissions('Services', {
     'services.view': { feature: 'Services and proposals', action: 'View', label: 'View services', description: 'See the service catalogue and proposals' },
-    'services.create': { feature: 'Services and proposals', action: 'Create', label: 'Create proposals', description: 'Create proposals and manage the ones they created', requires: 'services.view' },
+    'services.create': { feature: 'Services and proposals', action: 'Create', label: 'Create proposals', description: 'Create proposals with their final price, and manage and send the ones they created', requires: 'services.view' },
     'services.manage': { feature: 'Services and proposals', action: 'Manage', label: 'Manage services', description: 'Manage every accessible proposal and the service catalogue', requires: 'services.view' },
-    'services.sync': { feature: 'SocialSell', action: 'Manage', label: 'Sync proposals to SocialSell', description: 'Send older proposals to SocialSell', requires: 'services.view', adminOnly: true },
+    'services.sync': { feature: 'SocialSell', action: 'Manage', label: 'Sync to SocialSell', description: 'Send older proposals, payment records and the whole service catalogue to SocialSell', requires: 'services.view', adminOnly: true },
   }),
   permissions('Payments', {
     'payments.export': { action: 'Export', label: 'Export payments', description: 'Download the payments report, with totals', adminOnly: true },
     'payments.refund': { action: 'Manage', label: 'Refund payments', description: 'Refund a customer\'s payment', adminOnly: true },
+  }),
+  permissions('Messages', {
+    // Direct messages and replies need no permission: everyone who can sign in has them.
+    'messages.bulk': { action: 'Manage', label: 'Bulk messaging', description: 'Create and manage message groups, and message many people at once. Admin can also allow it for one person at a time, on their Team page', adminOnly: true },
   }),
   permissions('Attendance', {
     'attendance.view_all': { feature: 'Records', action: 'View', label: 'View attendance', description: 'See everyone\'s attendance, punch photos, locations and leave. Sales and Developer roles always have their own', adminOnly: true },

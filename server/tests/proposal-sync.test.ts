@@ -106,6 +106,7 @@ describe('sending a proposal to SocialSell', () => {
   it('delivers a ticket proposal in SocialSell\'s fields, signed, never with internal notes; the ticket follows', async () => {
     const t = await ticketFrom(acme, 'T-1');
     const service = (await admin.post('/services', { name: 'WhatsApp channel', description: 'x' })).body.id as string;
+    await deliver(); got = []; // the service itself, for the catalogue
     const p = await proposal({ customerId: t.customerId, ticketId: t.id, serviceId: service });
     await deliver();
     expect(got).toHaveLength(0); // drafts stay private
@@ -130,25 +131,36 @@ describe('sending a proposal to SocialSell', () => {
     expect(s.deliveries[0]).toMatchObject({ type: 'proposal.sent', status: 'DELIVERED' });
   });
 
-  it('sends to the customer\'s own installation only, and not without one of their SocialSell tickets', async () => {
+  it('sends to the customer\'s own installation only, with or without one of their SocialSell tickets', async () => {
     const t = await ticketFrom(acme, 'T-2', 'user-2');
     await ticketFrom(globex, 'G-1', 'user-2'); // the same ID in another company is someone else
     const p = await proposal({ customerId: t.customerId, estimatedDays: null });
-    // SocialSell shows a proposal only with its ticket: without one it would never be seen, so it is not marked as sent.
-    expect((await view(p.id)).socialSell).toMatchObject({ connected: true, needsTicket: true });
-    const refused = await setStatus(p.id, 'SENT');
-    expect([refused.status, refused.body.error.code]).toEqual([422, 'PROPOSAL_NEEDS_TICKET']);
-    const own = (await admin.post('/tickets', { customerId: t.customerId, subject: 'Logged by phone', description: 'x' })).body.id as string;
-    await admin.patch(`/proposals/${p.id}`, { ticketId: own }); // made in CareBridge, so SocialSell does not know it
-    expect((await setStatus(p.id, 'SENT')).body.error.code).toBe('PROPOSAL_NEEDS_TICKET');
-    expect(await proposalOf(p.id)).toMatchObject({ status: 'DRAFT', sentAt: null });
-    expect((await admin.patch(`/proposals/${p.id}`, { ticketId: t.id })).status).toBe(200);
-    expect((await view(p.id)).socialSell.needsTicket).toBe(false);
+    // Without a ticket it is standalone: the client is named by requesterId, and no ticket field is sent.
     expect((await setStatus(p.id, 'SENT')).status).toBe(200);
     await deliver();
-    expect(ofType('proposal.sent')).toHaveLength(1);
+    expect(types()).toEqual(['proposal.sent']);
+    expect(got[0]!.body.data).toMatchObject({ proposalId: p.id, standalone: true, requesterId: 'user-2', amount: '450.50', currency: 'EUR' });
+    for (const k of ['ticketId', 'ticketNumber', 'externalTicketId']) expect(got[0]!.body.data).not.toHaveProperty(k);
+    expect((await view(p.id)).socialSell).toMatchObject({ connected: true, notShown: false });
+    // A ticket made in CareBridge is unknown to SocialSell, so it is not named there.
+    const own = (await admin.post('/tickets', { customerId: t.customerId, subject: 'Logged by phone', description: 'x' })).body.id as string;
+    await setStatus(p.id, 'DRAFT');
+    await admin.patch(`/proposals/${p.id}`, { ticketId: own });
+    await setStatus(p.id, 'SENT');
+    await deliver();
+    expect(ofType('proposal.withdrawn')[0]!.body.data).toMatchObject({ proposalId: p.id, standalone: true, requesterId: 'user-2' });
+    expect(ofType('proposal.sent')[1]!.body.data).toMatchObject({ proposalId: p.id, standalone: true });
+    expect(ofType('proposal.sent')[1]!.body.data).not.toHaveProperty('ticketId');
+    // One of their SocialSell tickets is.
+    await setStatus(p.id, 'DRAFT');
+    expect((await admin.patch(`/proposals/${p.id}`, { ticketId: t.id })).status).toBe(200);
+    expect((await setStatus(p.id, 'SENT')).status).toBe(200);
+    got = [];
+    await deliver();
     got = ofType('proposal.sent');
+    expect(got).toHaveLength(1);
     expect(got[0]!.body.data).toMatchObject({ proposalId: p.id, requesterId: 'user-2', externalTicketId: 'T-2', amount: '450.50', currency: 'EUR' });
+    expect(got[0]!.body.data).not.toHaveProperty('standalone');
     expect(got[0]!.body.data).not.toHaveProperty('delivery');
     expect(got[0]!.signature.split(',').map((x) => x.trim())).toContain(sign(acme.signingSecret, got[0]!.timestamp, got[0]!.raw));
   });
@@ -164,7 +176,9 @@ describe('sending a proposal to SocialSell', () => {
 
   it('sends nothing for customers added in CareBridge, and says so to staff', async () => {
     const c = (await admin.post('/customers', { name: 'Walk-in', email: 'walkin@shop.test' })).body.id as string;
-    const p = await proposal({ customerId: c, estimatedPrice: null }); // no price is fine when it is not delivered
+    const p = await proposal({ customerId: c, estimatedPrice: null });
+    expect((await setStatus(p.id, 'SENT')).body.error.code).toBe('PROPOSAL_INCOMPLETE'); // a final quotation has a price, for everyone
+    await admin.patch(`/proposals/${p.id}`, { estimatedPrice: 450.5 });
     expect((await setStatus(p.id, 'SENT')).status).toBe(200);
     await deliver();
     expect(got).toHaveLength(0);
@@ -311,14 +325,16 @@ describe('the customer\'s response from SocialSell', () => {
     expect(note.summary).not.toContain('hunter22');
   });
 
-  it('accepts a decision on a proposal with no ticket', async () => {
+  it('accepts a decision on a proposal with no ticket, from its own client only', async () => {
     const t = await ticketFrom(acme, 'T-14', 'user-14');
-    const p = await proposal({ customerId: t.customerId, ticketId: t.id });
+    const p = await proposal({ customerId: t.customerId });
     await setStatus(p.id, 'SENT');
-    await prisma.proposal.update({ where: { id: p.id }, data: { ticketId: null } }); // sent before a ticket was required
+    expect((await respond(acme, 'proposal.accepted', { ...decided(p, 'ACCEPTED'), requesterId: 'user-10' })).lastError).toContain('different person');
+    expect((await respond(acme, 'proposal.viewed', { ...viewed(p), requesterId: 'user-14' })).status).toBe('DONE');
     expect((await respond(acme, 'proposal.accepted', decided(p, 'ACCEPTED', 'T-14'))).lastError).toContain('not sent for this ticket');
-    expect((await respond(acme, 'proposal.accepted', decided(p, 'ACCEPTED'))).status).toBe('DONE');
+    expect((await respond(acme, 'proposal.accepted', { ...decided(p, 'ACCEPTED'), requesterId: 'user-14' })).status).toBe('DONE');
     expect((await proposalOf(p.id)).status).toBe('ACCEPTED');
+    expect(await ticketStatus(t.id)).toBe('NEW'); // their ticket has nothing to do with it
   });
 
   it('refuses other companies, other tickets and people, unsent, closed and changed proposals, changing nothing', async () => {

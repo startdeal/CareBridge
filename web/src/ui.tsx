@@ -226,7 +226,7 @@ export function FormDialog({ onSubmit, submit, dismiss = 'Cancel', busy, disable
   );
 }
 
-interface Ask { title: string; body: ReactNode; confirm: string; danger?: boolean }
+interface Ask { title: string; body: ReactNode; confirm: string; danger?: boolean; /** Only tells something: one button, nothing to cancel. */ notice?: boolean }
 const ConfirmCtx = createContext<(a: Ask) => Promise<boolean>>(async () => false);
 export const useConfirm = () => useContext(ConfirmCtx);
 export function ConfirmProvider({ children }: { children: ReactNode }) {
@@ -237,7 +237,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     <ConfirmCtx value={open}>
       {children}
       {ask && (
-        <Dialog title={ask.title} onClose={() => answer(false)} footer={<footer className="flex justify-end gap-2 px-6 pb-5"><Button onClick={() => answer(false)} autoFocus>Cancel</Button><Button kind={ask.danger ? 'danger' : 'primary'} onClick={() => answer(true)}>{ask.confirm}</Button></footer>}>
+        <Dialog title={ask.title} onClose={() => answer(false)} footer={<footer className="flex justify-end gap-2 px-6 pb-5">{!ask.notice && <Button onClick={() => answer(false)} autoFocus>Cancel</Button>}<Button kind={ask.danger ? 'danger' : 'primary'} autoFocus={ask.notice} onClick={() => answer(true)}>{ask.confirm}</Button></footer>}>
           <div className="px-6 pt-2 pb-6 text-muted">{ask.body}</div>
         </Dialog>
       )}

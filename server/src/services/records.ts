@@ -27,7 +27,7 @@ export function diff(before: Record<string, unknown>, after: Record<string, unkn
   return out;
 }
 
-export interface Notice { type: NotificationType; title: string; body?: string; customerId?: string | null; ticketId?: string | null; proposalId?: string | null; leadId?: string | null }
+export interface Notice { type: NotificationType; title: string; body?: string; customerId?: string | null; ticketId?: string | null; proposalId?: string | null; leadId?: string | null; conversationId?: string | null }
 
 /** Never notifies the person who did it, or anyone deactivated. */
 export async function notify(tx: Tx, actor: Actor, userIds: (string | null | undefined)[], n: Notice) {

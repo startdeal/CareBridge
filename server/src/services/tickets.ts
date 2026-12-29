@@ -1,6 +1,6 @@
 // All ticket changes. Used by the admin API and the integration API alike, so both follow the same rules.
 // Every function expects to run inside a transaction.
-import { PRIORITY_LABEL, STATUS_LABEL, externalStatus, isFinished, nextStatuses, type NotificationType, type OutboundEventType, type Priority, type TicketCategory, type TicketStatus } from '@sscc/shared';
+import { PRIORITY_LABEL, STATUS_LABEL, externalStatus, isFinished, nextStatuses, type NotificationType, type OutboundEventType, type Priority, type RequestType, type TicketCategory, type TicketStatus } from '@sscc/shared';
 import { publicReply, publicTicket, publicTicketSelect } from '../integration/serializers.ts';
 import { AppError, badRequest, conflict } from '../lib/errors.ts';
 import { Prisma, type Tx } from '../lib/prisma.ts';
@@ -9,8 +9,11 @@ import { ticketReaders } from './access.ts';
 import type { Actor } from './context.ts';
 import { signalTicket } from './live.ts';
 import { addActivity, audit, diff, emitEvent, nextNumber, notify } from './records.ts';
+import { closeOrders, lockTicketCharges } from './charges.ts';
+import { ticketEnded } from './fees.ts';
+import { requestTypeOf } from './request-type.ts';
 import { usersWith } from './roles.ts';
-import { queueResolutionForInstallation, queueTicketEstimate, replyDeliveries } from '../webhooks/outbound.ts';
+import { queueResolutionForInstallation, replyDeliveries } from '../webhooks/outbound.ts';
 
 const include = { customer: { select: { id: true, name: true, accountManagerId: true } }, assignee: { select: { id: true, name: true } } } satisfies Prisma.TicketInclude;
 export type LoadedTicket = Prisma.TicketGetPayload<{ include: typeof include }>;
@@ -82,13 +85,17 @@ export interface NewTicket {
   customerId: string; subject: string; description: string; category: TicketCategory; priority: Priority; module: string;
   assigneeId?: string | null; source?: 'MANUAL' | 'SOCIALSELL'; externalRef?: string | null; clientRequestId?: string | null;
   installationId?: string; sourceTicketId?: string;
+  /** What the customer asked for in SocialSell: a catalogue service, or one they described. */
+  serviceId?: string | null; customServiceName?: string; customServiceDescription?: string;
+  /** Worked out from the rest when it is not given. */
+  requestType?: RequestType;
   /** Already allocated; otherwise the next one is taken. */
   number?: string;
 }
 export async function createTicket(tx: Tx, actor: Actor, input: NewTicket, files: StoredFile[] = []) {
   if (input.assigneeId) await assertAssignable(tx, input.assigneeId);
   const t = await tx.ticket.create({
-    data: { ...input, number: input.number ?? await nextNumber(tx, 'SS'), status: input.assigneeId ? 'ASSIGNED' : 'NEW', createdById: actor.type === 'USER' ? actor.id : null },
+    data: { ...input, requestType: input.requestType ?? requestTypeOf({ ...input, hasService: !!(input.serviceId || input.customServiceName) }), number: input.number ?? await nextNumber(tx, 'SS'), status: input.assigneeId ? 'ASSIGNED' : 'NEW', createdById: actor.type === 'USER' ? actor.id : null },
     include,
   });
   await attach(tx, actor, t.id, files);
@@ -105,34 +112,16 @@ export async function createTicket(tx: Tx, actor: Actor, input: NewTicket, files
   return t;
 }
 
-export async function updateTicket(tx: Tx, actor: Actor, id: string, data: { subject?: string; description?: string; category?: TicketCategory; module?: string; resolution?: string }) {
+export async function updateTicket(tx: Tx, actor: Actor, id: string, data: { subject?: string; description?: string; category?: TicketCategory; module?: string; resolution?: string; serviceId?: string | null; customServiceName?: string; customServiceDescription?: string; requestType?: RequestType; requestTypeSetBy?: string }) {
   const t = await lockTicket(tx, id);
-  const changes = diff(t, data);
+  const { requestTypeSetBy, ...details } = data;
+  const changes = diff(t, details);
   if (!Object.keys(changes).length) return;
-  await tx.ticket.update({ where: { id }, data: { ...data, ...now() } });
-  await addActivity(tx, actor, { ...ids(t), type: 'TICKET_UPDATED', summary: `${t.number} details updated (${Object.keys(changes).join(', ')})` });
+  await tx.ticket.update({ where: { id }, data: { ...details, ...(changes.requestType && requestTypeSetBy && { requestTypeSetBy }), ...now() } });
+  await addActivity(tx, actor, { ...ids(t), type: 'TICKET_UPDATED', summary: `${t.number} details updated (${[...new Set(Object.keys(changes).map((k) => (/service/i.test(k) ? 'requested service' : k === 'requestType' ? 'request type' : k)))].join(', ')})` });
   await audit(tx, actor, 'ticket.update', 'Ticket', entity(t), changes);
   // The customer was sent the resolution when the ticket was finished, so a correction has to follow it.
   if (changes.resolution && isFinished(t.status)) await queueResolutionForInstallation(tx, id, actor);
-}
-
-/**
- * Sets, changes or removes (amount null) the ticket's indicative cost estimate. It is shared with the customer in
- * SocialSell, marked as indicative: it is not a quote, a proposal price or an amount to pay.
- */
-export async function setEstimate(tx: Tx, actor: Actor, id: string, e: { amount: number | null; currency: string; note: string }) {
-  const t = await lockTicket(tx, id);
-  const amount = e.amount == null ? null : new Prisma.Decimal(e.amount).toDecimalPlaces(2);
-  const same = (amount == null ? t.estimateAmount == null : !!t.estimateAmount?.equals(amount)) && (amount == null || (t.estimateCurrency === e.currency && t.estimateNote === e.note));
-  if (same) return false;
-  await tx.ticket.update({ where: { id }, data: amount == null
-    ? { estimateAmount: null, estimateCurrency: null, estimateNote: '', estimateUpdatedAt: new Date(), estimateUpdatedBy: actor.name }
-    : { estimateAmount: amount, estimateCurrency: e.currency, estimateNote: e.note, estimateUpdatedAt: new Date(), estimateUpdatedBy: actor.name } });
-  const label = amount == null ? 'removed' : `set to ${e.currency} ${amount.toFixed(2)}`;
-  await addActivity(tx, actor, { ...ids(t), type: 'TICKET_ESTIMATE', summary: `${t.number} indicative cost estimate ${label}` });
-  await audit(tx, actor, 'ticket.estimate', 'Ticket', entity(t), { estimate: { from: t.estimateAmount == null ? null : `${t.estimateCurrency} ${t.estimateAmount.toFixed(2)}`, to: amount == null ? null : `${e.currency} ${amount.toFixed(2)}` } });
-  await queueTicketEstimate(tx, id);
-  return true;
 }
 
 /**
@@ -180,6 +169,7 @@ async function applyStatus(tx: Tx, actor: Actor, t: LoadedTicket, to: TicketStat
       ...(o.reopen ? { resolvedAt: null, closedAt: null, reopenCount: { increment: 1 } } : {}),
       ...(to === 'COMPLETED' || (to === 'CLOSED' && o.resolution && !t.resolvedAt) ? { resolvedAt: at } : {}),
       ...(to === 'CLOSED' || to === 'REJECTED' ? { closedAt: at } : {}),
+      ...(to === 'REJECTED' ? { rejectedAt: at } : o.reopen ? { rejectedAt: null } : {}),
     },
   });
   const done = to === 'COMPLETED';
@@ -195,9 +185,12 @@ async function applyStatus(tx: Tx, actor: Actor, t: LoadedTicket, to: TicketStat
   // reopening are always published.
   const previousStatus = externalStatus(t.status, !!t.assigneeId);
   if (previousStatus !== externalStatus(to, !!t.assigneeId)) await publish(tx, actor, 'ticket.status_changed', t, { previousStatus });
+  // Nothing unpaid is charged on a rejected ticket; it is again once the ticket is reopened.
+  if (to === 'REJECTED' || (o.reopen && t.rejectedAt)) await ticketEnded(tx, t.id, to === 'REJECTED');
 }
 
 export async function changeStatus(tx: Tx, actor: Actor, id: string, to: TicketStatus, resolution?: string) {
+  if (to === 'REJECTED') await lockTicketCharges(tx, [id]); // it ends the ticket's charges
   const t = await lockTicket(tx, id);
   if (t.status === to) return;
   if (!nextStatuses(t.status).includes(to)) throw conflict(isFinished(t.status) ? 'Reopen this ticket before changing its status.' : `A ticket cannot move from ${STATUS_LABEL[t.status]} to ${STATUS_LABEL[to]}.`, 'INVALID_TRANSITION');
@@ -207,6 +200,7 @@ export async function changeStatus(tx: Tx, actor: Actor, id: string, to: TicketS
 }
 
 export async function reopenTicket(tx: Tx, actor: Actor, id: string) {
+  await lockTicketCharges(tx, [id]);
   const t = await lockTicket(tx, id);
   if (!isFinished(t.status)) throw conflict('This ticket is already open.');
   await applyStatus(tx, actor, t, 'REOPENED', { reopen: true });
@@ -245,6 +239,23 @@ export async function addReply(tx: Tx, actor: Actor, id: string, m: { body: stri
   await tell(tx, actor, t, await followers(tx, t), 'MANAGER_REPLIED', saved ? `${actor.name} saved a reply; the customer was not notified` : `${actor.name} replied to the customer`);
   return { ...reply, delivery };
 }
+
+/**
+ * A reply SocialSell's own support team wrote there. The customer has it already, so it is only added to the
+ * conversation: never sent back, and the ticket's status stays, also on a finished ticket. It is a staff reply with an
+ * `externalRef`, which CareBridge's own never have. SocialSell's ID for the author goes to the audit log.
+ */
+export async function addSocialSellReply(tx: Tx, id: string, m: { body: string; externalRef: string; author: { id: string; name: string }; writtenAt: Date }) {
+  const t = await lockTicket(tx, id), at = m.writtenAt < new Date() ? m.writtenAt : new Date();
+  const actor: Actor = { type: 'SYSTEM', id: null, name: `${m.author.name} (SocialSell support)` };
+  await tx.ticketReply.create({ data: { ticketId: id, body: m.body, externalRef: m.externalRef, authorType: 'USER', authorName: m.author.name, createdAt: at } });
+  await tx.ticket.update({ where: { id }, data: { ...now(), ...(!t.firstResponseAt && { firstResponseAt: at }) } });
+  await addActivity(tx, actor, { ...ids(t), type: 'MANAGER_REPLIED', summary: `${actor.name} replied on ${t.number}` });
+  await audit(tx, actor, 'ticket.reply', 'Ticket', entity(t), { 'SocialSell user ID': m.author.id });
+  await tell(tx, actor, t, await followers(tx, t), 'MANAGER_REPLIED', `${actor.name} replied to the customer`);
+}
+/** Whether a reply was written by SocialSell's support team (addSocialSellReply). */
+export const isSocialSellReply = (r: { authorType: string; externalRef: string | null }) => r.authorType !== 'CUSTOMER' && !!r.externalRef;
 
 /**
  * Who on the team recorded each customer message, by reply ID. Messages the customer sent are left out. Those recorded
@@ -355,9 +366,11 @@ export async function syncFromProposal(tx: Tx, actor: Actor, id: string, to: Tic
  * and is left out of lists and counts. A repeat does nothing. Nothing is sent back to SocialSell.
  */
 export async function markDeleted(tx: Tx, actor: Actor, id: string, at: Date) {
+  await lockTicketCharges(tx, [id]);
   const t = await lockTicket(tx, id, { deleted: 'allow' });
   if (t.deletedAt) return;
   await tx.ticket.update({ where: { id }, data: { deletedAt: at, ...now() } });
   await addActivity(tx, actor, { ...ids(t), type: 'TICKET_DELETED', summary: `${t.number} deleted in SocialSell` });
   await audit(tx, actor, 'ticket.delete', 'Ticket', entity(t), { deletedAt: at.toISOString() });
+  await closeOrders(tx, { ticketId: id }, 'Cancelled: the request was deleted');
 }

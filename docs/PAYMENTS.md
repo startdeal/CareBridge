@@ -27,6 +27,7 @@ Contents:
 17. [Not available](#17-not-available)
 18. [Staff API in CareBridge (not for SocialSell)](#18-staff-api-in-carebridge-not-for-socialsell)
 19. [Tests](#19-tests)
+20. [Balance, fixed prices, additional fees and combined payment](#20-balance-fixed-prices-additional-fees-and-combined-payment)
 
 ---
 
@@ -36,7 +37,7 @@ Customers pay, from SocialSell, for two kinds of thing:
 
 | Kind | What it is | Amount | Reference format |
 |---|---|---|---|
-| **Accepted proposal** (`kind: "proposal"`) | Custom work. Staff assess the ticket, may share an indicative estimate (not payable), then send a formal proposal. It can be paid once the customer has accepted it. | The proposal's own price | `SP-2026-00018` |
+| **Accepted proposal** (`kind: "proposal"`) | Custom work. Staff assess the ticket, then send a proposal with the final price. It can be paid once the customer has accepted it. | The proposal's own price | `SP-2026-00018` |
 | **Ticket fee** (`kind: "fee"`) | Fixed-price support. Admins keep a list of fixed fees; staff apply one to a support ticket raised in SocialSell. | The fee's own amount, copied when applied | `SF-2026-00003` |
 
 CareBridge runs every payment. It chooses the provider (mock, or Razorpay in test or live mode), holds the provider's
@@ -140,6 +141,7 @@ Base URL: the CareBridge API origin, e.g. `https://carebridge.example.com`. All 
 | `POST` | `/api/webhooks/socialsell/payments/order` | Get the order to open the checkout with (creates it once) |
 | `POST` | `/api/webhooks/socialsell/payments/verify` | Forward the checkout's signed result for verification |
 | `POST` | `/api/webhooks/socialsell/payments/status` | Read the latest payment for a proposal or fee |
+| `POST` | `/api/webhooks/socialsell/payments/balance` | What is charged, paid and still to pay on a ticket, and whether it can be paid now (section 20) |
 | `POST` | `/api/webhooks/socialsell/payments/mock-checkout` | Mock provider only: the simulated checkout (success or failure) |
 | `POST` | `/api/webhooks/socialsell` | Ticket and proposal events, e.g. `proposal.accepted` (see `docs/WEBHOOK.md`) |
 
@@ -882,10 +884,11 @@ Live Mode requirements outside the code (from Razorpay's documentation):
 
 1. **Fee list (CareBridge admins).** Settings → Payments → Ticket fees: name, amount, currency, description, active.
    Fees are never deleted, only deactivated. Changing a fee does not change fees already applied.
-2. **Apply (CareBridge staff with `services.create` who can open the ticket).** Ticket → Fees → Apply fee. Only fees in the list can be applied: while it has no active fee, the dialog says so (with a link to Settings → Payments for admins) and offers no Apply button. The fee
-   is copied onto the ticket with its own number (`SF-YYYY-NNNNN`). Refused (`422 FEE_NOT_PAYABLE_HERE`) for tickets
-   not raised in SocialSell support (update requests, tickets made in CareBridge) or whose installation has no update
-   URL; refused (`409 FEE_ALREADY_APPLIED`) when the same fee is already open and unpaid on the ticket.
+2. **Apply (CareBridge staff with `services.create` who can open the ticket).** Ticket → Fees → Apply fee: a fee from
+   the list or, for an Admin only, **Other amount** with a description and an amount. Without an active fee in the list,
+   the dialog tells everyone else so and offers no Apply button. The fee is copied onto the ticket with its own number
+   (`SF-YYYY-NNNNN`). It is collected only once the customer approved it (section 20). Refused
+   (`422 FEE_NOT_PAYABLE_HERE`) for tickets made in CareBridge or whose installation has no update URL; refused (`409 FEE_ALREADY_APPLIED`) when the same fee is already open and unpaid on the ticket.
 3. **Sync.** CareBridge sends `ticket.fee.updated` (`OPEN`) to the ticket's own installation only.
 4. **Pay (SocialSell).** The customer pays from the ticket. SocialSell calls `order` with `feeId` (+ `ticketId` =
    SocialSell's ticket ID, `requesterId`), opens the checkout, then `verify`.
@@ -897,9 +900,8 @@ Live Mode requirements outside the code (from Razorpay's documentation):
 
 ## 12. Accepted proposal payment workflow
 
-1. Staff assess the ticket. Optionally they share an indicative estimate (`ticket.estimate.updated`). It is not
-   a quote and cannot be paid.
-2. Staff send a formal proposal (`proposal.sent`, with `proposalId`, `amount`, `currency`).
+1. Staff assess the ticket. Indicative estimates are no longer made; those from before cannot be paid.
+2. Staff send a proposal with the final price (`proposal.sent`, with `proposalId`, `amount`, `currency`).
 3. The customer accepts in SocialSell, which sends `proposal.accepted` to `POST /api/webhooks/socialsell`.
 4. Only proposals in `ACCEPTED`, `IN_PROGRESS` or `DELIVERED` with a price above 0, and not deleted, can be paid
    (`409 PROPOSAL_NOT_ACCEPTED`, `NO_AMOUNT`, `PROPOSAL_DELETED`).
@@ -930,6 +932,17 @@ the migration `20261219090000_ticket_fees` added their ticket and customer.
 - After a failure, calling `order` again reopens the **same** order as `PENDING` (Razorpay allows several attempts per
   order). One payment record per order.
 - Razorpay Checkout itself offers up to 4 retries in the same window (`retry.max_count: 4`).
+
+### Sending payment records again
+
+**Services → Payments → Sync to SocialSell** (Admin; `POST /api/payments/sync-socialsell`, `{ "dryRun": true }` by default)
+sends the current record of every completed or refunded payment again, as `proposal.payment.updated` or
+`ticket.fee.payment.updated`. It only reads payments: no order is made, the provider is not contacted, and no amount,
+status or date changes. SocialSell keeps one record per payment ID and applies it only when `updatedAt` is newer. A
+payment SocialSell did not know may be announced to the customer.
+
+SocialSell can also catch up by itself, without announcing anything: Admin panel → Support tickets → **Reconcile
+payments** reads `payments/status` for each unpaid accepted proposal and open fee. Either one is enough.
 
 ### Duplicate prevention
 
@@ -999,8 +1012,10 @@ recorded as `SUCCESSFUL`, but its `failureReason` starts with **"Needs review:"*
 | 409 | `PROPOSAL_NOT_ACCEPTED` | The proposal is not accepted (or later) |
 | 409 | `PROPOSAL_DELETED` | The proposal was deleted (withdrawn) in CareBridge |
 | 409 | `NO_AMOUNT` | The proposal has no price |
-| 409 | `FEE_CANCELLED` | The fee was cancelled |
-| 409 | `TICKET_DELETED` | The fee's ticket was deleted |
+| 409 | `FEE_CANCELLED` | The fee was cancelled or declined, or is part of a quotation's price |
+| 409 | `TICKET_DELETED` | The ticket was deleted |
+| 409 | `REQUEST_REJECTED` | The request was rejected: nothing unpaid is charged. It is again if staff reopen it |
+| 409 | `FEE_APPROVAL_REQUIRED`, `QUOTATION_PENDING`, `QUOTATION_REJECTED`, `FEE_DECLINED`, `AWAITING_QUOTATION`, `NO_APPROVED_CHARGE`, `NO_CHARGE`, `TEAM_REVIEW` | Combined order with nothing to pay (section 20). `details.balance` is the balance |
 | 409 | `ALREADY_PAID` | Already paid or refunded; `details.payment` is the payment |
 | 409 | `PAYMENT_NOT_PENDING` | Mock checkout for an order that is not pending |
 | 409 | `PAYMENT_PROVIDER_CHANGED` | The payment was made under other payment settings. Call `order` again |
@@ -1106,11 +1121,10 @@ implemented in the SocialSell repository at the time of writing (uncommitted); s
 | Refund requests from SocialSell or the customer | **NOT AVAILABLE**. Refunds are made by CareBridge admins |
 | Partial refunds from CareBridge | **NOT AVAILABLE** (full remaining amount only). Partial refunds made in Razorpay's dashboard are recorded |
 | `PARTIALLY_REFUNDED` status | **NOT AVAILABLE**. A partly refunded payment stays `SUCCESSFUL` with `refundedAmount` |
-| Custom-amount fees typed per ticket | **NOT AVAILABLE**. Fees come from the admins' list; custom work uses a proposal |
 | Editing a fee's amount after applying it | **NOT AVAILABLE**. Cancel it and apply another |
-| Fees on update requests or on tickets created in CareBridge | **NOT AVAILABLE** |
+| Fees on tickets created in CareBridge | **NOT AVAILABLE** |
 | Paying an indicative estimate | **NOT AVAILABLE** by design |
-| Partial payments, instalments, deposits | **NOT AVAILABLE** |
+| Part of a charge, instalments, deposits | **NOT AVAILABLE**. A charge is paid in full; several charges can be paid one by one or together |
 | Invoices, receipts, tax (GST) calculation | **NOT AVAILABLE** |
 | Payment links, saved cards, subscriptions, recurring payments | **NOT AVAILABLE** |
 | Currency conversion | **NOT AVAILABLE**. The order is in the proposal's or fee's currency; Razorpay must support it for the account |
@@ -1146,5 +1160,92 @@ for completeness; SocialSell never calls them.
   only to the ticket's installation; mock fee payments (failure, retry, method, forged results, duplicates,
   cross-installation refusals, ticket status unchanged); Razorpay checkout options, signatures and webhooks for fees;
   refunds through Razorpay and the mock; payment history for both kinds.
+- `server/tests/service-payments.test.ts`: request types; fixed price and quotation, unpaid and already paid; rejected
+  quotations; fees with approval, declined, and included in a quotation; custom services; update requests; rejection,
+  reopening and deletion; refunds; ownership and roles.
+- `server/tests/combined-razorpay.test.ts`: one Razorpay order for several charges against the same imitation of
+  Razorpay's API: signatures, repeated and early webhooks, wrong amounts, refunds of one part, calls at the same moment.
 - The examples in this document were captured from a running CareBridge with the mock provider; every captured
   delivery's signature was verified.
+
+## 20. Balance, fixed prices, additional fees and combined payment
+
+CareBridge works out what a ticket costs and what is still to pay (`server/src/services/charges.ts`). SocialSell asks
+and shows the answer.
+
+### Charges
+
+| Charge | Approved by | Becomes payable |
+|---|---|---|
+| `fixed_price`: the catalogue price of the chosen service (a ticket fee of kind `FIXED_PRICE`) | Choosing the service | At once. Opened by itself when the request arrives, with CareBridge's own price; a price SocialSell sends is never used |
+| `quotation`: a final quotation (proposal) | The customer accepting it | Once accepted. A sent, rejected, cancelled or deleted one is not charged |
+| `additional_fee`: a fee staff added (kind `ADDITIONAL`) | The customer: `ticket.fee.approved` (docs/WEBHOOK.md) | Once approved |
+
+- They stay separate, each with its own number and payments.
+- **Included in a quotation.** When staff mark a fee as part of a quotation's price, only the quotation is charged while
+  it is offered, accepted or paid. If it is rejected, withdrawn or deleted, the fee is charged by itself again. A paid
+  fee cannot be included. A quotation for the same service and the same amount as a separately charged fixed price is
+  refused (`409 FIXED_PRICE_CHARGED_TWICE`).
+- **The service changes in SocialSell.** An unpaid fixed price is replaced by the new one. A paid one stays, and no
+  other is opened by itself.
+- **Requests from before this** are not charged a fixed price by themselves. Staff can: Ticket → Fees.
+- **Rejected or deleted request.** Its open orders are closed and nothing unpaid is charged. What was paid stays paid.
+
+### Outstanding
+
+Per charge: its amount less what was successfully paid for it. A refund is reported in `refunded` but never becomes due
+again. Amounts in different currencies are never added together: the main one is at the top, others in `otherCurrencies`.
+
+### `POST /api/webhooks/socialsell/payments/balance`
+
+Signed like the other calls. Body: `ticketId` (SocialSell's), or `proposalId`, or `feeId`; optionally `requesterId`.
+
+```json
+{
+  "ticketId": "0c4f…", "ticketNumber": "SS-2026-00053", "externalTicketId": "req-1",
+  "requestType": "SERVICE_REQUEST",
+  "eligible": true, "reason": null,
+  "currency": "INR", "charged": "2300.00", "paid": "0.00", "refunded": "0.00", "outstanding": "2300.00", "payableNow": "2300.00",
+  "combined": true,
+  "charges": [
+    { "kind": "fixed_price", "proposalId": null, "feeId": "7a1b…", "number": "SF-2026-00015", "title": "Website setup", "amount": "1300.00", "currency": "INR",
+      "paid": "0.00", "refunded": "0.00", "outstanding": "1300.00", "state": "due", "payable": true, "reason": null, "includedIn": null },
+    { "kind": "quotation", "proposalId": "9d2e…", "feeId": null, "number": "SP-2026-00024", "title": "Extra pages", "amount": "1000.00", "currency": "INR",
+      "paid": "0.00", "refunded": "0.00", "outstanding": "1000.00", "state": "due", "payable": true, "reason": null, "includedIn": null }
+  ],
+  "otherCurrencies": []
+}
+```
+
+`state`: `due`, `paid`, `partially_refunded`, `refunded`, `review`, `awaiting_approval`, `declined`, `included`, `not_charged`.
+When `eligible` is false, `reason` is `{ code, message }`:
+
+| `code` | Meaning |
+|---|---|
+| `TICKET_DELETED`, `REQUEST_REJECTED` | The request ended |
+| `PAYMENTS_NOT_CONFIGURED` | Something is due, but online payment is not set up |
+| `TEAM_REVIEW` | A payment does not match what is charged now |
+| `FEE_APPROVAL_REQUIRED` | An additional fee waits for the customer's approval |
+| `QUOTATION_PENDING` | A quotation waits for the customer's decision |
+| `ALREADY_PAID` | Everything approved is paid |
+| `QUOTATION_REJECTED`, `FEE_DECLINED` | The customer said no; nothing else is charged |
+| `AWAITING_QUOTATION` | A service without a fixed price: the team quotes first |
+| `NO_APPROVED_CHARGE` | An ordinary update request |
+| `NO_CHARGE` | Technical support without a charge |
+
+### Combined payment
+
+Send `{ "ticketId", "requesterId", "combined": true }` to `order`, then the same with the usual fields to `verify`,
+`status` and `mock-checkout`. The order is for everything payable now: 1,300 fixed price + 1,000 accepted quotation =
+2,300. If the fixed price is already paid, it is for the 1,000 left. An amount in the body is refused.
+
+- The answer is the usual checkout answer with `kind: "combined"`, `combined: true` and `parts` (one per charge). With a
+  single charge left it is that charge's ordinary order, with `combined: false` and one part.
+- Asking again returns the same order while what is due is the same. Otherwise a new one replaces it, and starting a
+  single payment closes an open combined one, and the other way round.
+- The provider must confirm the whole amount before any part is recorded as paid; then all are.
+- Each part is a `Payment` of its own and is reported with the existing events (`ticket.fee.payment.updated`,
+  `proposal.payment.updated`), with the same `orderId` and `paymentId`. No new event is needed.
+- **Refunds.** An Admin refunds one part at a time. A refund made in Razorpay's dashboard names only the whole payment:
+  it goes to the part being refunded from CareBridge, otherwise from the last part back.
+- A SocialSell that does not use `combined` keeps paying one charge after the other, with the same total.

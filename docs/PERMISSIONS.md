@@ -28,6 +28,10 @@ When the server starts it adds the permission to the database. Admin has it at o
 
 `server/tests/permissions.test.ts` fails when an API route has no permission check (or no reason on its reviewed list), when a declared permission is never checked, and when a declaration is faulty.
 
+## The one given per person
+
+`messages.bulk` (groups and bulk messages) is `adminOnly`, so no role can carry it. Admin allows it for one person at a time on their page under **Team**; it is stored in `User.bulkMessaging` and added to that person's permissions by `personPermissions` (`server/src/services/roles.ts`). In the code it is checked like any other permission. Direct messages need none.
+
 ## Changing or removing one
 
 - **Name or description:** edit it; the database follows at the next start.

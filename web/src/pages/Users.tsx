@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { KeyRound, Pencil, Plus, Power, Users as UsersIcon } from 'lucide-react';
-import { ROLE_TYPE_LABEL } from '@sscc/shared';
+import { ADMIN_ROLE_KEY, ROLE_TYPE_LABEL } from '@sscc/shared';
 import { api, useAction, useGet, type Page, type Role, type User } from '../api.ts';
 import { useCan, useMe } from '../session.tsx';
 import { ActiveBadge, Ago, Avatar, Button, Empty, Field, fmtDate, FormDialog, Load, PageHeader, Pager, PasswordInput, RowLink, SearchBox, useConfirm } from '../ui.tsx';
@@ -23,7 +23,7 @@ export function Users() {
             <tbody>{l.map((u) => (
               <RowLink key={u.id} to={`/users/${u.id}`}>
                 <td className="td"><span className="flex items-center gap-3"><Avatar name={u.name} size={32} /><span className="min-w-0"><Link to={`/users/${u.id}`} className="block font-medium">{u.name}</Link><span className="block text-sm break-all text-muted">{u.email}</span></span></span></td>
-                <td className="td whitespace-nowrap">{u.role.name}</td>
+                <td className="td whitespace-nowrap">{u.role.name}{u.bulkMessaging && u.role.key !== ADMIN_ROLE_KEY && <span className="block text-sm text-muted">Bulk messaging</span>}</td>
                 <td className="td"><ActiveBadge active={u.isActive} /></td>
                 <td className="td hidden whitespace-nowrap text-muted sm:table-cell">{u.lastLoginAt ? <Ago d={u.lastLoginAt} /> : 'Never'}</td>
               </RowLink>
@@ -77,6 +77,21 @@ function ResetPassword({ user, onClose }: { user: User; onClose: () => void }) {
   );
 }
 
+/** Admin allows bulk messaging person by person; no role comes with it. */
+function BulkMessaging({ u }: { u: User }) {
+  const always = u.role.key === ADMIN_ROLE_KEY;
+  const save = useAction((allowed: boolean) => api.put(`/users/${u.id}/bulk-messaging`, { allowed }), { done: u.bulkMessaging ? 'Bulk messaging turned off' : 'Bulk messaging allowed' });
+  return (
+    <section className="mb-10 max-w-[70ch]">
+      <h2 className="mb-3">Bulk messaging permission</h2>
+      <label className="flex items-start gap-3 border-y border-line py-3">
+        <input type="checkbox" className="mt-1 size-4 shrink-0" checked={always || u.bulkMessaging} disabled={always || save.isPending} onChange={(e) => save.mutate(e.target.checked)} />
+        <span><span className="font-medium">Allow groups and bulk messages</span><span className="block text-sm text-muted">{always ? 'Admins can always do this.' : `Lets ${u.name} create and manage message groups, and message all Developers, all Sales Executives or everyone at once. Direct messages need no permission.`}</span></span>
+      </label>
+    </section>
+  );
+}
+
 export function UserPage() {
   const { id } = useParams();
   const can = useCan();
@@ -99,6 +114,7 @@ export function UserPage() {
             <Button icon={Pencil} onClick={() => setDialog('edit')}>Edit</Button>
           </>} />
         <p className="mb-8 text-muted">Joined {fmtDate(u.createdAt)} · {u.lastLoginAt ? <>Last signed in <Ago d={u.lastLoginAt} /></> : 'Never signed in'} · {can('tickets.view') ? <Link className="link" to={`/tickets?view=all&assignee=${u.id}`}>{u._count.assignedTickets} assigned tickets</Link> : `${u._count.assignedTickets} assigned tickets`}</p>
+        {can('roles.manage') && <BulkMessaging key={String(u.bulkMessaging)} u={u} />}
         <section>
           <h2 className="mb-3">Activity</h2>
           <Load q={log}>{(d) => d.items.length ? <>

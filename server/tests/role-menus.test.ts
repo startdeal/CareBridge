@@ -28,7 +28,9 @@ describe('menus and API agree for each role', () => {
     const raise = async (assigneeId: string) => (await admin.post('/tickets', { customerId, subject: 'Checkout fails', description: 'Card payments fail', category: 'BUG', assigneeId })).body.id as string;
     mine = await raise(devId); other = await raise(managerId);
     // Pricing on the Developer's ticket: an estimate, and a fee with a payment.
-    expect((await admin.put(`/tickets/${mine}/estimate`, { amount: 4321, currency: 'INR', note: 'Rough' })).status).toBe(200);
+    // (made before proposals became the only quotation).
+    await prisma.ticket.update({ where: { id: mine }, data: { estimateAmount: 4321, estimateCurrency: 'INR', estimateNote: 'Rough', estimateUpdatedAt: new Date(), estimateUpdatedBy: 'Ada Admin' } });
+    await prisma.activity.create({ data: { customerId, ticketId: mine, type: 'TICKET_ESTIMATE', summary: 'Indicative cost estimate set to INR 4321.00', actorType: 'USER', actorName: 'Ada Admin' } });
     const fee = await prisma.ticketFee.create({ data: { number: 'SF-2026-90001', ticketId: mine, name: 'Priority support', amount: 999, currency: 'INR', createdByName: 'Ada Admin' } });
     await prisma.activity.create({ data: { customerId, ticketId: mine, type: 'TICKET_FEE', summary: `${fee.number} applied (INR 999.00)`, actorType: 'SYSTEM', actorName: 'Test' } });
     await prisma.activity.create({ data: { customerId, ticketId: mine, type: 'PAYMENT_RECEIVED', summary: 'Payment of INR 999.00 received', actorType: 'SYSTEM', actorName: 'Test' } });
@@ -119,6 +121,6 @@ describe('menus and API agree for each role', () => {
       expect((await c.put(`/tickets/${mine}/status`, { status: 'AWAITING_APPROVAL' })).status).toBe(200);
       expect((await c.put(`/tickets/${mine}/status`, { status: 'PROPOSAL_SENT' })).status).toBe(200);
     }
-    expect((await manager.put(`/tickets/${mine}/estimate`, { amount: 5000, currency: 'INR' })).status).toBe(200);
+    expect((await manager.put(`/tickets/${mine}/estimate`, { amount: 5000, currency: 'INR' })).status).toBe(410);
   });
 });

@@ -8,7 +8,7 @@ import { config } from '../config.ts';
 import { decrypt, sign } from '../lib/crypto.ts';
 import { prisma, type Prisma } from '../lib/prisma.ts';
 import { alertDeliveryFailure } from '../services/alerts.ts';
-import { envelope } from '../webhooks/outbound.ts';
+import { confirmationProblem, envelope, needsConfirmation } from '../webhooks/outbound.ts';
 
 const BACKOFF_MIN = [1, 5, 30, 120, 360, 720, 1440];
 export const MAX_ATTEMPTS = BACKOFF_MIN.length + 1;
@@ -49,21 +49,24 @@ function reasonOf(raw: string) {
   return text.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 300);
 }
 
-/** Posts and returns the HTTP status, plus the receiver's reason when it did not answer 2xx. */
-function post(url: string, body: string, headers: Record<string, string>, timeoutMs = TIMEOUT_MS) {
-  return new Promise<{ status: number; reason: string }>((ok, fail) => {
+/** Posts and returns the HTTP status, plus the receiver's reason when it did not answer 2xx, or its answer when asked for. */
+function post(url: string, body: string, headers: Record<string, string>, timeoutMs = TIMEOUT_MS, wantAnswer = false) {
+  return new Promise<{ status: number; reason: string; answer: string }>((ok, fail) => {
     const u = new URL(url);
     // An IP address in the URL is connected to without a DNS lookup, so it is checked here.
     if (isBlockedLiteral(u.hostname)) return fail(new Error('Address is not allowed'));
     const req = (u.protocol === 'https:' ? https : http).request(u, { method: 'POST', lookup: safeLookup, timeout: timeoutMs, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'user-agent': 'ControlCenter-Webhooks/1', ...headers } }, (res) => {
-      // Redirects are not followed. The body is only read (up to 4 KB) to record why a delivery was refused.
+      // Redirects are not followed. The body is only read to record why a delivery was refused (up to 4 KB), or for a
+      // confirmation (up to 64 KB: it repeats the saved service).
       const status = res.statusCode ?? 0;
-      if (status >= 200 && status < 300) { res.resume(); return ok({ status, reason: '' }); }
+      const accepted = status >= 200 && status < 300;
+      if (accepted && !wantAnswer) { res.resume(); return ok({ status, reason: '', answer: '' }); }
+      const max = accepted ? 65_536 : 4096;
       let raw = '';
       res.setEncoding('utf8');
-      res.on('data', (c: string) => { if (raw.length < 4096) raw += c; });
-      res.on('end', () => ok({ status, reason: reasonOf(raw) }));
-      res.on('error', () => ok({ status, reason: '' }));
+      res.on('data', (c: string) => { if (raw.length < max) raw += c; });
+      res.on('end', () => ok(accepted ? { status, reason: '', answer: raw } : { status, reason: reasonOf(raw), answer: '' }));
+      res.on('error', () => ok({ status, reason: '', answer: '' }));
     });
     req.on('timeout', () => req.destroy(new Error(`No response within ${timeoutMs / 1000} seconds`)));
     req.on('error', fail);
@@ -83,7 +86,7 @@ async function installationSignature(installationId: string, ts: string, body: s
   return keys.length ? keys.map((k) => sign(decrypt(k.signingSecretEnc), ts, body)).join(', ') : null;
 }
 
-/** Sends one delivery and returns the HTTP status, or throws for a network failure or timeout. */
+/** Sends one delivery and returns the HTTP status (and the answer to a catalogue update), or throws for a network failure or timeout. */
 async function send(d: Prisma.WebhookDeliveryGetPayload<{ include: { event: true; endpoint: true; installation: true } }>, timeoutMs: number) {
   const ts = String(Math.floor(Date.now() / 1000));
   if (d.endpoint) {
@@ -98,13 +101,14 @@ async function send(d: Prisma.WebhookDeliveryGetPayload<{ include: { event: true
   return post(i.outboundUrl, body, {
     'user-agent': 'CareBridge-Webhooks/1', 'x-carebridge-event': d.event.type, 'x-carebridge-event-id': d.event.id, 'x-carebridge-delivery': d.id,
     'x-carebridge-attempt': String(d.attempts), 'x-carebridge-timestamp': ts, 'x-carebridge-signature': signature,
-  }, timeoutMs);
+  }, timeoutMs, needsConfirmation(d.event.type));
 }
 
 /**
  * Delivers what is due. A delivery to an installation waits while an earlier one about the same ticket (or, for a
- * proposal event, the same proposal) is still pending, so SocialSell receives each one's updates in order. A ticket's
- * updates never wait for a proposal's, and the other way round.
+ * proposal event, the same proposal; for a catalogue update, the same service) is still pending, so SocialSell receives each one's updates in order. A ticket's
+ * updates never wait for a proposal's, and the other way round. A catalogue update is delivered only once SocialSell
+ * confirms it saved the service; one it refuses as invalid fails at once, since the same values would be refused again.
  */
 export async function deliverPending(limit = 10, timeoutMs = TIMEOUT_MS) {
   // Claim a batch. The pushed-back time is a lease: if this process dies, another picks the row up.
@@ -122,21 +126,27 @@ export async function deliverPending(limit = 10, timeoutMs = TIMEOUT_MS) {
           JOIN "OutboundEvent" pe ON pe."id" = p."eventId"
           JOIN "OutboundEvent" me ON me."id" = d."eventId"
           WHERE p."installationId" = d."installationId" AND p."status" = 'PENDING' AND pe."seq" < me."seq"
-            AND (CASE WHEN me."proposalId" IS NULL THEN pe."proposalId" IS NULL AND pe."ticketId" = me."ticketId" ELSE pe."proposalId" = me."proposalId" END)))
+            AND (CASE WHEN me."serviceId" IS NOT NULL THEN pe."serviceId" = me."serviceId" WHEN me."proposalId" IS NULL THEN pe."proposalId" IS NULL AND pe."ticketId" = me."ticketId" ELSE pe."proposalId" = me."proposalId" END)))
       ORDER BY d."nextAttemptAt" LIMIT ${limit} FOR UPDATE OF d SKIP LOCKED))
     RETURNING "id", "attempts"`;
   await Promise.all(claimed.map(async ({ id, attempts }) => {
     const d = await prisma.webhookDelivery.findUniqueOrThrow({ where: { id }, include: { event: true, endpoint: true, installation: true } });
     let status: number | null = null;
     let error: string | null = null;
+    let final = false;
     try {
       const r = await send(d, timeoutMs);
       status = r.status;
       if (status < 200 || status >= 300) error = `The server answered ${status}${r.reason ? `: ${r.reason}` : ''}`;
+      if (d.installationId && needsConfirmation(d.event.type)) {
+        const problem = error ? null : confirmationProblem(d.event, r.answer);
+        if (problem) error = problem.error;
+        final = problem?.final ?? (status === 400 || status === 422);
+      }
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
-    const giveUp = !!error && attempts >= MAX_ATTEMPTS;
+    const giveUp = !!error && (final || attempts >= MAX_ATTEMPTS);
     logDelivery(d, attempts, status, error, giveUp);
     // Only the worker holding this attempt may record its outcome.
     const saved = await prisma.webhookDelivery.updateMany({

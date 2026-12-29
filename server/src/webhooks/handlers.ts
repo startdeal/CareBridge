@@ -6,8 +6,12 @@ import { prisma, transaction, type Tx } from '../lib/prisma.ts';
 import { removeStored, storeReceived } from '../lib/uploads.ts';
 import type { Actor } from '../services/context.ts';
 import { createCustomer } from '../services/customers.ts';
+import { lockProposal, lockTicketCharges } from '../services/charges.ts';
+import { approveFee, declineFee, fixedPriceFor } from '../services/fees.ts';
+import { ownFee } from '../services/payments.ts';
 import { setProposalStatus } from '../services/proposals.ts';
 import { addActivity } from '../services/records.ts';
+import { requestTypeOf } from '../services/request-type.ts';
 import * as tickets from '../services/tickets.ts';
 import type { EventData, EventType } from './events.ts';
 
@@ -34,6 +38,16 @@ async function ownCustomer(tx: Tx, installationId: string, r: EventData['ticket.
   });
 }
 
+/**
+ * The requested service as ticket fields, or nothing when SocialSell did not say (an older version, or an edit that
+ * leaves it alone). A catalogue service that no longer exists never loses the request: the ticket is kept without it.
+ */
+async function requestedService(tx: Tx, d: Pick<EventData['ticket.created'], 'serviceId' | 'customService'>) {
+  if (d.serviceId === undefined && d.customService === undefined) return {};
+  const known = d.serviceId ? await tx.service.findUnique({ where: { id: d.serviceId }, select: { id: true } }) : null;
+  return { serviceId: known?.id ?? null, customServiceName: d.customService?.name ?? '', customServiceDescription: d.customService?.description ?? '' };
+}
+
 async function ownTicket(tx: Tx, installationId: string, sourceTicketId: string, requesterId: string) {
   const t = await tx.ticket.findUnique({ where: { installationId_sourceTicketId: { installationId, sourceTicketId } }, select: { id: true, status: true, customer: { select: { name: true, sourceUserId: true } } } });
   if (!t) throw new NotYet();
@@ -48,8 +62,9 @@ async function ownTicket(tx: Tx, installationId: string, sourceTicketId: string,
 async function sourceTicket(tx: Tx, installationId: string, sourceTicketId: string) {
   const found = await tx.ticket.findUnique({ where: { installationId_sourceTicketId: { installationId, sourceTicketId } }, select: { id: true } });
   if (!found) throw new NotYet();
+  await lockTicketCharges(tx, [found.id]); // the change may add, cancel or end a charge
   await tx.$queryRaw`SELECT "id" FROM "Ticket" WHERE "id" = ${found.id} FOR UPDATE`;
-  return tx.ticket.findUniqueOrThrow({ where: { id: found.id }, select: { id: true, deletedAt: true, sourceUpdatedAt: true, customer: { select: { name: true } } } });
+  return tx.ticket.findUniqueOrThrow({ where: { id: found.id }, select: { id: true, deletedAt: true, sourceUpdatedAt: true, module: true, category: true, serviceId: true, customServiceName: true, requestType: true, requestTypeSetBy: true, customer: { select: { name: true } } } });
 }
 
 type ProposalAction = EventData['proposal.viewed'] | EventData['proposal.accepted'] | EventData['proposal.rejected'];
@@ -60,7 +75,7 @@ type ProposalAction = EventData['proposal.viewed'] | EventData['proposal.accepte
  */
 /** The proposal, locked, if it was sent to this installation's customer (and to this person and ticket when given). */
 export async function ownProposal(tx: Tx, installationId: string, d: Pick<ProposalAction, 'proposalId' | 'requesterId' | 'ticketId'>) {
-  await tx.$queryRaw`SELECT "id" FROM "Proposal" WHERE "id" = ${d.proposalId} FOR UPDATE`;
+  await lockProposal(tx, d.proposalId);
   const p = await tx.proposal.findUnique({ where: { id: d.proposalId }, select: { id: true, number: true, title: true, status: true, sentAt: true, deletedAt: true, customerId: true, ticketId: true, estimatedPrice: true, currency: true, customer: { select: { name: true, installationId: true, sourceUserId: true } }, ticket: { select: { installationId: true, sourceTicketId: true } } } });
   if (!p || !p.sentAt || p.customer.installationId !== installationId) throw new AppError(404, 'PROPOSAL_NOT_FOUND', 'No proposal with this ID was sent to this installation.');
   if (d.requesterId !== undefined && p.customer.sourceUserId !== d.requesterId) throw new AppError(403, 'NOT_OWNER', 'This proposal belongs to a different person.');
@@ -87,6 +102,16 @@ async function decide(tx: Tx, installationId: string, d: EventData['proposal.acc
   return p.ticketId;
 }
 
+/** The customer's answer to an additional fee. A repeat changes nothing; an answer to another amount than the fee's is refused. */
+async function decideFee(tx: Tx, installationId: string, d: EventData['ticket.fee.approved'], approved: boolean) {
+  const f = await ownFee(tx, installationId, d);
+  if ((d.amount !== undefined && !f.amount.equals(d.amount)) || (d.currency !== undefined && d.currency.toUpperCase() !== f.currency)) throw conflict(`Fee ${f.number} is not the amount the customer was shown.`, 'FEE_CHANGED');
+  const actor = asCustomer(d.decidedBy?.name || f.ticket.customer.name);
+  if (approved) await approveFee(tx, actor, f.id);
+  else await declineFee(tx, actor, f.id, d.note);
+  return f.ticketId;
+}
+
 const handlers: { [T in EventType]: (tx: Tx, job: Job, d: EventData[T]) => Promise<string | null> } = {
   'connection.test': async () => null,
 
@@ -99,6 +124,8 @@ const handlers: { [T in EventType]: (tx: Tx, job: Job, d: EventData[T]) => Promi
   },
   'proposal.accepted': (tx, { installationId }, d) => decide(tx, installationId, d, 'ACCEPTED'),
   'proposal.rejected': (tx, { installationId }, d) => decide(tx, installationId, d, 'REJECTED'),
+  'ticket.fee.approved': (tx, { installationId }, d) => decideFee(tx, installationId, d, true),
+  'ticket.fee.declined': (tx, { installationId }, d) => decideFee(tx, installationId, d, false),
 
   async 'ticket.created'(tx, { installationId, ticketNumber }, d) {
     const customer = await ownCustomer(tx, installationId, d.requester);
@@ -107,8 +134,11 @@ const handlers: { [T in EventType]: (tx: Tx, job: Job, d: EventData[T]) => Promi
       if (existing.customerId !== customer.id) throw new AppError(409, 'DUPLICATE_TICKET_ID', 'This ticket ID is already used by a different person.');
       return existing.id;
     }
-    const { ticketId, requester: _requester, ...rest } = d;
-    const t = await tickets.createTicket(tx, asCustomer(customer.name), { ...rest, customerId: customer.id, source: 'SOCIALSELL', installationId, sourceTicketId: ticketId, number: ticketNumber });
+    const { ticketId, requester: _requester, serviceId: _serviceId, customService: _customService, ...rest } = d;
+    // A service CareBridge no longer has still makes it a service request.
+    const requestType = d.requestType ?? requestTypeOf({ ...rest, hasService: !!(d.serviceId || d.customService) });
+    const t = await tickets.createTicket(tx, asCustomer(customer.name), { ...rest, requestType, ...(await requestedService(tx, d)), customerId: customer.id, source: 'SOCIALSELL', installationId, sourceTicketId: ticketId, number: ticketNumber });
+    await fixedPriceFor(tx, t.id);
     return t.id;
   },
 
@@ -117,8 +147,13 @@ const handlers: { [T in EventType]: (tx: Tx, job: Job, d: EventData[T]) => Promi
     const t = await sourceTicket(tx, installationId, d.ticketId);
     const at = new Date(d.updatedAt);
     if (t.deletedAt || (t.sourceUpdatedAt && t.sourceUpdatedAt >= at)) return t.id;
-    const actor = asCustomer(t.customer.name);
-    await tickets.updateTicket(tx, actor, t.id, { subject: d.subject, description: d.description, category: d.category, module: d.module });
+    const actor = asCustomer(t.customer.name), service = await requestedService(tx, d);
+    // What it is follows the edit, unless staff corrected it here, or nothing it depends on was changed.
+    const hasService = 'serviceId' in service ? !!(d.serviceId || d.customService) : !!(t.serviceId || t.customServiceName);
+    const same = d.module === t.module && d.category === t.category && (!('serviceId' in service) || (service.serviceId === t.serviceId && service.customServiceName === t.customServiceName));
+    const requestType = t.requestTypeSetBy || (!d.requestType && same) ? t.requestType : d.requestType ?? requestTypeOf({ ...d, hasService });
+    await tickets.updateTicket(tx, actor, t.id, { subject: d.subject, description: d.description, category: d.category, module: d.module, ...service, requestType });
+    if ('serviceId' in service && service.serviceId !== t.serviceId) await fixedPriceFor(tx, t.id, { changed: true });
     await tickets.changePriority(tx, actor, t.id, d.priority);
     await tx.ticket.update({ where: { id: t.id }, data: { sourceUpdatedAt: at } });
     return t.id;
@@ -140,8 +175,15 @@ const handlers: { [T in EventType]: (tx: Tx, job: Job, d: EventData[T]) => Promi
   /**
    * The requester's reply, added once per reply ID. A reply on a closed or rejected ticket reopens it, so the message
    * is never lost and reaches the team's open queue. Customer messages are never sent back to SocialSell.
+   * One from SocialSell's support team (`authorRole`) is not the requester's: it is kept as a support reply.
    */
   async 'ticket.reply.created'(tx, { installationId }, d) {
+    if (d.reply.authorRole === 'support') {
+      const { id } = await sourceTicket(tx, installationId, d.ticketId);
+      const had = await tx.ticketReply.findUnique({ where: { ticketId_externalRef: { ticketId: id, externalRef: d.reply.id } }, select: { id: true } });
+      if (!had) await tickets.addSocialSellReply(tx, id, { body: d.reply.message, externalRef: d.reply.id, author: d.reply.author, writtenAt: new Date(d.reply.createdAt) });
+      return id;
+    }
     const t = await ownTicket(tx, installationId, d.ticketId, d.reply.author.id);
     const seen = await tx.ticketReply.findUnique({ where: { ticketId_externalRef: { ticketId: t.id, externalRef: d.reply.id } }, select: { id: true } });
     if (seen) return t.id;

@@ -1,7 +1,8 @@
 // Payments (docs/PAYMENTS.md), whatever the provider, for two things a customer can pay:
-// - an accepted proposal (custom work: staff assess the ticket, give an indicative estimate, then a formal proposal
-//   the customer accepts); the amount is the proposal's own price;
-// - a fixed fee staff applied to a ticket from the admins' fee list (fixed-price support); the amount is the fee's.
+// - an accepted proposal (a final quotation); the amount is the proposal's own price;
+// - a ticket fee: the fixed price of the service they chose, or an additional fee staff added; the amount is the fee's.
+// Several of them on one ticket can also be paid with one order (payment-groups.ts). What may be paid at all is
+// decided in charges.ts.
 // The provider (mock or Razorpay, test or live) comes from the settings through payment-providers/; nothing here
 // names one, and both kinds of payment go through the same workflow.
 //
@@ -21,8 +22,11 @@ import { conflict, AppError } from '../lib/errors.ts';
 import { exponent } from '../lib/money.ts';
 import { prisma, Prisma, type Tx } from '../lib/prisma.ts';
 import { ownProposal } from '../webhooks/handlers.ts';
-import { queuePaymentForInstallation } from '../webhooks/outbound.ts';
+import { failedWhere, queuePaymentForInstallation, realId, REPLACED, waitsForRetry } from '../webhooks/outbound.ts';
+import { balanceOf, closeOrders, coveredBy, describe, describeInclude, ended, includedInSelect, lockCharges, notCoveredWhere, PAYABLE, presentBalance, settledWhere as settled, type Described } from './charges.ts';
 import type { Actor } from './context.ts';
+import { approveFee } from './fees.ts';
+import { claimedRefund, findGroup, recordGroup, recordGroupRefunded } from './payment-groups.ts';
 import { activeProvider, paymentSetup, providerFor, type PaymentProvider, type ProviderPayment, type WebhookEvent, type WebhookNews } from './payment-providers/index.ts';
 import { mockCheckoutSuccess, mockWebhook } from './payment-providers/mock.ts';
 import { alertAdmins } from './alerts.ts';
@@ -32,29 +36,27 @@ import { usersWith } from './roles.ts';
 const LABEL: Record<string, string> = { MOCK: 'Mock payments', RAZORPAY: 'Razorpay' };
 const label = (provider: string) => LABEL[provider] ?? provider;
 const system = (provider: string): Actor => ({ type: 'SYSTEM', id: null, name: label(provider) });
-/** Statuses of a proposal that can be paid: accepted, and later. */
-const PAYABLE = new Set(['ACCEPTED', 'IN_PROGRESS', 'DELIVERED']);
 
 /**
  * Paid and unpaid, from the payment records alone (dashboard and lists). Paid: a SUCCESSFUL (verified) payment.
  * Unpaid: can be paid now and has no successful or refunded payment, whether its payment is pending, failed or not
  * started. A refunded one is neither. Proposal status and payment status stay separate: a sent proposal is not
- * payable until accepted, and nothing here is counted from a status alone.
+ * payable until accepted, and nothing here is counted from a status alone. What is no longer charged (a rejected or
+ * deleted ticket, a fee inside a quotation's price) is not unpaid.
  */
 export const PAYMENT_FILTERS = ['paid', 'unpaid'] as const;
 export type PaymentFilter = (typeof PAYMENT_FILTERS)[number];
-const settled = { status: { in: ['SUCCESSFUL', 'REFUNDED'] as const satisfies Prisma.EnumPaymentStatusFilter['in'] } };
 export const proposalPaymentWhere = (f: PaymentFilter): Prisma.ProposalWhereInput => f === 'paid'
   ? { payments: { some: { status: 'SUCCESSFUL' } } }
-  : { status: { in: ['ACCEPTED', 'IN_PROGRESS', 'DELIVERED'] }, estimatedPrice: { gt: 0 }, payments: { none: settled } };
+  : { status: { in: ['ACCEPTED', 'IN_PROGRESS', 'DELIVERED'] }, estimatedPrice: { gt: 0 }, payments: { none: settled }, OR: [{ ticketId: null }, { ticket: { is: { deletedAt: null, rejectedAt: null } } }] };
 export const feePaymentWhere = (f: PaymentFilter): Prisma.TicketFeeWhereInput => f === 'paid'
   ? { payments: { some: { status: 'SUCCESSFUL' } } }
-  : { status: 'OPEN', ticket: { deletedAt: null }, payments: { none: settled } };
+  : { AND: [{ status: 'OPEN', ticket: { deletedAt: null, rejectedAt: null }, payments: { none: settled } }, notCoveredWhere] };
 
 // Provider amounts are in the currency's smallest unit.
 export const toMinor = (amount: Prisma.Decimal, currency: string) => amount.mul(10 ** exponent(currency)).toDecimalPlaces(0).toNumber();
-const fromMinor = (minor: number, currency: string) => new Prisma.Decimal(minor).div(10 ** exponent(currency));
-const money = (amount: Prisma.Decimal, currency: string) => `${currency} ${amount.toFixed(exponent(currency))}`;
+export const fromMinor = (minor: number, currency: string) => new Prisma.Decimal(minor).div(10 ** exponent(currency));
+export const money = (amount: Prisma.Decimal, currency: string) => `${currency} ${amount.toFixed(exponent(currency))}`;
 
 export const paymentsEnabled = () => paymentSetup().ready;
 
@@ -62,7 +64,7 @@ export const paymentsEnabled = () => paymentSetup().ready;
 export interface PaymentRef { proposalId?: string; feeId?: string; requesterId?: string; ticketId?: string }
 
 /** What a payment is for, as the workflow needs it. */
-interface Subject {
+export interface Subject {
   kind: 'proposal' | 'fee';
   id: string;
   /** SP-2026-00001 or SF-2026-00001. */
@@ -71,6 +73,8 @@ interface Subject {
   customerId: string;
   customerName: string;
   ticketId: string | null;
+  amount: Prisma.Decimal | null;
+  currency: string;
 }
 const subjectWhere = (s: Pick<Subject, 'kind' | 'id'>) => (s.kind === 'proposal' ? { proposalId: s.id } : { ticketFeeId: s.id });
 
@@ -78,11 +82,11 @@ const subjectWhere = (s: Pick<Subject, 'kind' | 'id'>) => (s.kind === 'proposal'
  * A fee applied to a ticket this installation sent, locked for the call. The ticket's own person and SocialSell
  * ticket must match when SocialSell names them. Nothing else can be reached.
  */
-async function ownFee(tx: Tx, installationId: string, d: PaymentRef) {
-  await tx.$queryRaw`SELECT "id" FROM "TicketFee" WHERE "id" = ${d.feeId} FOR UPDATE`;
+export async function ownFee(tx: Tx, installationId: string, d: PaymentRef) {
+  await lockCharges(tx, { feeIds: [d.feeId!] });
   const f = await tx.ticketFee.findUnique({
     where: { id: d.feeId },
-    include: { ticket: { select: { id: true, number: true, installationId: true, sourceTicketId: true, deletedAt: true, customerId: true, customer: { select: { name: true, sourceUserId: true, installationId: true } } } } },
+    include: { includedIn: includedInSelect, ticket: { select: { id: true, number: true, installationId: true, sourceTicketId: true, deletedAt: true, rejectedAt: true, customerId: true, customer: { select: { name: true, sourceUserId: true, installationId: true } } } } },
   });
   if (!f || !f.ticket.sourceTicketId || f.ticket.installationId !== installationId || f.ticket.customer.installationId !== installationId) {
     throw new AppError(404, 'FEE_NOT_FOUND', 'No fee with this ID was sent to this installation.');
@@ -93,46 +97,41 @@ async function ownFee(tx: Tx, installationId: string, d: PaymentRef) {
 }
 
 /** The proposal or fee SocialSell named, checked to be its own. `forPayment` also checks it can be paid now. */
-async function ownSubject(tx: Tx, installationId: string, d: PaymentRef, forPayment = false): Promise<Subject & { amount: Prisma.Decimal | null; currency: string }> {
+async function ownSubject(tx: Tx, installationId: string, d: PaymentRef, forPayment = false): Promise<Subject> {
   if (d.feeId) {
     const f = await ownFee(tx, installationId, d);
     if (forPayment) {
       if (f.status === 'CANCELLED') throw conflict(`Fee ${f.number} was cancelled by the team and can no longer be paid.`, 'FEE_CANCELLED');
+      const cover = coveredBy(f);
+      if (cover) throw conflict(`Fee ${f.number} is part of quotation ${cover.number}, so it is not paid separately.`, 'FEE_CANCELLED');
       if (f.ticket.deletedAt) throw conflict(`Ticket ${f.ticket.number} was deleted, so its fee can no longer be paid.`, 'TICKET_DELETED');
+      if (f.ticket.rejectedAt) throw conflict(`Ticket ${f.ticket.number} was rejected, so its fee is not charged.`, 'REQUEST_REJECTED');
     }
     return { kind: 'fee', id: f.id, number: f.number, title: `${f.name} (ticket ${f.ticket.number})`, customerId: f.ticket.customerId, customerName: f.ticket.customer.name, ticketId: f.ticketId, amount: f.amount, currency: f.currency };
   }
   const own = await ownProposal(tx, installationId, d as PaymentRef & { proposalId: string });
-  const p = await tx.proposal.findUniqueOrThrow({ where: { id: own.id } });
+  await lockCharges(tx, { proposalIds: [own.id] });
+  const p = await tx.proposal.findUniqueOrThrow({ where: { id: own.id }, include: { ticket: { select: { deletedAt: true, rejectedAt: true } } } });
   if (forPayment) {
     if (p.deletedAt) throw conflict(`Proposal ${p.number} was withdrawn by the team and can no longer be paid.`, 'PROPOSAL_DELETED');
     if (!PAYABLE.has(p.status)) throw conflict(`Proposal ${p.number} can only be paid once it is accepted.`, 'PROPOSAL_NOT_ACCEPTED');
     if (p.estimatedPrice == null || p.estimatedPrice.lte(0)) throw conflict(`Proposal ${p.number} has no amount to pay.`, 'NO_AMOUNT');
+    const over = ended(p.ticket);
+    if (over) throw conflict(`Proposal ${p.number} can no longer be paid. ${over.message}`, over.code);
   }
   return { kind: 'proposal', id: p.id, number: p.number, title: p.title, customerId: p.customerId, customerName: own.customer.name, ticketId: p.ticketId, amount: p.estimatedPrice, currency: p.currency };
 }
 
-type PaymentRow = { id: string; provider: string; mode: string; orderId: string; providerPaymentId: string | null; amount: Prisma.Decimal; currency: string; status: string; method: string | null; bank: string | null; failureReason: string; paidAt: Date | null; updatedAt: Date };
-type Described = Pick<Subject, 'kind' | 'number' | 'title'>;
-
-/** The proposal or fee of a payment row, for messages. */
-const describe = (pay: { proposal: { number: string; title: string } | null; ticketFee: { number: string; name: string; ticket: { number: string } } | null }): Described =>
-  pay.proposal ? { kind: 'proposal', number: pay.proposal.number, title: pay.proposal.title } : { kind: 'fee', number: pay.ticketFee!.number, title: `${pay.ticketFee!.name} (ticket ${pay.ticketFee!.ticket.number})` };
-const describeInclude = { proposal: { select: { number: true, title: true } }, ticketFee: { select: { number: true, name: true, ticket: { select: { number: true } } } } } as const;
-
-/**
- * Locks a payment for a change, its proposal or fee first: the same order as making or closing orders (which lock the
- * proposal or fee, then its payments), so they never wait on each other in a circle.
- */
-async function lockPayment(tx: Tx, paymentId: string) {
-  const ref = await tx.payment.findUnique({ where: { id: paymentId }, select: { proposalId: true, ticketFeeId: true } });
-  if (ref?.proposalId) await tx.$queryRaw`SELECT "id" FROM "Proposal" WHERE "id" = ${ref.proposalId} FOR UPDATE`;
-  else if (ref?.ticketFeeId) await tx.$queryRaw`SELECT "id" FROM "TicketFee" WHERE "id" = ${ref.ticketFeeId} FOR UPDATE`;
-  await tx.$queryRaw`SELECT "id" FROM "Payment" WHERE "id" = ${paymentId} FOR UPDATE`;
+export type PaymentRow = { id: string; provider: string; mode: string; orderId: string; providerPaymentId: string | null; amount: Prisma.Decimal; currency: string; status: string; method: string | null; bank: string | null; failureReason: string; paidAt: Date | null; updatedAt: Date };
+/** Locks payments for a change, what they are for first. */
+export async function lockPayments(tx: Tx, where: Prisma.PaymentWhereInput) {
+  const refs = await tx.payment.findMany({ where, select: { id: true, proposalId: true, ticketFeeId: true } });
+  await lockCharges(tx, { proposalIds: refs.flatMap((r) => r.proposalId ?? []), feeIds: refs.flatMap((r) => r.ticketFeeId ?? []) });
+  await tx.$queryRaw`SELECT "id" FROM "Payment" WHERE "id" = ANY(${refs.map((r) => r.id)}) ORDER BY "id" FOR UPDATE`;
 }
 
-/** What SocialSell needs to open the provider's checkout, and nothing else. */
-function checkout(pay: PaymentRow, s: Described) {
+/** What a browser needs to open a provider's checkout. Public values only. */
+export function checkoutSetup(pay: { provider: string; mode: string }) {
   const provider = pay.provider.toLowerCase();
   let keyId: string | null = null, checkoutOptions: Record<string, unknown> | null = null;
   try {
@@ -140,15 +139,20 @@ function checkout(pay: PaymentRow, s: Described) {
     keyId = p.publicKey;
     checkoutOptions = p.checkoutOptions(config.payments.methods);
   } catch { /* settings changed: no checkout for this one */ }
+  return { provider, mode: pay.mode, keyId, checkoutOptions };
+}
+
+/** What SocialSell needs to open the provider's checkout, and nothing else. */
+export function checkout(pay: PaymentRow, s: Described) {
   return {
-    paymentId: pay.id, status: pay.status, provider, mode: pay.mode, keyId, checkoutOptions,
-    orderId: pay.orderId, providerPaymentId: pay.providerPaymentId, amount: pay.amount.toFixed(2), amountMinor: toMinor(pay.amount, pay.currency), currency: pay.currency,
+    paymentId: pay.id, status: pay.status, ...checkoutSetup(pay),
+    orderId: realId(pay.orderId), providerPaymentId: realId(pay.providerPaymentId), amount: pay.amount.toFixed(2), amountMinor: toMinor(pay.amount, pay.currency), currency: pay.currency,
     kind: s.kind, reference: s.number, ...(s.kind === 'proposal' ? { proposalNumber: s.number } : { feeNumber: s.number }),
     description: `${s.number}: ${s.title}`.slice(0, 255), method: pay.method, bank: pay.bank,
     failureReason: pay.failureReason || null, paidAt: pay.paidAt, updatedAt: pay.updatedAt,
   };
 }
-const sameSetup = (pay: { provider: string; mode: string }, pr: PaymentProvider) => pay.provider === pr.name.toUpperCase() && pay.mode === pr.mode;
+export const sameSetup = (pay: { provider: string; mode: string }, pr: PaymentProvider) => pay.provider === pr.name.toUpperCase() && pay.mode === pr.mode;
 
 /**
  * SocialSell's customer wants to pay an accepted proposal or a ticket fee: the order to pay, made once. The proposal
@@ -157,20 +161,25 @@ const sameSetup = (pay: { provider: string; mode: string }, pr: PaymentProvider)
  */
 export async function orderForInstallation(installationId: string, d: PaymentRef) {
   const provider = activeProvider();
-  return prisma.$transaction(async (tx) => {
-    const s = await ownSubject(tx, installationId, d, true);
+  return prisma.$transaction(async (tx) => orderFor(tx, provider, installationId, await ownSubject(tx, installationId, d, true)), { timeout: 30_000, maxWait: 10_000 });
+}
+
+/** The order for one proposal or fee, already checked and locked. */
+export async function orderFor(tx: Tx, provider: PaymentProvider, installationId: string, s: Subject) {
     const payments = await tx.payment.findMany({ where: subjectWhere(s), orderBy: { createdAt: 'desc' } });
     const what = s.kind === 'proposal' ? `Proposal ${s.number}` : `Fee ${s.number}`;
     const paid = payments.find((x) => x.status === 'SUCCESSFUL' || x.status === 'REFUNDED');
     if (paid) throw new AppError(409, 'ALREADY_PAID', `${what} is already paid.`, { payment: checkout(paid, s) });
+    // An additional fee is collected only with the customer's approval. Pressing Pay on this one fee, whose name and
+    // amount they see, is that approval where they were not asked before; it is recorded before anything is ordered.
+    if (s.kind === 'fee') await approveFee(tx, { type: 'CUSTOMER', id: null, name: s.customerName }, s.id, 'by choosing to pay it');
     const amount = s.amount!, currency = s.currency;
     // The same order again for a retry (providers allow several attempts on one order) unless the amount or the
     // payment settings changed.
-    const reuse = payments.find((x) => (x.status === 'PENDING' || x.status === 'FAILED') && x.amount.equals(amount) && x.currency === currency && sameSetup(x, provider));
+    const reuse = payments.find((x) => !x.groupId && (x.status === 'PENDING' || x.status === 'FAILED') && x.amount.equals(amount) && x.currency === currency && sameSetup(x, provider));
     for (const stale of payments.filter((x) => x.status === 'PENDING' && x.id !== reuse?.id)) {
-      const why = sameSetup(stale, provider) ? `Replaced: the ${s.kind === 'proposal' ? 'proposal' : 'fee'} amount changed` : 'Replaced: the payment settings changed';
-      await tx.payment.update({ where: { id: stale.id }, data: { status: 'FAILED', failedAt: new Date(), failureReason: why } });
-      await queuePaymentForInstallation(tx, stale.id);
+      const why = !sameSetup(stale, provider) ? 'Replaced: the payment settings changed' : stale.groupId ? 'Replaced: paid separately instead' : `Replaced: the ${s.kind === 'proposal' ? 'proposal' : 'fee'} amount changed`;
+      await closeOrders(tx, { id: stale.id }, why);
     }
     if (reuse) {
       if (reuse.status === 'PENDING') return checkout(reuse, s);
@@ -188,22 +197,22 @@ export async function orderForInstallation(installationId: string, d: PaymentRef
     await addActivity(tx, { type: 'CUSTOMER', id: null, name: s.customerName }, { customerId: s.customerId, ticketId: s.ticketId, proposalId: s.kind === 'proposal' ? s.id : null, type: 'PAYMENT_STARTED', summary: `Payment of ${money(amount, currency)} started for ${s.number} (${provider.label}${provider.mode === 'test' ? ', test mode' : ''}, order ${order.id})` });
     await queuePaymentForInstallation(tx, pay.id);
     return checkout(pay, s);
-  }, { timeout: 30_000, maxWait: 10_000 });
 }
 
-type Outcome =
+export type Outcome =
   | { kind: 'captured'; providerPaymentId: string; amountMinor: number; currency: string; method?: string | null; bank?: string | null }
   | { kind: 'failed'; providerPaymentId: string | null; reason: string }
   | { kind: 'refunds'; refundedMinor: number };
 
 /** Applies what the provider said about a payment. Safe to call again with the same news: a repeat changes nothing. */
-async function record(tx: Tx, paymentId: string, o: Outcome) {
-  await lockPayment(tx, paymentId);
+export async function record(tx: Tx, paymentId: string, o: Outcome) {
+  await lockPayments(tx, { id: paymentId });
   const pay = await tx.payment.findUniqueOrThrow({
     where: { id: paymentId },
     include: {
       proposal: { select: { number: true, title: true, createdById: true, status: true, deletedAt: true, estimatedPrice: true, currency: true } },
-      ticketFee: { select: { number: true, name: true, createdById: true, status: true, amount: true, currency: true, ticket: { select: { number: true, deletedAt: true } } } },
+      ticketFee: { select: { number: true, name: true, createdById: true, status: true, amount: true, currency: true, includedIn: includedInSelect, ticket: { select: { number: true, deletedAt: true, rejectedAt: true } } } },
+      ticket: { select: { deletedAt: true, rejectedAt: true } },
     },
   });
   const s = describe(pay);
@@ -223,14 +232,14 @@ async function record(tx: Tx, paymentId: string, o: Outcome) {
       return 'amount_mismatch';
     }
     const other = await tx.payment.findUnique({ where: { providerPaymentId: o.providerPaymentId }, select: { id: true } });
-    if (other && other.id !== pay.id) return 'payment_on_another_order';
+    if ((other && other.id !== pay.id) || (!pay.groupId && (await tx.paymentGroup.count({ where: { providerPaymentId: o.providerPaymentId } })))) return 'payment_on_another_order';
     // The money was taken, so it is always recorded. A late capture on an order that was replaced, or for a proposal or
     // fee that was cancelled, withdrawn, repriced or paid by another order meanwhile, is marked for an Admin to refund.
     const review = await lateCaptureIssue(tx, pay);
     await tx.payment.update({ where: { id: pay.id }, data: { status: 'SUCCESSFUL', providerPaymentId: o.providerPaymentId, paidAt: at, failureReason: review ? `Needs review: ${review}` : '', ...(o.method ? { method: o.method, bank: o.bank ?? null } : {}) } });
-    await addActivity(tx, SYSTEM, { ...ids, type: 'PAYMENT_RECEIVED', summary: `Payment of ${money(pay.amount, pay.currency)} received for ${s.number} (${name}${pay.mode === 'test' ? ', test mode' : ''}, ${o.providerPaymentId})${review ? `. Needs review: ${review}` : ''}` });
-    if (review) console.warn(`[payments] ${s.number}: payment ${o.providerPaymentId} needs review: ${review}`);
-    await audit(tx, SYSTEM, 'payment.received', entityType, entity, { provider: pay.provider, mode: pay.mode, orderId: pay.orderId, paymentId: o.providerPaymentId, amount: pay.amount.toFixed(2), currency: pay.currency });
+    await addActivity(tx, SYSTEM, { ...ids, type: 'PAYMENT_RECEIVED', summary: `Payment of ${money(pay.amount, pay.currency)} received for ${s.number} (${name}${pay.mode === 'test' ? ', test mode' : ''}, ${realId(o.providerPaymentId)}${pay.groupId ? ', part of one payment' : ''})${review ? `. Needs review: ${review}` : ''}` });
+    if (review) console.warn(`[payments] ${s.number}: payment ${realId(o.providerPaymentId)} needs review: ${review}`);
+    await audit(tx, SYSTEM, 'payment.received', entityType, entity, { provider: pay.provider, mode: pay.mode, orderId: pay.orderId, paymentId: realId(o.providerPaymentId), amount: pay.amount.toFixed(2), currency: pay.currency });
     const managers = (await usersWith(tx, 'services.manage', 'customers.view_all')).map((u) => u.id);
     const ticket = pay.ticketId ? await tx.ticket.findUnique({ where: { id: pay.ticketId }, select: { assigneeId: true } }) : null;
     // Whoever made the proposal or fee, and the person on the ticket, are told only if payments are theirs to see.
@@ -257,13 +266,15 @@ async function record(tx: Tx, paymentId: string, o: Outcome) {
 type LatePay = {
   id: string; amount: Prisma.Decimal; currency: string; proposalId: string | null; ticketFeeId: string | null;
   proposal: { status: string; deletedAt: Date | null; estimatedPrice: Prisma.Decimal | null; currency: string } | null;
-  ticketFee: { status: string; amount: Prisma.Decimal; currency: string; ticket: { deletedAt: Date | null } } | null;
+  ticketFee: { status: string; amount: Prisma.Decimal; currency: string; includedIn: Parameters<typeof coveredBy>[0]['includedIn'] } | null;
+  ticket: { deletedAt: Date | null; rejectedAt: Date | null } | null;
 };
 /** Why a captured payment should not simply count as this proposal's or fee's payment, or '' when it is fine. */
 async function lateCaptureIssue(tx: Tx, pay: LatePay) {
   const other = await tx.payment.findFirst({ where: { id: { not: pay.id }, status: { in: ['SUCCESSFUL', 'REFUNDED'] }, ...(pay.proposalId ? { proposalId: pay.proposalId } : { ticketFeeId: pay.ticketFeeId }) }, select: { orderId: true } });
-  if (other) return `it was already paid by order ${other.orderId}; refund one of the two payments.`;
+  if (other) return `it was already paid by order ${realId(other.orderId)}; refund one of the two payments.`;
   const now = (amount: Prisma.Decimal | null, currency: string) => (amount == null || !amount.equals(pay.amount) || currency !== pay.currency ? `the amount is now ${amount == null ? 'not set' : money(amount, currency)}, not ${money(pay.amount, pay.currency)}; refund or settle the difference.` : '');
+  if (pay.ticket?.rejectedAt && !pay.ticket.deletedAt) return 'the request was rejected before the payment completed; refund it or agree the next step with the customer.';
   if (pay.proposal) {
     const p = pay.proposal;
     if (p.deletedAt) return 'the proposal was withdrawn before the payment completed; refund it or agree the next step with the customer.';
@@ -272,16 +283,18 @@ async function lateCaptureIssue(tx: Tx, pay: LatePay) {
   }
   const f = pay.ticketFee!;
   if (f.status === 'CANCELLED') return 'the fee was cancelled before the payment completed; refund it or agree the next step with the customer.';
-  if (f.ticket.deletedAt) return 'the ticket was deleted before the payment completed; refund it or agree the next step with the customer.';
+  const cover = coveredBy(f);
+  if (cover) return `the fee is part of quotation ${cover.number} now; refund it, or that quotation charges it a second time.`;
+  if (pay.ticket?.deletedAt) return 'the ticket was deleted before the payment completed; refund it or agree the next step with the customer.';
   return now(f.amount, f.currency);
 }
 
-const outcomeOf = (pp: ProviderPayment): Outcome | null =>
+export const outcomeOf = (pp: ProviderPayment): Outcome | null =>
   pp.status === 'failed' ? { kind: 'failed', providerPaymentId: pp.id, reason: pp.error || 'The payment failed.' }
   : pp.status === 'captured' || pp.status === 'refunded' || pp.refundedMinor > 0 ? { kind: 'captured', providerPaymentId: pp.id, amountMinor: pp.amountMinor, currency: pp.currency, method: pp.method, bank: pp.bank }
   : null;
 /** What has been refunded of it, if anything. */
-const refundOf = (pp: ProviderPayment): Extract<Outcome, { kind: 'refunds' }> | null =>
+export const refundOf = (pp: ProviderPayment): Extract<Outcome, { kind: 'refunds' }> | null =>
   pp.status === 'refunded' || pp.refundedMinor > 0 ? { kind: 'refunds', refundedMinor: pp.refundedMinor || pp.amountMinor } : null;
 
 /**
@@ -330,7 +343,61 @@ export async function statusForInstallation(installationId: string, d: PaymentRe
     const s = await ownSubject(tx, installationId, d);
     return { s, latest: await tx.payment.findFirst({ where: subjectWhere(s), orderBy: { createdAt: 'desc' } }) };
   });
-  return { payment: latest ? checkout(latest, s) : null };
+  return { payment: latest ? checkout(latest, s) : null, balance: presentBalance(await prisma.$transaction((tx) => balanceOf(tx, s.ticketId ? { ticketId: s.ticketId } : { proposalId: s.id }))) };
+}
+
+/** Which ticket (or proposal without one) SocialSell asks about, checked to be its own. */
+export async function balanceSubject(tx: Tx, installationId: string, d: PaymentRef) {
+  if (d.proposalId || d.feeId) { const s = await ownSubject(tx, installationId, d); return s.ticketId ? { ticketId: s.ticketId } : { proposalId: s.id }; }
+  return { ticketId: (await ownTicket(tx, installationId, d)).id };
+}
+/** SocialSell's own ticket or request, for the person who raised it when named. */
+export async function ownTicket(tx: Tx, installationId: string, d: PaymentRef) {
+  const t = await tx.ticket.findUnique({ where: { installationId_sourceTicketId: { installationId, sourceTicketId: d.ticketId! } }, select: { id: true, number: true, customerId: true, customer: { select: { name: true, sourceUserId: true } } } });
+  if (!t) throw new AppError(404, 'TICKET_NOT_FOUND', 'No ticket with this ID has arrived from this installation.');
+  if (d.requesterId !== undefined && t.customer.sourceUserId !== d.requesterId) throw new AppError(403, 'NOT_OWNER', 'This ticket belongs to a different person.');
+  return t;
+}
+/** What is charged, paid and still to pay, and whether it can be paid now. The answer SocialSell shows; it never works it out itself. */
+export async function balanceForInstallation(installationId: string, d: PaymentRef) {
+  return prisma.$transaction(async (tx) => {
+    const of = await balanceSubject(tx, installationId, d), t = 'ticketId' in of ? await tx.ticket.findUniqueOrThrow({ where: { id: of.ticketId }, select: { id: true, number: true, sourceTicketId: true } }) : null;
+    return { ticketId: t?.id ?? null, ticketNumber: t?.number ?? null, externalTicketId: t?.sourceTicketId ?? null, ...presentBalance(await balanceOf(tx, of)) };
+  });
+}
+
+export interface PaidSync { checked: number; queued: { number: string; status: string; amount: string; currency: string }[]; waiting: string[]; skipped: { number: string; reason: string }[] }
+/**
+ * Brings SocialSell's payment records up to date: the current record of every completed (or refunded) payment of a
+ * SocialSell customer is sent again as proposal.payment.updated or ticket.fee.payment.updated. Nothing is ordered,
+ * charged or changed here and the provider is not contacted. SocialSell keeps one record per payment ID and applies it only when it is
+ * newer, so running this again adds nothing. An earlier copy that failed or waits for a later retry is replaced; one
+ * already on its way is not queued twice.
+ */
+export async function syncPaidPayments(tx: Tx, actor: Actor, o: { dryRun: boolean }): Promise<PaidSync> {
+  const list = await tx.payment.findMany({
+    where: { status: { in: ['SUCCESSFUL', 'REFUNDED'] }, customer: { installationId: { not: null }, sourceUserId: { not: null } } }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    include: {
+      customer: { select: { installation: { select: { outboundUrl: true } } } }, proposal: { select: { number: true, sentAt: true } },
+      ticketFee: { select: { number: true, ticket: { select: { sourceTicketId: true, installation: { select: { outboundUrl: true } } } } } },
+    },
+  });
+  const out: PaidSync = { checked: list.length, queued: [], waiting: [], skipped: [] };
+  for (const p of list) {
+    const number = p.proposal?.number ?? p.ticketFee!.number;
+    const reaches = p.ticketFee ? p.ticketFee.ticket.sourceTicketId && p.ticketFee.ticket.installation?.outboundUrl : p.proposal!.sentAt && p.customer.installation?.outboundUrl;
+    if (!reaches) { out.skipped.push({ number, reason: 'Its customer cannot receive updates in SocialSell' }); continue; }
+    const copies: Prisma.WebhookDeliveryWhereInput = { installationId: { not: null }, event: { type: { in: ['proposal.payment.updated', 'ticket.fee.payment.updated'] }, payload: { path: ['payment', 'id'], equals: p.id } } };
+    const late = waitsForRetry();
+    const onItsWay = await tx.webhookDelivery.findFirst({ where: { AND: [copies, { status: 'PENDING', NOT: late, event: { payload: { path: ['payment', 'updatedAt'], equals: p.updatedAt.toISOString() } } }] }, select: { id: true } });
+    if (onItsWay) { out.waiting.push(number); continue; }
+    out.queued.push({ number, status: p.status, amount: p.amount.toFixed(2), currency: p.currency });
+    if (o.dryRun) continue;
+    await tx.webhookDelivery.updateMany({ where: { AND: [copies, { OR: [failedWhere, late] }] }, data: { status: 'FAILED', lastError: `${REPLACED} a new copy sent by ${actor.name}` } });
+    await queuePaymentForInstallation(tx, p.id);
+  }
+  if (!o.dryRun && out.queued.length) await audit(tx, actor, 'payment.sync_socialsell', 'Payment', { name: `${out.queued.length} payments` }, { payments: out.queued.map((q) => q.number) });
+  return out;
 }
 
 /**
@@ -361,7 +428,7 @@ const REFUND_CLAIM_MS = 15 * 60_000;
  * The mark that a refund of a payment is under way, in the payment event ledger (no schema change). Keyed by what was
  * refunded before, so a refund recorded meanwhile (by webhook, from the provider's dashboard) opens a new one.
  */
-const refundClaimKey = (paymentId: string, refundedAmount: Prisma.Decimal) => `refund:${paymentId}:${refundedAmount.toFixed(2)}`;
+export const refundClaimKey = (paymentId: string, refundedAmount: Prisma.Decimal) => `refund:${paymentId}:${refundedAmount.toFixed(2)}`;
 
 /**
  * Admins: refunds what is left of a completed payment through the provider it was made with (Razorpay test or live,
@@ -380,7 +447,7 @@ const refundClaimKey = (paymentId: string, refundedAmount: Prisma.Decimal) => `r
 export async function refundPayment(actor: Actor, paymentId: string) {
   // 1. Check and claim.
   const { pay, provider, key, remaining } = await prisma.$transaction(async (tx) => {
-    await lockPayment(tx, paymentId);
+    await lockPayments(tx, { id: paymentId });
     const pay = await tx.payment.findUnique({ where: { id: paymentId }, include: describeInclude });
     if (!pay) throw new AppError(404, 'NOT_FOUND', 'Payment not found.');
     if (pay.status !== 'SUCCESSFUL' || !pay.providerPaymentId) throw conflict('Only a completed payment can be refunded.', 'PAYMENT_NOT_PAID');
@@ -405,7 +472,7 @@ export async function refundPayment(actor: Actor, paymentId: string) {
   // 2. Ask the provider, outside any transaction.
   let r: Awaited<ReturnType<PaymentProvider['refund']>>;
   try {
-    r = await provider.refund(pay.providerPaymentId!, remaining, { paymentId: pay.id, reference: s.number });
+    r = await provider.refund(realId(pay.providerPaymentId!), remaining, { paymentId: pay.id, reference: s.number });
   } catch (e) {
     const refused = e instanceof AppError && e.code === 'PAYMENT_PROVIDER_ERROR';
     console.error(`[payments] ${s.number}: refund of payment ${pay.providerPaymentId} ${refused ? 'refused' : 'failed'}: ${e instanceof Error ? e.message : 'unknown error'}`);
@@ -423,7 +490,7 @@ export async function refundPayment(actor: Actor, paymentId: string) {
   try {
     await prisma.$transaction(async (tx) => {
       await audit(tx, actor, 'payment.refund', pay.proposalId ? 'Proposal' : 'TicketFee', { id: pay.proposalId ?? pay.ticketFeeId!, name: s.number }, { provider: pay.provider, mode: pay.mode, orderId: pay.orderId, amount: fromMinor(remaining, pay.currency).toFixed(2), currency: pay.currency, refundId: r.id, refundStatus: r.status });
-      if (r.status === 'processed') await record(tx, pay.id, { kind: 'refunds', refundedMinor: Math.max(r.refundedMinor, toMinor(pay.refundedAmount, pay.currency) + remaining) });
+      if (r.status === 'processed') await record(tx, pay.id, { kind: 'refunds', refundedMinor: Math.max(pay.groupId ? 0 : r.refundedMinor, toMinor(pay.refundedAmount, pay.currency) + remaining) }); // for a combined payment the provider's total is not this part's
       // A processed refund changes the payment (and so the key); a pending one keeps blocking a second request.
       await tx.paymentWebhookEvent.updateMany({ where: { id: key }, data: { outcome: r.status } });
     });
@@ -442,7 +509,7 @@ export async function simulateMockRefund(paymentId: string) {
   if (!pay) throw new AppError(404, 'NOT_FOUND', 'Payment not found.');
   if (pay.provider !== 'MOCK' || activeProvider().name !== 'mock') throw new AppError(409, 'MOCK_PAYMENTS_OFF', 'Only mock payments can be refunded here, while mock payments are the setting. Refund real payments in the provider\'s dashboard.');
   if (pay.status !== 'SUCCESSFUL' || !pay.providerPaymentId) throw conflict('Only a completed payment can be refunded.', 'PAYMENT_NOT_PAID');
-  const w = mockWebhook('refund.processed', { kind: 'refunds', paymentId: pay.providerPaymentId, refundedMinor: toMinor(pay.amount, pay.currency) });
+  const w = mockWebhook('refund.processed', { kind: 'refunds', paymentId: realId(pay.providerPaymentId), refundedMinor: pay.groupId ? await claimedRefund(pay) : toMinor(pay.amount, pay.currency) });
   return handleProviderWebhook('mock', w.raw, w.header);
 }
 
@@ -468,6 +535,7 @@ export async function handleProviderWebhook(name: string, raw: Buffer, header: (
   // A refund that arrived before its payment: found by the order, and recorded together with the payment.
   const early = !row && n?.kind === 'refunds' && n.payment ? n.payment : null;
   if (early) row = await byOrder(early.orderId);
+  const group = row || !n ? null : await findGroup(PROVIDER, n);
   const o: Outcome | null = !n ? null
     : n.kind === 'captured' ? { kind: 'captured', providerPaymentId: n.paymentId, amountMinor: n.amountMinor, currency: n.currency, method: n.method, bank: n.bank }
     : n.kind === 'failed' ? { kind: 'failed', providerPaymentId: n.paymentId, reason: n.reason }
@@ -481,7 +549,9 @@ export async function handleProviderWebhook(name: string, raw: Buffer, header: (
       await tx.paymentWebhookEvent.update({ where: { id: key }, data: { outcome: 'replayed_body' } });
       return 'duplicate';
     }
-    const outcome = !o ? 'ignored' : !row ? 'unknown_payment'
+    const outcome = !o ? 'ignored'
+      : group ? (early && n?.kind === 'refunds' && o.kind === 'refunds' ? await recordGroupRefunded(tx, group, { kind: 'captured', providerPaymentId: n.paymentId, amountMinor: early.amountMinor, currency: early.currency, method: early.method, bank: early.bank }, o) : await recordGroup(tx, group, o))
+      : !row ? 'unknown_payment'
       : early && n?.kind === 'refunds' && o.kind === 'refunds' ? await recordRefunded(tx, row.id, { kind: 'captured', providerPaymentId: n.paymentId, amountMinor: early.amountMinor, currency: early.currency, method: early.method, bank: early.bank }, o)
       : await record(tx, row.id, o);
     await tx.paymentWebhookEvent.update({ where: { id: key }, data: { outcome } });
@@ -490,7 +560,7 @@ export async function handleProviderWebhook(name: string, raw: Buffer, header: (
 }
 
 /** Payments shown to staff: no card or bank account details exist here to show. */
-export const paymentView = (x: { id: string; provider: string; mode: string; orderId: string; providerPaymentId: string | null; amount: Prisma.Decimal; currency: string; status: string; method: string | null; bank: string | null; failureReason: string; refundedAmount: Prisma.Decimal; paidAt: Date | null; failedAt: Date | null; refundedAt: Date | null; createdAt: Date; updatedAt: Date }) => ({
-  id: x.id, provider: x.provider.toLowerCase(), providerLabel: label(x.provider), mode: x.mode, orderId: x.orderId, paymentId: x.providerPaymentId, amount: x.amount.toFixed(2), currency: x.currency, status: x.status,
+export const paymentView = (x: { id: string; provider: string; mode: string; orderId: string; providerPaymentId: string | null; amount: Prisma.Decimal; currency: string; status: string; method: string | null; bank: string | null; failureReason: string; refundedAmount: Prisma.Decimal; groupId: string | null; paidAt: Date | null; failedAt: Date | null; refundedAt: Date | null; createdAt: Date; updatedAt: Date }) => ({
+  id: x.id, provider: x.provider.toLowerCase(), providerLabel: label(x.provider), mode: x.mode, orderId: realId(x.orderId), paymentId: realId(x.providerPaymentId), /** One of several charges paid with the same order. */ combined: !!x.groupId, amount: x.amount.toFixed(2), currency: x.currency, status: x.status,
   method: x.method, bank: x.bank, failureReason: x.failureReason || null, refundedAmount: x.refundedAmount.toFixed(2), paidAt: x.paidAt, failedAt: x.failedAt, refundedAt: x.refundedAt, createdAt: x.createdAt, updatedAt: x.updatedAt,
 });

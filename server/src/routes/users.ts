@@ -10,7 +10,7 @@ import { auditScope } from '../services/access.ts';
 import { actorOf, can, type Auth } from '../services/context.ts';
 import { audit, diff } from '../services/records.ts';
 import { permissionList, reviewPermissions } from '../services/permissions.ts';
-import { assertAnotherAdmin, assertWithinOwnAccess, effectivePermissions } from '../services/roles.ts';
+import { assertAnotherAdmin, assertWithinOwnAccess, effectivePermissions, personPermissions } from '../services/roles.ts';
 import { passwordField } from './auth.ts';
 import { describeAudit } from '../services/audit-text.ts';
 import { signalAccess, signalSessions } from '../services/live.ts';
@@ -19,7 +19,7 @@ import { signalAccess, signalSessions } from '../services/live.ts';
 export const usersRouter = Router();
 usersRouter.use(requirePermission('users.view'));
 
-const select = { id: true, name: true, email: true, isActive: true, mustChangePassword: true, lastLoginAt: true, createdAt: true, role: { select: { id: true, name: true, key: true } }, _count: { select: { assignedTickets: true } } } as const;
+const select = { id: true, name: true, email: true, isActive: true, bulkMessaging: true, mustChangePassword: true, lastLoginAt: true, createdAt: true, role: { select: { id: true, name: true, key: true } }, _count: { select: { assignedTickets: true } } } as const;
 const uniqueEmail = async <T>(fn: () => Promise<T>) => { try { return await fn(); } catch (e) { if (isUniqueViolation(e)) throw conflict('Someone already uses this email address.', 'DUPLICATE_EMAIL'); throw e; } };
 
 async function loadRole(tx: Tx, auth: Auth, roleId: string) {
@@ -32,7 +32,7 @@ async function loadRole(tx: Tx, auth: Auth, roleId: string) {
 async function loadTarget(tx: Tx, auth: Auth, id: string) {
   const user = await tx.user.findUnique({ where: { id }, include: { role: { include: { permissions: true } } } });
   if (!user) throw notFound('User');
-  assertWithinOwnAccess(auth, effectivePermissions(user.role), 'You cannot change someone who has more access than you.');
+  assertWithinOwnAccess(auth, personPermissions(user), 'You cannot change someone who has more access than you.');
   return user;
 }
 
@@ -87,12 +87,27 @@ usersRouter.post('/:id/reset-password', requirePermission('users.manage'), async
   res.json({ ok: true });
 });
 
+/** Lets one person create message groups and message many people at once, or takes that away. Admin only; no role gives it. */
+usersRouter.put('/:id/bulk-messaging', requirePermission('roles.manage'), async (req, res) => {
+  const { allowed } = parse(z.object({ allowed: z.boolean() }), req.body);
+  const id = param(req, 'id');
+  await transaction(async (tx) => {
+    const u = await loadTarget(tx, req.auth, id);
+    if (u.role.key === ADMIN_ROLE_KEY) throw conflict('Admins can always send bulk messages.');
+    if (u.bulkMessaging === allowed) return;
+    await tx.user.update({ where: { id }, data: { bulkMessaging: allowed } });
+    await signalAccess(tx, [id]);
+    await audit(tx, actorOf(req.auth), 'user.bulk_messaging', 'User', u, { bulkMessaging: { from: u.bulkMessaging, to: allowed } });
+  });
+  res.json({ ok: true });
+});
+
 usersRouter.get('/:id', async (req, res) => {
   const u = await prisma.user.findUnique({ where: { id: param(req, 'id') }, select });
   if (!u) throw notFound('User');
   // The rule loadTarget applies to a change, so the page offers only what will be accepted.
   const role = await prisma.role.findUniqueOrThrow({ where: { id: u.role.id }, include: { permissions: true } });
-  res.json({ ...u, editable: can(req.auth, 'users.manage') && effectivePermissions(role).every((p) => can(req.auth, p)) });
+  res.json({ ...u, editable: can(req.auth, 'users.manage') && personPermissions({ ...u, role }).every((p) => can(req.auth, p)) });
 });
 
 usersRouter.get('/:id/activity', async (req, res) => {

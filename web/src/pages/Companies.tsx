@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Building2, Plus, RotateCw, Send } from 'lucide-react';
 import { api, useAction, useGet, withQuery, type Page } from '../api.ts';
 import { useFilters } from '../filters.ts';
-import { ActiveBadge, Ago, Button, Empty, Field, fmtTime, FormDialog, Load, Pager, toast, useConfirm, useLastPage, Views } from '../ui.tsx';
+import { ActiveBadge, Ago, Button, cx, Empty, Field, fmtTime, FormDialog, Load, Pager, toast, useConfirm, useLastPage, Views } from '../ui.tsx';
 import { SecretsDialog, type Secrets } from './Settings.tsx';
 
 interface Credential { id: string; keyId: string; expiresAt: string | null; revokedAt: string | null; lastUsedAt: string | null; createdAt: string }
@@ -101,7 +101,7 @@ function InstallationForm({ company, installation, onClose, onMade }: { company:
   return (
     <FormDialog title={installation ? 'Edit installation' : `Add an installation for ${company.name}`} onClose={onClose} onSubmit={() => save.mutate()} submit={installation ? 'Save' : 'Create key'} busy={save.isPending}>
       <Field label="Name" required error={e.name ?? (Object.keys(e).length ? undefined : save.error?.message)} hint="For your own reference, such as a branch or environment">{(p) => <input {...p} className="input" value={v.name} onChange={(x) => set({ ...v, name: x.target.value })} />}</Field>
-      <Field label="Update URL" error={e.outboundUrl} hint="Where CareBridge sends replies, status changes, proposals and fees for this installation. Leave empty to send nothing">{(p) => <input {...p} type="url" inputMode="url" className="input" placeholder="https://" value={v.outboundUrl} onChange={(x) => set({ ...v, outboundUrl: x.target.value })} />}</Field>
+      <Field label="Update URL" error={e.outboundUrl} hint="Where CareBridge sends replies, status changes, proposals, fees and the service catalogue for this installation. Leave empty to send nothing">{(p) => <input {...p} type="url" inputMode="url" className="input" placeholder="https://" value={v.outboundUrl} onChange={(x) => set({ ...v, outboundUrl: x.target.value })} />}</Field>
       <Field label="Requests a minute" error={e.ratePerMinute} hint="Anything above this is refused and SocialSell tries again later">{(p) => <input {...p} type="number" min={1} max={60000} className="input" value={v.ratePerMinute} onChange={(x) => set({ ...v, ratePerMinute: x.target.value })} />}</Field>
     </FormDialog>
   );
@@ -127,11 +127,12 @@ interface Monitor {
   processing: { done: number; avgMs: number | null; p95Ms: number | null; waitP95Ms: number | null };
   workers: { id: string; host: string; startedAt: string; processed: number; failed: number }[];
   byInstallation: { installationId: string; name: string; accepted: number; rejected: number }[];
-  outbound: { pending: number; delivered: number; failed: number };
+  outbound: { pending: number; retrying: number; delivered: number; failed: number };
 }
 interface Delivery {
   id: string; status: 'PENDING' | 'DELIVERED' | 'FAILED'; attempts: number; responseStatus: number | null; lastError: string | null; nextAttemptAt: string; deliveredAt: string | null; createdAt: string;
-  event: { id: string; type: string; ticket: { id: string; number: string } | null }; installation: { name: string; company: { name: string } };
+  /** A newer copy took this failed one's place: kept as history, never sent again. */ superseded: boolean; /** SocialSell said it saved the service. */ confirmed: boolean;
+  event: { id: string; type: string; ticket: { id: string; number: string } | null; /** Ticket or proposal number, or the service's name. */ about: string | null }; installation: { name: string; company: { name: string } };
 }
 const DELIVERY_STATUS = { PENDING: 'Waiting', DELIVERED: 'Delivered', FAILED: 'Failed' };
 interface Event { id: string; eventId: string; type: string; status: 'PENDING' | 'PROCESSING' | 'DONE' | 'FAILED'; attempts: number; lastError: string | null; receivedAt: string; nextAttemptAt: string | null; installation: { name: string; company: { name: string } } }
@@ -198,35 +199,36 @@ export function WebhookMonitor() {
           <Pager {...d} onPage={(p) => f.set({ page: String(p) }, true)} />
         </> : <p className="py-6 text-muted">{status ? 'Nothing has failed.' : 'No events yet.'}</p>}</Load>
       </section>
-      <Updates failed={q.data?.outbound.failed} pending={q.data?.outbound.pending} />
+      <Updates failed={q.data?.outbound.failed} pending={q.data?.outbound.pending} retrying={q.data?.outbound.retrying} />
     </div>
   );
 }
 
 /** Ticket updates sent back to each installation. */
-function Updates({ failed, pending }: { failed?: number; pending?: number }) {
+function Updates({ failed, pending, retrying }: { failed?: number; pending?: number; retrying?: number }) {
   const f = useFilters();
-  const status = f.get('updates') === 'all' ? '' : 'FAILED';
+  const view = ['all', 'retrying'].includes(f.get('updates')) ? f.get('updates') : 'failed';
+  const status = { all: '', retrying: 'RETRYING', failed: 'FAILED' }[view]!;
   const list = useGet<Page<Delivery>>(withQuery('/webhook-monitor/deliveries', { status, page: f.get('updatesPage') || 1, pageSize: 25 }), { poll: 10_000, keep: true });
   useLastPage(list.data, (p) => f.set({ updatesPage: String(p) }, true));
   const retry = useAction((id: string) => api.post(`/webhook-monitor/deliveries/${id}/retry`), { done: 'Queued again' });
   const retryAll = useAction(() => api.post('/webhook-monitor/deliveries/retry-failed'), { done: 'Queued again' });
   return (
     <section>
-      <div className="flex flex-wrap items-center justify-between gap-3"><div><h2>Updates sent to SocialSell</h2><p className="text-muted">Replies and status changes, sent to the installation each ticket came from.{pending ? ` ${plural(pending, 'update')} waiting.` : ''}</p></div>{!!failed && <Button sm icon={RotateCw} busy={retryAll.isPending} onClick={() => retryAll.mutate()}>Retry all failed</Button>}</div>
-      <Views label="Updates" value={status ? 'failed' : 'all'} onChange={(k) => f.set({ updates: k === 'all' ? 'all' : '', updatesPage: '' })} items={[{ key: 'failed', label: 'Failed', count: failed, alert: true }, { key: 'all', label: 'All' }]} />
+      <div className="flex flex-wrap items-center justify-between gap-3"><div><h2>Updates sent to SocialSell</h2><p className="text-muted">Replies, status changes, proposals, payments and the service catalogue.{pending ? ` ${plural(pending, 'update')} waiting.` : ''}</p></div>{!!failed && <Button sm icon={RotateCw} busy={retryAll.isPending} onClick={() => retryAll.mutate()}>Retry all failed</Button>}</div>
+      <Views label="Updates" value={view} onChange={(k) => f.set({ updates: k === 'failed' ? '' : k, updatesPage: '' })} items={[{ key: 'failed', label: 'Failed', count: failed, alert: true }, { key: 'retrying', label: 'Retrying', count: retrying }, { key: 'all', label: 'All' }]} />
       <Load q={list} rows={3}>{(d) => d.items.length ? <>
         <ul>{d.items.map((x) => (
           <li key={x.id} className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
-            <span className="min-w-0 flex-1 basis-64"><span className="font-medium">{x.event.type}</span> <span className="text-muted">{x.event.ticket ? `for ${x.event.ticket.number} ` : ''}to {x.installation.company.name} · {x.installation.name} · <Ago d={x.createdAt} /></span>
+            <span className="min-w-0 flex-1 basis-64"><span className="font-medium">{x.event.type}</span> <span className="text-muted">{x.event.about ? `for ${x.event.about} ` : ''}to {x.installation.company.name} · {x.installation.name} · <Ago d={x.createdAt} /></span>
               <span className="block text-sm break-all text-faint">{x.event.id}</span>
-              {x.status === 'DELIVERED' && <span className="block text-sm text-faint">Accepted with HTTP {x.responseStatus} {x.deliveredAt && <Ago d={x.deliveredAt} />}{x.attempts > 1 && ` after ${plural(x.attempts, 'attempt')}`}</span>}
-              {x.lastError && <span className="block text-sm text-urgent-text">{x.lastError} ({plural(x.attempts, 'attempt')}{x.status === 'PENDING' ? `, next try ${fmtTime(x.nextAttemptAt)}` : ''})</span>}</span>
-            <span className="flex shrink-0 items-center gap-2"><ActiveBadge active={x.status === 'DELIVERED'} label={DELIVERY_STATUS[x.status]} />{x.status === 'FAILED' && <Button sm kind="ghost" icon={Send} aria-label="Send again now" onClick={() => retry.mutate(x.id)} />}</span>
+              {x.status === 'DELIVERED' && <span className="block text-sm text-faint">{x.confirmed ? 'Saved by SocialSell' : `Accepted with HTTP ${x.responseStatus}`} {x.deliveredAt && <Ago d={x.deliveredAt} />}{x.attempts > 1 && ` after ${plural(x.attempts, 'attempt')}`}</span>}
+              {x.lastError && <span className={cx('block text-sm', x.superseded ? 'text-faint' : 'text-urgent-text')}>{x.lastError} ({plural(x.attempts, 'attempt')}{x.status === 'PENDING' ? `, next try ${fmtTime(x.nextAttemptAt)}` : ''})</span>}</span>
+            <span className="flex shrink-0 items-center gap-2"><ActiveBadge active={x.status === 'DELIVERED'} label={x.superseded ? 'Replaced' : x.status === 'PENDING' && x.lastError ? 'Retrying' : DELIVERY_STATUS[x.status]} />{(x.status === 'FAILED' ? !x.superseded : x.status === 'PENDING' && !!x.lastError) && <Button sm kind="ghost" icon={Send} aria-label="Send again now" onClick={() => retry.mutate(x.id)} />}</span>
           </li>
         ))}</ul>
         <Pager {...d} onPage={(p) => f.set({ updatesPage: String(p) }, true)} />
-      </> : <p className="py-6 text-muted">{status ? 'Nothing has failed.' : 'No updates sent yet.'}</p>}</Load>
+      </> : <p className="py-6 text-muted">{{ failed: 'Nothing has failed.', retrying: 'Nothing is being retried.', all: 'No updates sent yet.' }[view]}</p>}</Load>
     </section>
   );
 }

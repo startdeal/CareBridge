@@ -171,6 +171,16 @@ Checks the key, signature and clock. It is queued like any event, then marked do
 | `category` | no | `SUPPORT` (default), `BUG`, `FEATURE_REQUEST`, `CUSTOM_DEVELOPMENT`, `INTEGRATION`, `BILLING`, `TRAINING`, `OTHER` |
 | `priority` | no | `LOW`, `NORMAL` (default), `HIGH`, `URGENT` |
 | `module` | no | Up to 100 characters |
+| `requestType` | no | `TECHNICAL_SUPPORT`, `SERVICE_REQUEST` or `UPDATE_REQUEST`. Left out, CareBridge works it out (see [Request types](#request-types)). Also accepted by `ticket.updated` |
+| `serviceId` | no | The catalogue service the customer chose: the `service.id` of `service.updated` (section 9) |
+| `customService` | no | `{ "name", "description" }` for **Other / Custom Service**: name 1 to 160 characters, description up to 5,000 (optional). Not together with `serviceId` |
+| `service` | no | The same choice as one object, the way SocialSell sends it: `{ "kind": "catalogue", "id", "name" }` (`id` is the `service.id` above) or `{ "kind": "custom", "name", "description" }`. Send only one of `service`, `serviceId` and `customService` |
+
+**The requested service** works the same on tickets and update requests. Staff see it on the ticket and start the final quotation (a proposal) from it. A price is never accepted here: a `price` field is refused with 400. A catalogue service's fixed price is charged from CareBridge's own catalogue (docs/PAYMENTS.md section 20); anything else is priced by staff in a quotation. A `serviceId` CareBridge no longer has is left out; the ticket is still created.
+
+```json
+"customService": { "name": "Loyalty wallet", "description": "Customers collect points on every order." }
+```
 
 Result, checked: ticket `SS-2026-00001`, status New, source SocialSell. The first time a `requester.id` appears, a customer is created in that company with this name, email and phone. **Later events do not update the customer's details.**
 
@@ -200,6 +210,7 @@ Sent when the ticket is edited in SocialSell. `data` holds **every** editable fi
 | `subject`, `description` | yes | As in `ticket.created` |
 | `category`, `priority` | yes | Same values as in `ticket.created`; no default here |
 | `module` | yes | Up to 100 characters; `""` for none |
+| `service`, `serviceId`, `customService` | no | As in `ticket.created`. Leave all out to keep what is there; send one to replace it, or `null` to remove it |
 | `updatedAt` | yes | ISO 8601 time of the edit in SocialSell |
 
 - The subject, description, category, priority and module are overwritten. The history shows "details updated" and "priority changed", by the customer.
@@ -222,7 +233,7 @@ Both events find the ticket by installation and `ticketId` only, so they never r
 
 ### ticket.reply.created
 
-The requester's reply on a ticket or an update request. Same shape as the replies CareBridge sends back (section 9).
+The requester's reply on a ticket or an update request, or one from SocialSell's own support team (see below). Same shape as the replies CareBridge sends back (section 9).
 
 ```json
 {
@@ -247,6 +258,7 @@ The requester's reply on a ticket or an update request. Same shape as the replie
 | `reply.message` | 1 to 20,000 characters; line breaks allowed. Anything that looks like a key or password is removed |
 | `reply.createdAt` | ISO 8601 with offset. Kept as the reply's time (never later than when it arrives) |
 | `reply.author` | `id`, `name`, `email`. `author.id` must be the `requester.id` that created the ticket; otherwise the event fails |
+| `reply.authorRole` | Optional. `"customer"` (the default, also when left out) or `"support"`; anything else is a 400 |
 
 `data` and `data.reply` accept only these keys: anything else is a 400.
 
@@ -254,12 +266,46 @@ The requester's reply on a ticket or an update request. Same shape as the replie
 - A ticket that is **Waiting for customer** goes back to **Under review** (or **In progress** if it is assigned). A **Completed**, **Closed** or **Rejected** ticket is reopened, so the reply is never lost.
 - Never sent back to SocialSell. A status change it causes is reported in section 9 as usual, with `updatedBy.type` `customer`.
 
+#### Replies from SocialSell's support team
+
+With `"authorRole": "support"` the reply was written by an administrator in SocialSell, who is the `author`:
+
+```json
+"reply": {
+  "id": "0c7d6a1e-3a52-4a0e-8f0b-5d1f2f9f7a11",
+  "message": "Please reconnect Instagram and tell us.",
+  "createdAt": "2026-12-28T09:12:03.120Z",
+  "author": { "id": "admin-1", "name": "Asha", "email": "asha@socialsell.test" },
+  "authorRole": "support"
+}
+```
+
+- `author.id` need not be the requester. The ticket must still be this installation's own. `author.email` may be `""`; it is checked but not stored.
+- Added to the conversation under the author's name, marked **SocialSell support**, with its own time. It counts as an answer to the customer (first response, and no longer waiting for a reply). The ticket's followers are notified, and the audit log keeps `author.id`.
+- The ticket's status does not change. On a finished ticket the reply is still added, because the customer has already received it.
+- Never sent back to SocialSell. The same `reply.id` is added once.
+
+### Request types
+
+SocialSell's request form is used for services and for changes alike, and both arrive with `module` **Update requests**. CareBridge therefore works out what each ticket is, and keeps it as `requestType`:
+
+| What arrives | `requestType` |
+|---|---|
+| An explicit `requestType` | As sent |
+| A chosen service: from the catalogue (also one CareBridge no longer has) or **Other / Custom Service** | `SERVICE_REQUEST` |
+| `module` "Update requests" with category `CUSTOM_DEVELOPMENT` or `INTEGRATION` | `SERVICE_REQUEST` |
+| `module` "Update requests", any other category | `UPDATE_REQUEST` |
+| Anything else | `TECHNICAL_SUPPORT` |
+
+A `ticket.updated` that changes the module, category or service works it out again, unless staff corrected the type in CareBridge.
+
 ### Update requests
 
 SocialSell's **Request an update** requests use this same connection: the same receiver, installation key, signing secret and Update URL. There is no second installation.
 
 - A request arrives as an ordinary `ticket.created` with `module` **Update requests** and its own `ticketId` (the request's UUID). It becomes a ticket like any other.
-- Staff find open requests under **Tickets → Update requests**. The tab appears once there is one. `GET /tickets?module=Update%20requests` lists them.
+- Staff find open ones under **Tickets → Service requests** and **Tickets → Update requests**. Each tab appears once there is one. `GET /tickets?requestType=UPDATE_REQUEST` lists one type; `?module=Update%20requests` still lists everything raised with the form.
+- An update request costs nothing by itself. Additional work is charged only through an accepted quotation or a fee the customer approved.
 - Edits arrive as `ticket.updated`, and the requester's replies as `ticket.reply.created`.
 - Staff replies, status changes, assignment, closing and reopening go back through section 9, with `externalTicketId` set to the request's UUID. SocialSell applies them to the request.
 
@@ -293,6 +339,19 @@ Every action may also repeat the proposal as the customer saw it, and name the t
   - a decision on a proposal that is no longer **Sent** (withdrawn, cancelled, or already decided, also by staff): `PROPOSAL_NOT_OPEN`
   - a decision on a price or currency the proposal no longer has (it was changed and sent again meanwhile): `PROPOSAL_CHANGED`. SocialSell already has the new version.
 - `note` goes through the same key and password removal as ticket text.
+
+### Answers to an additional fee
+
+The customer's answer to a fee staff added (`kind: ADDITIONAL` in `ticket.fee.updated`). CareBridge collects such a fee only once it is approved.
+
+| `type` | `data` | What CareBridge does |
+|---|---|---|
+| `ticket.fee.approved` | `ticketId` (SocialSell's), `requesterId`, `feeId`; optional `amount`, `currency` (as shown to the customer), `decidedAt`, `decidedBy`, `note` | The fee is approved and joins the balance; whoever added it is notified |
+| `ticket.fee.declined` | the same | The fee is never charged (`status: CANCELLED`, `approval: DECLINED`). Staff can add another |
+
+- Sending the same answer again changes nothing.
+- **Refused for good:** `FEE_NOT_FOUND`; `NOT_OWNER`; `FEE_CHANGED` (another amount than the fee's); `FEE_CANCELLED`; `FEE_PAID` (declining a paid fee); `FEE_NOT_DECLINABLE` (the fixed price goes with the request).
+- A SocialSell without these events keeps working: when the customer pays that one fee, choosing to pay it is recorded as the approval.
 
 ### What must never be sent
 
@@ -453,9 +512,10 @@ The body:
 - **Assignment:** assigning a `NEW` ticket also moves it to `ASSIGNED`, so `ticket.status.updated` arrives just before `ticket.assigned`.
 - **Proposals:** they go to the customer's own installation, in the fields SocialSell's receiver requires (SocialSell `docs/carebridge-proposals.md` section 2):
   - `proposalId` (CareBridge's ID; SocialSell keeps one proposal per ID, so sending again never adds a second), `proposalNumber`, `requesterId` (the person's `requester.id`)
-  - For a ticket that came from this installation: `ticketId`, `ticketNumber`, `externalTicketId`. SocialSell shows a proposal only with its ticket, so **Send to customer** asks for one first (`422 PROPOSAL_NEEDS_TICKET`) and changes nothing without it.
+  - For a ticket that came from this installation: `ticketId`, `ticketNumber`, `externalTicketId`. Any other proposal has `standalone: true` and none of the three: it is for the person in `requesterId`, and SocialSell shows it to that person only (SocialSell migration `047_standalone_proposals.sql` or later; an older SocialSell answers `200` but does not show it).
+  - A ticket can be added to a standalone proposal, or taken off, while it is a draft. It is sent again under the same `proposalId`, so SocialSell still has one.
   - Once a proposal is decided, SocialSell keeps that decision for its `proposalId`. A revised offer is therefore a new proposal with its own ID. If staff had recorded the decision, the old one is sent as `proposal.withdrawn` when the new version is made.
-  - `title`, `description`, `currency` (3 letters), `amount` (the estimated price as a decimal string, e.g. `"1500.00"`), `delivery.estimatedDays` (left out when there is none), `service` (name or `null`), `sentAt`
+  - `title`, `description`, `currency` (3 letters), `amount` (the final price as a decimal string, e.g. `"1500.00"`), `delivery.estimatedDays` (left out when there is none), `service` (the name of the catalogue or custom service, or `null`), `serviceId` (the catalogue service's ID, or `null`), `customService` (`{ "name" }`, or `null`), `sentAt`
   - A proposal needs a price and a description to be sent to SocialSell; **Send to customer** says so otherwise and changes nothing.
   - A decision staff record, In progress and Delivered are sent as `proposal.status.updated` (see "Later proposal events, estimates and payments"). A customer decision the other way afterwards is refused (`PROPOSAL_NOT_OPEN`).
   - Internal notes are never included. Customers added in CareBridge itself have no installation, so nothing is sent for their proposals.
@@ -604,28 +664,62 @@ All go only to the customer's own installation, carry the same proposal referenc
 | `proposal.status.updated` | Staff change a sent proposal's status after the customer could see it: a decision they record for the customer, `IN_PROGRESS`, `DELIVERED`, or `CANCELLED` after a decision. The customer's own decision made in SocialSell is not echoed. A sent proposal cancelled before a decision is `proposal.withdrawn` as before | `previousStatus`, `status`, `updatedAt`, `updatedBy` |
 | `proposal.deleted` | The proposal was deleted (archived) in CareBridge; one the customer could see is first sent as `proposal.withdrawn`, which SocialSell acts on | `deletedAt`, `deletedBy` |
 | `proposal.payment.updated` | A Razorpay payment for it started, succeeded, failed or was refunded | `payment`: `{ id, provider: "razorpay", status: PENDING / SUCCESSFUL / FAILED / REFUNDED, amount, currency, orderId, paymentId, refundedAmount, failureReason, paidAt, failedAt, refundedAt, updatedAt }`. Apply only when `updatedAt` is newer than what you have |
-| `ticket.estimate.updated` | Staff set, changed or removed the ticket's indicative cost estimate | `ticketId`, `ticketNumber`, `externalTicketId`, `status`, `estimate`: `{ indicative: true, amount, currency, note, updatedAt, updatedBy }` or `null` when removed. Not a quote or an amount to pay |
-| `ticket.fee.updated` | Staff applied a fixed fee to the ticket, or cancelled it | `ticketId`, `ticketNumber`, `externalTicketId`, `status`, `fee`: `{ id, number, name, description, amount, currency, status: OPEN / CANCELLED, appliedAt, appliedBy: { type: "agent", name }, cancelledAt, updatedAt }`. Apply only when `updatedAt` is newer |
+| `ticket.estimate.updated` | **No longer sent.** Staff cannot make indicative estimates any more; the proposal is the only quotation. Copies already received can stay | `ticketId`, `ticketNumber`, `externalTicketId`, `status`, `estimate`: `{ indicative: true, amount, currency, note, updatedAt, updatedBy }` or `null` when removed. Not a quote or an amount to pay |
+| `ticket.fee.updated` | A fee on the ticket was added, approved, declined or cancelled, or its charging changed | `ticketId`, `ticketNumber`, `externalTicketId`, `status`, `fee`: `{ id, number, name, description, amount, currency, status: OPEN / CANCELLED, kind: FIXED_PRICE / ADDITIONAL, serviceId, approval: PENDING / APPROVED / DECLINED, approvedAt, includedIn: { proposalId, proposalNumber } or null, appliedAt, appliedBy: { type: "agent" or "system", name }, cancelledAt, updatedAt }`. `status` is what to act on: an unpaid fee that is not charged now (part of a quotation, or its request was rejected) is `CANCELLED`, and `OPEN` again if that changes. Apply only when `updatedAt` is newer |
 | `ticket.fee.payment.updated` | A payment for a ticket fee started, succeeded, failed or was refunded | `ticketId`, `ticketNumber`, `externalTicketId`, `status`, `feeId`, `feeNumber`, `payment` (as in `proposal.payment.updated`). Does not change the ticket's status |
 
-Every `payment` object (proposal or fee) is `{ id, provider, mode, status, amount, currency, orderId, paymentId, method, bank, refundedAmount, failureReason, paidAt, failedAt, refundedAt, updatedAt }`. `method` is `upi`, `card`, `netbanking`, `wallet` (or another Razorpay method), `bank` the bank code for net banking; no card or account details exist to send.
+Every `payment` object (proposal or fee) is `{ id, provider, mode, status, amount, currency, orderId, paymentId, combined (one of several charges paid with this order), method, bank, refundedAmount, failureReason, paidAt, failedAt, refundedAt, updatedAt }`. `method` is `upi`, `card`, `netbanking`, `wallet` (or another Razorpay method), `bank` the bank code for net banking; no card or account details exist to send.
+
+### Service catalogue
+
+CareBridge is the master catalogue. It is the same for every company, so each change goes to every active installation with an Update URL. These events carry no customer, ticket or proposal.
+
+| Event | When |
+|---|---|
+| `service.updated` | A service was added, changed, activated or deactivated; an Admin clicked **Services → Service catalogue → Sync to SocialSell**; or the installation started receiving updates (new Update URL, or switched on again), which sends the whole catalogue |
+| `service.deleted` | A service was deleted (only possible while no proposal or ticket uses it). `serviceId` and `deletedAt` are at the top level and inside `service`; `isActive` is `false`. It also waits for an installation that knew the service and is switched off; one that was given up on is sent again by **Sync to SocialSell** |
+
+```json
+{ "service": { "id": "5a3b…", "name": "Chatbot setup", "description": "A bot for orders", "category": "Automation", "basePrice": "15000.00", "price": "15000.00", "currency": "INR", "estimatedDays": 7, "deliveryDays": 7, "isActive": true, "updatedAt": "2026-12-28T09:12:44.120Z", "deletedAt": null } }
+```
+
+- Every event has every field with its current value. `basePrice` is the fixed price as a decimal string, or `null` when it is priced per request; `estimatedDays` may be `null`; `price` and `deliveryDays` are their earlier names and always equal to them; `description` and `category` may be `""`.
+- **Keep one record per `service.id`** and update it. Never match by name: names can change.
+- **Apply an event only if `service.updatedAt` is the same as or newer than what you have.** The same time means it was sent again on purpose.
+- With `isActive: false` (or `service.deleted`), stop offering the service, but keep it on what already refers to it.
+- "Other / Custom Service" is SocialSell's own choice, not a catalogue record. It has no price.
+- **Confirmation.** A catalogue update counts as delivered only when the 2xx answer says the service was saved: `{ "saved": true, "outcome": "service_added", "serviceId": "5a3b…" }` (SocialSell docs/carebridge-services.md, "Acknowledgement"). A plain `{ "received": true }` does not count.
+
+  | Answer | CareBridge does |
+  |---|---|
+  | `2xx` with `saved: true` for that service, or `service_not_found` for a deletion | Marks it delivered ("Saved by SocialSell" in the log) |
+  | `2xx` without `saved`, `saved: false`, or another `serviceId` | Tries again later, like a failed delivery |
+  | `2xx` with `outcome: "older_update"` | Fails at once: SocialSell has a newer version |
+  | `400` or `422` | Fails at once and tells the Admins: the same values would be refused again |
+  | Anything else (`503 service_not_saved`, no answer, …) | Tries again later |
+
+- **Old values are never replayed.** Whenever a service is queued, its earlier copies that failed or wait for a later retry are marked *Replaced*. **Retry** on a failed one sends the service as it is now, as a new event.
+- **Services → Service catalogue** shows Admins how many of the current services SocialSell confirmed. Updates delivered before CareBridge read confirmations count as not confirmed; one **Sync to SocialSell** settles them.
 
 ## 10. Paying an accepted proposal or a ticket fee
 
 CareBridge chooses the payment provider (mock or Razorpay, test or live; docs/PAYMENTS.md) and holds its secrets.
-SocialSell never sees a secret. All four calls are signed exactly like events (installation key,
+SocialSell never sees a secret. All five calls are signed exactly like events (installation key,
 `X-CareBridge-Timestamp`, `X-CareBridge-Signature`), answered at once, and safe to repeat. Every body names exactly
 one thing to pay: `proposalId` or `feeId` (CareBridge's ids), optionally `ticketId` (SocialSell's ticket id) and
-`requesterId`. Both must belong to the calling installation's customer and ticket.
+`requesterId`. Both must belong to the calling installation's customer and ticket. Instead of one of them,
+`"combined": true` with `ticketId` and `requesterId` means everything the customer can pay on that ticket now, with one
+order. `balance` says what that is, and why when it is nothing (docs/PAYMENTS.md section 20).
 
 | Call | Body (besides the proposal) | Answer |
 |---|---|---|
 | `POST /api/webhooks/socialsell/payments/order` | | The payment to open checkout with: `{ paymentId, status, provider: "mock" or "razorpay", mode: "test" or "live", keyId, checkoutOptions, orderId, providerPaymentId, amount, amountMinor, currency, kind: "proposal" or "fee", reference, proposalNumber or feeNumber, description, method, bank, failureReason, paidAt, updatedAt }`. `keyId` is the provider's public key. `checkoutOptions` is what to open the checkout with: for Razorpay `{ config: { display: { blocks, sequence, preferences } }, retry }` (merge into Checkout's options), for the mock `{ methods }`. One open order per proposal or fee; a retry after a failure gets the same order |
 | `POST …/payments/verify` | `orderId`, `providerPaymentId`, `signature` (the checkout's result) | The payment as recorded. Recorded as paid only if the provider confirms the signature, order, amount and currency |
-| `POST …/payments/status` | | `{ payment }` (latest, or `null`) |
+| `POST …/payments/status` | | `{ payment, balance }` (the latest payment, or `null`) |
+| `POST …/payments/balance` | `ticketId` alone is enough | What is charged, paid and still to pay, and whether it can be paid now |
 | `POST …/payments/mock-checkout` | `orderId`, `outcome: "success" or "failure"`, optionally `method` (one of the offered methods) and `bank` | Mock payments only, for a pending order. `success`: `{ outcome, result: { orderId, paymentId, signature } }` to send to `verify`. `failure`: `{ outcome, reason, payment }`, already recorded as failed |
 
-Refusals: `409 PROPOSAL_NOT_ACCEPTED`, `PROPOSAL_DELETED`, `NO_AMOUNT`, `FEE_CANCELLED`, `TICKET_DELETED`, `ALREADY_PAID` (with the payment),
+Refusals: `409 REQUEST_REJECTED`, `PROPOSAL_NOT_ACCEPTED`, `PROPOSAL_DELETED`, `NO_AMOUNT`, `FEE_CANCELLED`, `TICKET_DELETED`, `ALREADY_PAID` (with the payment),
 `PAYMENT_NOT_PENDING`, `PAYMENT_PROVIDER_CHANGED` (the settings changed since the order: start again),
 `MOCK_PAYMENTS_OFF`; `400 METHOD_NOT_OFFERED`; `404 PROPOSAL_NOT_FOUND`, `FEE_NOT_FOUND`, `PAYMENT_NOT_FOUND`; `403 NOT_OWNER`; `400 INVALID_PAYMENT_SIGNATURE`;
 `503 PAYMENTS_NOT_CONFIGURED`; `502` when the provider is unreachable.
@@ -642,7 +736,7 @@ status, are never changed by a payment.
 
 | SocialSell answers | CareBridge does |
 |---|---|
-| Any `2xx` within 10 seconds | Marks it delivered. The response body is ignored |
+| Any `2xx` within 10 seconds | Marks it delivered. The response body is ignored, except for `service.updated` and `service.deleted` (see "Service catalogue") |
 | Anything else: `3xx` (redirects are not followed), `4xx`, `5xx`, no answer within 10 seconds, or a network error | Tries again later |
 
 Answer `2xx` for an event ID you have already handled; otherwise it is sent again. Answer as soon as the event is safely stored, and do the work afterwards.
@@ -650,7 +744,8 @@ Answer `2xx` for an event ID you have already handled; otherwise it is sent agai
 ### Retries, order and duplicates
 
 - **Retries:** 8 attempts. The waits between them are 1 min, 5 min, 30 min, 2 h, 6 h, 12 h and 24 h, about 1.8 days in all. After that the delivery is **Failed**.
-- **Failed deliveries:** they are listed under **Settings → Webhook activity → Updates sent to SocialSell**, with the last HTTP status or error, including the receiver's own reason when it gave one (its `error.message`, e.g. `The server answered 400: The proposal is not valid: data.title is required.`). Each attempt is also logged by the server as one `[updates]` line, without headers, body or secrets. **Retry** or **Retry all failed** starts them again from attempt 1.
+- **Failed deliveries:** they are listed under **Settings → Webhook activity → Updates sent to SocialSell**, with the last HTTP status or error, including the receiver's own reason when it gave one (its `error.message`, e.g. `The server answered 400: The proposal is not valid: data.title is required.`). Each attempt is also logged by the server as one `[updates]` line, without headers, body or secrets. **Retry** or **Retry all failed** starts them again from attempt 1. **Retrying** lists those refused or unanswered at least once that will be tried again by themselves; the button tries one now.
+- **Replaced deliveries:** a failed update that a newer copy took over (a proposal, payment or service sent again) is kept in the log as *Replaced*. It is not counted as failed, and **Retry all failed** leaves it alone.
 - **Order:** updates about one ticket are delivered one at a time, in order; so are updates about one proposal. A ticket's updates never wait for a proposal's, or the other way round. If one keeps failing, later updates about that ticket wait behind it until it is delivered or fails; other tickets are not held up.
   - A failed update that is retried by hand arrives after later ones. Ignore a status change whose `sequence` is lower than the last one you applied to that ticket.
 - **At least once:** each update is sent by one worker at a time, and its outcome is recorded only by the worker that sent it. If CareBridge stops after SocialSell answered but before recording it, the update is sent again. The `id` and the body are the same, so store `id` and skip repeats.

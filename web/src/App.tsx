@@ -15,6 +15,7 @@ import { RoleDashboard } from './pages/RoleDashboards.tsx';
 import { LeadPage } from './pages/Lead.tsx';
 import { Leads } from './pages/Leads.tsx';
 import { SalesPerformance } from './pages/SalesPerformance.tsx';
+import { Messages } from './pages/Messages.tsx';
 import { Notifications } from './pages/Notifications.tsx';
 import { Reports } from './pages/Reports.tsx';
 import { Roles } from './pages/Roles.tsx';
@@ -78,6 +79,7 @@ export function App() {
           <Route path="audit" element={g('audit.view', <Audit />)} />
           <Route path="attendance" element={<AttendanceGuard />} />
           <Route path="settings" element={g('settings.manage', <Settings />)} />
+          <Route path="messages/:id?" element={<Messages />} />
           <Route path="notifications" element={<Notifications />} />
           <Route path="account" element={<Account />} />
           <Route path="*" element={<div><Empty icon={Compass} title="Page not found"><Link to="/" className="link">Go to the start page</Link></Empty></div>} />

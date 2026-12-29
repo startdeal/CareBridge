@@ -7,7 +7,8 @@
 // existing APIs, which stay the source of truth and the fallback when a stream is down.
 // The same streams tell Admins that someone punched in or out or asked for leave (signalAttendance), so their attendance screens reload,
 // and tell people that their own access has changed (signalAccess), so menus and pages follow without signing in again.
-// They also tell whoever may open a ticket that its files changed (signalTicket), so a ticket on screen follows SocialSell.
+// They also tell whoever may open a ticket that its files changed (signalTicket), so a ticket on screen follows SocialSell,
+// and the people in an internal conversation that it has a new message or was read (signalConversation).
 import pg from 'pg';
 import type { Request, Response } from 'express';
 import { config } from '../config.ts';
@@ -22,9 +23,10 @@ const PER_USER = 10; // open tabs per person; the oldest is closed beyond this
 const CHUNK = 100; // user IDs per NOTIFY; well under Postgres's 8000-byte payload limit
 
 type Db = Pick<Tx, '$executeRaw'>;
-type Message = { n?: string[]; s?: string[]; a?: string[]; p?: string[]; t?: string[]; ticketId?: string };
+type Message = { n?: string[]; s?: string[]; a?: string[]; p?: string[]; t?: string[]; ticketId?: string; c?: string[]; conversationId?: string };
+type About = Pick<Message, 'ticketId' | 'conversationId'>;
 
-async function send(db: Db, kind: Exclude<keyof Message, 'ticketId'>, userIds: string[], also: Pick<Message, 'ticketId'> = {}) {
+async function send(db: Db, kind: Exclude<keyof Message, keyof About>, userIds: string[], also: About = {}) {
   const ids = [...new Set(userIds)];
   for (let i = 0; i < ids.length; i += CHUNK) await db.$executeRaw`SELECT pg_notify(${CHANNEL}, ${JSON.stringify({ [kind]: ids.slice(i, i + CHUNK), ...also })})`;
 }
@@ -38,6 +40,9 @@ export const signalAttendance = (db: Db, userIds: string[]) => send(db, 'a', use
 
 /** The files of a ticket these people may open have changed. Says only which ticket: the browser reloads it through the API, which checks access. */
 export const signalTicket = (db: Db, ticketId: string, userIds: string[]) => send(db, 't', userIds, { ticketId });
+
+/** An internal conversation these people are in has changed: a message, someone read it, or its members. Says only which: the browser asks the API, which checks access. */
+export const signalConversation = (db: Db, conversationId: string, userIds: string[]) => send(db, 'c', userIds, { conversationId });
 
 /** What these people may do has changed (their role, or its permissions). Says only that: the browser asks the API again. */
 export const signalAccess = (db: Db, userIds: string[]) => send(db, 'p', userIds);
@@ -94,17 +99,17 @@ function scheduleAttendance(userIds: string[]) {
   }, COALESCE_MS);
 }
 
-/** Several files added or removed together reach each screen as one update per ticket. */
-const ticketsPending = new Map<string, Set<string>>();
-let ticketsTimer: NodeJS.Timeout | undefined;
-function scheduleTicket(ticketId: string, userIds: string[]) {
-  const ids = userIds.filter((id) => byUser.has(id));
+/** Several changes to one record at once (files of a ticket, messages of a conversation) reach each screen as one update. */
+const recordsPending = new Map<string, { event: 'ticket' | 'message'; id: string; people: Set<string> }>();
+let recordsTimer: NodeJS.Timeout | undefined;
+function scheduleRecord(event: 'ticket' | 'message', recordId: string, userIds: string[]) {
+  const ids = userIds.filter((id) => byUser.has(id)), key = `${event}:${recordId}`;
   if (!ids.length) return;
-  ticketsPending.set(ticketId, new Set([...(ticketsPending.get(ticketId) ?? []), ...ids]));
-  ticketsTimer ??= setTimeout(() => {
-    ticketsTimer = undefined;
-    for (const [ticket, people] of ticketsPending) for (const id of people) for (const s of byUser.get(id) ?? []) write(s, `event: ticket\ndata: ${JSON.stringify({ id: ticket })}\n\n`);
-    ticketsPending.clear();
+  recordsPending.set(key, { event, id: recordId, people: new Set([...(recordsPending.get(key)?.people ?? []), ...ids]) });
+  recordsTimer ??= setTimeout(() => {
+    recordsTimer = undefined;
+    for (const r of recordsPending.values()) for (const id of r.people) for (const s of byUser.get(id) ?? []) write(s, `event: ${r.event}\ndata: ${JSON.stringify({ id: r.id })}\n\n`);
+    recordsPending.clear();
   }, COALESCE_MS);
 }
 
@@ -132,7 +137,8 @@ function onMessage(m: pg.Notification) {
   try { msg = JSON.parse(m.payload) as Message; } catch { return; }
   if (msg.n) schedule(msg.n);
   if (msg.a) scheduleAttendance(msg.a);
-  if (msg.t && msg.ticketId) scheduleTicket(msg.ticketId, msg.t);
+  if (msg.t && msg.ticketId) scheduleRecord('ticket', msg.ticketId, msg.t);
+  if (msg.c && msg.conversationId) scheduleRecord('message', msg.conversationId, msg.c);
   if (msg.p) for (const id of msg.p) for (const s of byUser.get(id) ?? []) write(s, 'event: access\ndata: {}\n\n');
   if (msg.s) recheck(msg.s.flatMap((id) => [...(byUser.get(id) ?? [])])).catch((e: unknown) => console.error('live: session recheck failed', e));
 }
@@ -201,7 +207,7 @@ export async function stopLive() {
   clearTimeout(retryTimer);
   clearTimeout(flushTimer);
   clearTimeout(attendanceTimer);
-  clearTimeout(ticketsTimer);
+  clearTimeout(recordsTimer);
   clearInterval(heartbeat);
   for (const s of all()) end(s);
   const c = client;

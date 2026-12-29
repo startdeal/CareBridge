@@ -10,13 +10,13 @@ export const publicCustomer = (c: { id: string; socialSellAccountId: string | nu
 });
 
 export const publicTicketSelect = {
-  id: true, number: true, externalRef: true, subject: true, description: true, category: true, priority: true, status: true, assigneeId: true, module: true, resolution: true,
+  id: true, number: true, externalRef: true, subject: true, description: true, category: true, requestType: true, priority: true, status: true, assigneeId: true, module: true, resolution: true,
   createdAt: true, updatedAt: true, resolvedAt: true, closedAt: true, customer: { select: { id: true, socialSellAccountId: true } },
 } satisfies Prisma.TicketSelect;
 
 export const publicTicket = (t: Prisma.TicketGetPayload<{ select: typeof publicTicketSelect }>) => ({
   ticketNumber: t.number, externalTicketId: t.externalRef, customerExternalId: t.customer.socialSellAccountId, subject: t.subject, description: t.description,
-  category: t.category, priority: t.priority, status: externalStatus(t.status, !!t.assigneeId), module: t.module, resolution: t.resolution || null,
+  category: t.category, requestType: t.requestType, priority: t.priority, status: externalStatus(t.status, !!t.assigneeId), module: t.module, resolution: t.resolution || null,
   createdAt: t.createdAt, updatedAt: t.updatedAt, resolvedAt: t.resolvedAt, closedAt: t.closedAt,
 });
 

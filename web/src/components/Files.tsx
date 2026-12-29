@@ -24,12 +24,12 @@ const SHOWN = UPLOAD.maxFiles * 2;
 
 /** Files with their type and size; images can be previewed, every file downloaded. */
 /** showSource: say who added each file (the customer, or a team member). */
-export function FileList({ files, ticketId, showSource }: { files: FileInfo[]; ticketId: string; showSource?: boolean }) {
+export function FileList({ files, ticketId, href, showSource }: { files: FileInfo[]; showSource?: boolean } & ({ ticketId: string; href?: never } | { ticketId?: never; /** Where a file that is not on a ticket is. */ href: (f: FileInfo) => string })) {
   const [all, setAll] = useState(false);
   const [preview, setPreview] = useState<FileInfo | null>(null);
   if (!files.length) return null;
   const shown = all ? files : files.slice(0, SHOWN);
-  const url = (f: FileInfo) => `/api/tickets/${ticketId}/attachments/${f.id}`;
+  const url = href ?? ((f: FileInfo) => `/api/tickets/${ticketId}/attachments/${f.id}`);
   return (
     <div>
       <ul className="grid gap-2 sm:grid-cols-2">

@@ -61,7 +61,7 @@ describe('amounts in a currency without decimals', () => {
     refused(await admin.put(`/proposals/${inr}/status`, { status: 'SENT' }), 'estimatedPrice');
     expect((await admin.put(`/proposals/${yen.body.id}/status`, { status: 'SENT' })).status).toBe(200);
   });
-  it('are whole for services, fees and estimates; other currencies keep their decimals', async () => {
+  it('are whole for services and fees; other currencies keep their decimals', async () => {
     refused(await admin.post('/services', { name: 'Yen service', basePrice: 10.5, currency: 'JPY' }), 'basePrice');
     const s = await admin.post('/services', { name: 'Service', basePrice: 10.5, currency: 'USD' });
     expect(s.status, s.text).toBe(201);
@@ -71,10 +71,6 @@ describe('amounts in a currency without decimals', () => {
     const f = await admin.post('/payments/fees', { name: 'Fee', amount: 10.5, currency: 'KWD' });
     expect(f.status, f.text).toBe(201);
     refused(await admin.patch(`/payments/fees/${f.body.id}`, { currency: 'JPY' }), 'amount');
-    const t = (await admin.post('/tickets', { customerId, subject: 'T', description: 'D' })).body.number as string;
-    refused(await admin.put(`/tickets/${t}/estimate`, { amount: 10.5, currency: 'JPY' }), 'amount');
-    expect((await admin.put(`/tickets/${t}/estimate`, { amount: 10.5, currency: 'INR' })).status).toBe(200);
-    expect((await admin.put(`/tickets/${t}/estimate`, { amount: null })).status).toBe(200);
   });
 });
 
