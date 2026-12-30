@@ -23,7 +23,7 @@ export interface PermissionSpec {
   requires?: string;
   /** Role types besides General that may hold it. None unless said, so a new one never reaches them by accident. */
   roleTypes?: readonly Exclude<RoleType, 'GENERAL'>[];
-  /** Held by the built-in Admin role alone. No other role can be given it (`messages.bulk` can also be allowed for one person at a time). */
+  /** Held by the built-in Admin role alone. No other role can be given it. */
   adminOnly?: true;
 }
 const permissions = <const T extends Record<string, PermissionSpec>>(module: string, list: T) => ({ module, list });
@@ -47,8 +47,11 @@ const MODULES = [
     'leads.create': { feature: 'Lead records', action: 'Create', label: 'Create leads', description: 'Register new leads, owned by themselves', requires: 'leads.view', roleTypes: ['SALES'] },
     'leads.edit': { feature: 'Lead records', action: 'Edit', label: 'Work on leads', description: 'Change details and stage, log interactions and follow-ups on leads they can open. Needed to own leads', requires: 'leads.view', roleTypes: ['SALES'] },
     'leads.convert': { feature: 'Lead records', action: 'Edit', label: 'Convert leads', description: 'Turn a lead into a customer, reusing the customer record if one exists', requires: 'leads.view', roleTypes: ['SALES'] },
+    'leads.delete': { feature: 'Lead records', action: 'Delete', label: 'Delete leads', description: 'Permanently delete leads they own that are not converted. Admin can delete any lead', requires: 'leads.edit', roleTypes: ['SALES'] },
     'leads.assign': { feature: 'Assignment', action: 'Assign', label: 'Assign leads', description: 'Give leads to a sales person, or take them away', requires: 'leads.view', roleTypes: ['SALES'] },
     'leads.bulk_assign': { feature: 'Assignment', action: 'Assign', label: 'Assign leads in bulk', description: 'Give many leads to a sales person in one action', requires: 'leads.view', adminOnly: true },
+    'leads.import': { feature: 'Import', action: 'Create', label: 'Import leads', description: 'Add many leads from an Excel or CSV file, owned by themselves, and see and delete their own imports', requires: 'leads.create', roleTypes: ['SALES'] },
+    'leads.import_history': { feature: 'Import', action: 'Manage', label: 'Manage lead imports', description: 'See everyone\'s imports and delete the leads they added, and import leads for any sales person', requires: 'leads.view', adminOnly: true },
     'leads.targets': { feature: 'Sales targets', action: 'Manage', label: 'Set sales targets', description: 'Set and change monthly sales targets', requires: 'leads.view', adminOnly: true },
   }),
   permissions('Tickets', {
@@ -74,8 +77,9 @@ const MODULES = [
     'payments.refund': { action: 'Manage', label: 'Refund payments', description: 'Refund a customer\'s payment', adminOnly: true },
   }),
   permissions('Messages', {
-    // Direct messages and replies need no permission: everyone who can sign in has them.
-    'messages.bulk': { action: 'Manage', label: 'Bulk messaging', description: 'Create and manage message groups, and message many people at once. Admin can also allow it for one person at a time, on their Team page', adminOnly: true },
+    // Direct messages and replies need no permission: everyone who can sign in has them. Admin can also allow this one for
+    // a single person (User.bulkMessaging); either is enough, and neither takes the other away.
+    'messages.bulk': { action: 'Manage', label: 'Allow groups and bulk messages', description: 'Create and manage message groups, and message many people at once. Direct messages need no permission', roleTypes: ['DEVELOPER', 'SALES'] },
   }),
   permissions('Attendance', {
     'attendance.view_all': { feature: 'Records', action: 'View', label: 'View attendance', description: 'See everyone\'s attendance, punch photos, locations and leave. Sales and Developer roles always have their own', adminOnly: true },

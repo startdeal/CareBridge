@@ -1,11 +1,12 @@
 import { useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { CalendarClock, Check, CircleX, Handshake, Mail, MessageSquare, NotebookPen, Pencil, Phone, Presentation, UserRoundCheck } from 'lucide-react';
+import { CalendarClock, Check, CircleX, Handshake, Mail, MessageSquare, NotebookPen, Pencil, Phone, Presentation, Trash2, UserRoundCheck } from 'lucide-react';
 import { LEAD_INTERACTION_LABEL, LEAD_INTERACTIONS, LEAD_KIND_LABEL, LEAD_SOURCE_LABEL, LEAD_STAGE_LABEL, LOST_REASONS, OPEN_LEAD_STAGES, type LeadInteraction, type LeadStage } from '@sscc/shared';
 import { api, useAction, useGet, type Lead, type LeadMatches, type LeadRow, type Person } from '../api.ts';
-import { useCan } from '../session.tsx';
-import { Ago, Button, cx, Dialog, Empty, Field, fmtDate, FormDialog, LeadBadge, Load, localTimes, money, PageHeader, toast } from '../ui.tsx';
-import { FollowUp, fromLocalInput, LeadForm, toLocalInput } from './Leads.tsx';
+import { ContactButtons, PhoneLink } from '../LeadContact.tsx';
+import { useCan, useMe } from '../session.tsx';
+import { Ago, Button, cx, Dialog, Empty, Field, fmtDate, fmtTime, FormDialog, LeadBadge, Load, localTimes, money, PageHeader, toast, useConfirm } from '../ui.tsx';
+import { deleteWarning, FollowUp, fromLocalInput, LeadForm, toLocalInput } from './Leads.tsx';
 
 export function LeadPage() {
   const { ref } = useParams();
@@ -15,19 +16,23 @@ export function LeadPage() {
 const Heading = ({ children, action }: { children: ReactNode; action?: ReactNode }) => <div className="mb-2 flex items-center justify-between gap-3"><h2>{children}</h2>{action}</div>;
 
 function Detail({ l }: { l: Lead }) {
-  const can = useCan();
+  const can = useCan(), me = useMe(), go = useNavigate(), confirm = useConfirm();
   const [dialog, setDialog] = useState<'edit' | 'convert' | 'lost' | null>(null);
   const edit = can('leads.edit');
   const converted = !!l.convertedAt;
+  // One's own, unless it is converted; any for Admin. The server decides again.
+  const deletable = can('leads.delete') && (me.isAdmin || (l.owner?.id === me.id && !converted));
+  const remove = useAction(() => api.del(`/leads/${l.number}`), { done: 'Lead deleted', onDone: () => void go('/leads', { replace: true }) });
+  const askRemove = async () => { if (await confirm({ title: 'Delete 1 lead?', body: <><strong>{l.businessName}</strong> ({l.number}) is deleted. {deleteWarning(1, converted ? 1 : 0)}</>, confirm: 'Delete lead', danger: true })) remove.mutate(); };
   const rows: [string, ReactNode][] = [
     ['Contact person', l.contactName],
     ['Email', l.email ? <a key="e" className="hover:underline" href={`mailto:${l.email}`}>{l.email}</a> : '–'],
-    ['Phone', l.phone ? <a key="p" className="hover:underline" href={`tel:${l.phone.replace(/[^+\d]/g, '')}`}>{l.phone}</a> : '–'],
-    ['Business type', l.businessType || '–'], ['Lead source', LEAD_SOURCE_LABEL[l.source]],
+    ['Phone', l.phone ? <PhoneLink key="p" l={l} /> : '–'],
+    ['Place', l.place || '–'], ['Business type', l.businessType || '–'], ['Lead source', LEAD_SOURCE_LABEL[l.source]],
     ['Interested in', l.interestedIn || '–'], ['Expected deal value', l.expectedValue === null ? '–' : money(l.expectedValue, l.currency)],
     ...(l.kind !== 'NEW_BUSINESS' ? [['Type', LEAD_KIND_LABEL[l.kind]] as [string, ReactNode]] : []),
     ...(l.forCustomer ? [['For customer', l.forCustomer.visible ? <Link key="f" className="link" to={`/customers/${l.forCustomer.id}`}>{l.forCustomer.name}</Link> : l.forCustomer.name] as [string, ReactNode]] : []),
-    ['Last contacted', l.lastContactedAt ? <Ago key="c" d={l.lastContactedAt} /> : 'Not yet'],
+    ['Last contacted', l.lastContactedAt ? <span key="c">{fmtTime(l.lastContactedAt)} <span className="text-muted">(<Ago d={l.lastContactedAt} />)</span></span> : 'Not yet'],
     ['Registered', `${fmtDate(l.createdAt)}${l.createdBy ? ` by ${l.createdBy.name}` : ''}`],
   ];
   return (
@@ -35,10 +40,12 @@ function Detail({ l }: { l: Lead }) {
       <PageHeader back={{ to: '/leads', label: 'Leads' }} title={l.businessName}
         sub={<span className="flex flex-wrap items-center gap-2.5"><span className="num">{l.number}</span><LeadBadge s={l.stage} />{l.stage === 'LOST' && l.lostReason && <span className="text-muted">· {l.lostReason}</span>}</span>}
         actions={<>
+          {deletable && <Button icon={Trash2} busy={remove.isPending} onClick={() => void askRemove()}>Delete</Button>}
           {edit && <Button icon={Pencil} onClick={() => setDialog('edit')}>Edit</Button>}
           {can('leads.convert') && !converted && l.stage !== 'LOST' && <Button kind="primary" icon={UserRoundCheck} onClick={() => setDialog('convert')}>{l.forCustomer ? 'Mark as converted' : 'Convert to customer'}</Button>}
         </>} />
       <div className="space-y-8">
+        <ContactButtons l={l} labels />
         <Stages l={l} edit={edit} onLost={() => setDialog('lost')} />
         <div className="grid items-start gap-x-14 gap-y-10 xl:grid-cols-[minmax(0,1fr)_340px]">
           <div className="min-w-0 space-y-10">

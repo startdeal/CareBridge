@@ -3,16 +3,14 @@
 import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { ATTENDANCE_LIMITS as L, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_TIMINGS, LEAVE_HALVES, LEAVE_STATUSES, LEAVE_TYPES, LOCATION_ERRORS } from '@sscc/shared';
+import { ATTENDANCE_LIMITS as L, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_TIMINGS, LEAVE_HALVES, LEAVE_STATUSES, LEAVE_TYPES, LOCATION_ERRORS, LOCATION_PROBLEMS } from '@sscc/shared';
 import { config } from '../config.ts';
 import { AppError, forbidden, notFound } from '../lib/errors.ts';
 import { idField, pageFields, paged, paging, param, parse, required, text, timezone } from '../lib/http.ts';
 import { prisma } from '../lib/prisma.ts';
 import { requirePermission } from '../middleware/auth.ts';
 import { can } from '../services/context.ts';
-import {
-  addDays, adminRows, attendancePeople, cancelLeave, captureToken, checkAgainst, countPendingEarly, createRule, dayIn, decideEarlyCheckout, decideLeave, deleteRule, getHours, getOffice, hoursView, keepsAttendance, leaveSelect, leaveView, listPeople, listRules, myHistory, myToday, officeView, pendingEarlyCheckouts, punch, readPhoto, requestEarlyCheckout, requestLeave, setHours, setOffice, updateLeave, updateRule, withdrawLeave,
-} from '../services/attendance.ts';
+import { addDays, adminRows, attendancePeople, cancelLeave, captureToken, checkAgainst, countPendingEarly, createRule, dayIn, decideEarlyCheckout, decideLeave, deleteRule, getHours, getOffice, hoursView, keepsAttendance, leaveSelect, leaveView, listPeople, listRules, myHistory, myToday, officeView, pendingEarlyCheckouts, punch, readPhoto, requestEarlyCheckout, requestLeave, setHours, setOffice, updateLeave, updateRule, withdrawLeave, logLocationProblem } from '../services/attendance.ts';
 
 const employeeOnly = (req: Request, _res: Response, next: NextFunction) => { if (!keepsAttendance(req.auth)) throw forbidden('Attendance and leave are for Sales Executives and Developers.'); next(); };
 const seesAll = (a: Request['auth']) => can(a, 'attendance.view_all');
@@ -87,6 +85,14 @@ attendanceRouter.post('/location-check', employeeOnly, async (req, res) => {
   res.json(office ? { required: true, ...checkAgainst(office, b) } : { required: false });
 });
 
+/** The screen gave up finding a good enough location: noted in the server's log, to see why it fails on some devices. */
+const metres = z.number().min(0).max(100_000_000).optional();
+attendanceRouter.post('/location-report', employeeOnly, (req, res) => {
+  const b = parse(z.object({ reason: z.enum(LOCATION_PROBLEMS), accuracy: metres, firstAccuracy: metres, needed: metres, distance: metres, readings: z.number().int().min(0).max(1000), seconds: z.number().min(0).max(600) }).strict(), req.body);
+  logLocationProblem(req.auth, req.get('user-agent'), 'location not confirmed', b);
+  res.status(204).end();
+});
+
 /** Asks Admin to allow punching out before the working hours end. The reason is required. */
 attendanceRouter.post('/early-checkout', employeeOnly, async (req, res) => {
   res.status(201).json(await requestEarlyCheckout(req.auth, parse(z.object({
@@ -114,17 +120,19 @@ attendanceRouter.get('/punches/:id/photo', async (req, res) => {
 // ---------- Admin ----------
 /** The office area that punches must be made in. Only Admin reads or changes it. */
 attendanceRouter.get('/office', requirePermission('attendance.manage'), async (_req, res) => {
-  res.json({ office: await officeView(), limits: { radiusMin: L.officeRadiusMin, radiusMax: L.officeRadiusMax, maxAccuracy: L.locationMaxAccuracy } });
+  res.json({ office: await officeView(), limits: { radiusMin: L.officeRadiusMin, radiusMax: L.officeRadiusMax, accuracyMin: L.accuracyMin, accuracyMax: L.accuracyMax, maxAccuracy: L.locationMaxAccuracy } });
 });
 attendanceRouter.put('/office', requirePermission('attendance.manage'), async (req, res) => {
   const b = parse(z.object({
     latitude: z.number({ error: 'Enter a latitude' }).min(-90, 'Latitude is between -90 and 90').max(90, 'Latitude is between -90 and 90'),
     longitude: z.number({ error: 'Enter a longitude' }).min(-180, 'Longitude is between -180 and 180').max(180, 'Longitude is between -180 and 180'),
     radius: z.number({ error: 'Enter the radius in metres' }).int('Use whole metres').min(L.officeRadiusMin, `Use at least ${L.officeRadiusMin} m`).max(L.officeRadiusMax, `Use ${L.officeRadiusMax.toLocaleString('en')} m or less`),
+    // Left out by a page opened before this setting existed: then it stays as it is.
+    maxAccuracy: z.number({ error: 'Enter the accuracy in metres' }).int('Use whole metres').min(L.accuracyMin, `Use at least ${L.accuracyMin} m`).max(L.accuracyMax, `Use ${L.accuracyMax} m or less`).optional(),
   }).strict(), req.body);
   // Stored to 6 decimal places (about 10 cm), which is far finer than any phone's reading.
   const round = (n: number) => Math.round(n * 1e6) / 1e6;
-  res.json({ office: await setOffice(req.auth, { latitude: round(b.latitude), longitude: round(b.longitude), radius: b.radius }) });
+  res.json({ office: await setOffice(req.auth, { latitude: round(b.latitude), longitude: round(b.longitude), radius: b.radius, maxAccuracy: b.maxAccuracy }) });
 });
 
 /** Punch-in times: on time, late, and half day after that. Only Admin reads or changes them. */

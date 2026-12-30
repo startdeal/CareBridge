@@ -143,7 +143,7 @@ export interface LeadRow {
 }
 export interface LeadHistory { id: string; type: string; summary: string; body: string; actorName: string; createdAt: string }
 export interface Lead extends LeadRow {
-  requirements: string; lostReason: string; followUpNote: string; stageChangedAt: string; createdBy: { name: string } | null; convertedBy: { name: string } | null;
+  place: string; requirements: string; lostReason: string; followUpNote: string; stageChangedAt: string; createdBy: { name: string } | null; convertedBy: { name: string } | null;
   /** The customer it became. Counts are null where the person has no access to them; a customer they cannot open has no name or details. */
   customer: ({ id: string; name: string | null; company: string; email: string; accountManager: { name: string } | null; visible: boolean; tickets: number | null; openTickets: number | null; proposals: number | null; payments: number | null }) | null;
   history: LeadHistory[];
@@ -177,18 +177,18 @@ export type ConversationKind = 'DIRECT' | 'GROUP' | 'ANNOUNCEMENT';
 /** Someone who can be written to. */
 export interface Colleague { id: string; name: string; role: string; roleType: RoleType }
 export interface Member { id: string; name: string; role: string; isActive: boolean }
-export interface ConversationRow { id: string; kind: ConversationKind; title: string; person: { id: string; name: string; isActive: boolean } | null; unread: number; lastMessageAt: string; last: { sender: string; mine: boolean; body: string; files: number } | null }
+export interface ConversationRow { id: string; kind: ConversationKind; title: string; person: { id: string; name: string; isActive: boolean } | null; unread: number; lastMessageAt: string; last: { sender: string; mine: boolean; body: string; files: number; deleted: boolean } | null }
 export interface Conversation {
   id: string; kind: ConversationKind; title: string; audience: MessageAudience | null; createdBy: Person; /** The other person of a direct conversation. */ person: Member | null;
   /** Null for people who received an announcement: only its sender sees who else did. */ members: Member[] | null;
   lastSeq: number; readSeq: number; canPost: boolean; canManage: boolean;
 }
-export interface ChatMessage { id: string; seq: number; body: string; createdAt: string; sender: Person; mine: boolean; replyTo: { id: string; seq: number; sender: string; body: string; files: number } | null; files: FileInfo[]; /** Your own: how many of the people it went to have read it. */ read: { by: number; of: number } | null }
+export interface ChatMessage { id: string; seq: number; body: string; createdAt: string; editedAt: string | null; /** Its text, files and what it answered are no longer given to anyone. */ deleted: boolean; sender: Person; mine: boolean; replyTo: { id: string; seq: number; sender: string; body: string; files: number; deleted: boolean } | null; files: FileInfo[]; /** Your own: how many of the people it went to have read it. */ read: { by: number; of: number } | null }
 export interface FoundMessage { id: string; seq: number; createdAt: string; sender: string; mine: boolean; body: string; files: string[]; conversation: { id: string; kind: ConversationKind; title: string } }
 export interface Role { id: string; key: string | null; name: string; description: string; isSystem: boolean; type: RoleType; permissions: Permission[]; /** Stored but without effect: from a removed feature, or Admin's alone. */ kept: string[]; updatedAt: string; assignable: boolean; _count: { users: number } }
 /** Every permission the server has, new ones marked; and those it no longer has, which roles may still hold. */
 export interface PermissionList { permissions: (PermissionDef & { isNew: boolean; addedAt: string | null })[]; retired: { key: string; module: string; label: string; retiredAt: string | null }[] }
-export interface User { id: string; name: string; email: string; isActive: boolean; /** Allowed by Admin for this person. Admins always may. */ bulkMessaging: boolean; /** On the person's own page: whether you may change them (they have no more access than you). */ editable?: boolean; mustChangePassword: boolean; lastLoginAt: string | null; createdAt: string; role: { id: string; name: string; key: string | null }; _count: { assignedTickets: number } }
+export interface User { id: string; name: string; email: string; isActive: boolean; /** Groups and bulk messages, allowed by Admin for this person. Their role may allow it too. */ bulkMessaging: boolean; /** On the person's own page: whether you may change them (they have no more access than you). */ editable?: boolean; mustChangePassword: boolean; lastLoginAt: string | null; createdAt: string; role: { id: string; name: string; key: string | null; /** Whether the role allows groups and bulk messages. */ bulkMessaging: boolean }; _count: { assignedTickets: number } }
 export interface ManagerStat { id: string; name: string; isActive: boolean; assigned: number; open: number; urgent: number; completed: number; avgHours: number | null; avgFirstResponseHours: number | null; overdue: number; slaMet: number; slaMissed: number }
 export interface Breakdown { byStatus: { status: TicketStatus; count: number }[]; byPriority: { priority: Priority; count: number }[]; totals: { total: number; new: number; pending: number; inProgress: number; completed: number; urgent: number } }
 export type PaymentStatus = 'PENDING' | 'SUCCESSFUL' | 'FAILED' | 'REFUNDED';
@@ -232,9 +232,9 @@ export interface MyDay { date: string; state: AttendanceState; record: Attendanc
 export interface AttendanceRule { id: string; startDate: string; onTimeUntil: string; lateUntil: string; timeZone: string; state: 'in_force' | 'upcoming' | 'ended' }
 export interface AttendanceRules { rules: AttendanceRule[]; standard: { onTimeUntil: string; lateUntil: string }; today: string; timeZone: string }
 /** The office area punches must be made in (Admin only). */
-export interface OfficeSettings { office: { latitude: number; longitude: number; radius: number; updatedAt: string | null; updatedBy: { name: string } | null } | null; limits: { radiusMin: number; radiusMax: number; maxAccuracy: number } }
+export interface OfficeSettings { office: { latitude: number; longitude: number; radius: number; maxAccuracy: number; updatedAt: string | null; updatedBy: { name: string } | null } | null; limits: { radiusMin: number; radiusMax: number; accuracyMin: number; accuracyMax: number; /** Until Admin sets one. */ maxAccuracy: number } }
 /** Whether a location reading would be accepted at the office; the office's own position is not sent. */
-export type LocationCheck = { required: false } | { required: true; inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number };
+export type LocationCheck = { required: false } | { required: true; inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number; /** The accuracy this reading must have: maxAccuracy, or less near the edge of the area. */ needed: number };
 export interface AttendanceRow { key: string; date: string; state: AttendanceState; user: Employee; record: AttendanceRecord | null; leave: { id: string; type: LeaveType; half: LeaveHalf | null } | null }
 /** `half` is set for half a day off, and `days` is then 0.5. */
 export interface LeaveRequest { id: string; type: LeaveType; startDate: string; endDate: string; half: LeaveHalf | null; days: number; reason: string; status: LeaveStatus; decidedAt: string | null; decisionComment: string; createdAt: string; updatedAt: string; user: Employee; decidedBy: Person | null; /** Set once Admin cancelled the approved leave; the decision stays as it was. */ cancelledAt: string | null; cancelledBy: Person | null; cancelReason: string }

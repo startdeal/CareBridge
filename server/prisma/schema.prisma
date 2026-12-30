@@ -163,7 +163,8 @@ model User {
   passwordHash       String
   isActive           Boolean   @default(true)
   mustChangePassword Boolean   @default(false)
-  /// Allowed by Admin for this person: message groups and bulk messages. Admins always may.
+  /// Allowed by Admin for this person: message groups and bulk messages. Their role may allow it too (messages.bulk);
+  /// either is enough. Admins always may.
   bulkMessaging      Boolean   @default(false)
   failedLogins       Int       @default(0)
   lockedUntil        DateTime?
@@ -192,6 +193,7 @@ model User {
   createdLeads            Lead[]                    @relation("leadCreator")
   convertedLeads          Lead[]                    @relation("leadConverter")
   leadActivities          LeadActivity[]
+  leadImports             LeadImport[]
   salesTargets            SalesTarget[]
   attendance              Attendance[]
   leaveRequests           LeaveRequest[]            @relation("leaveRequester")
@@ -201,6 +203,7 @@ model User {
   startedConversations    Conversation[]
   conversations           ConversationParticipant[]
   sentMessages            ConversationMessage[]
+  messageChanges          ConversationMessageChange[]
 
   @@index([roleId])
 }
@@ -355,9 +358,14 @@ model Lead {
   customerId         String?
   convertedAt        DateTime?
   convertedById      String?
+  /// City or area.
+  place              String     @default("")
+  /// The import that created the lead, if one did.
+  importId           String?
   createdAt          DateTime   @default(now())
   updatedAt          DateTime   @updatedAt
 
+  import        LeadImport?    @relation(fields: [importId], references: [id])
   owner         User?          @relation("leadOwner", fields: [ownerId], references: [id])
   createdBy     User?          @relation("leadCreator", fields: [createdById], references: [id])
   convertedBy   User?          @relation("leadConverter", fields: [convertedById], references: [id])
@@ -372,6 +380,28 @@ model Lead {
   @@index([customerId])
   @@index([forCustomerId])
   @@index([email])
+  @@index([createdAt])
+  @@index([importId])
+}
+
+/// One confirmed import of leads from an Excel or CSV file. Kept when its leads are deleted; the file itself is not stored.
+model LeadImport {
+  id          String   @id @default(uuid())
+  /// IM-2026-00001
+  number      String   @unique
+  fileName    String
+  sheetName   String   @default("")
+  /// Rows in the file, and what became of them: imported + duplicates + invalid + excluded.
+  total       Int
+  imported    Int
+  duplicates  Int
+  invalid     Int
+  excluded    Int
+  createdById String
+  createdAt   DateTime @default(now())
+  createdBy   User     @relation(fields: [createdById], references: [id])
+  leads       Lead[]
+
   @@index([createdAt])
 }
 
@@ -1289,16 +1319,45 @@ model ConversationMessage {
   clientId       String
   replyToId      String?
   createdAt      DateTime     @default(now())
+  /// When the sender last changed it. body is the current text; earlier ones are in ConversationMessageChange.
+  editedAt       DateTime?
+  /// Deleted by its sender. The row, its text and its files stay, but the app no longer gives them to anyone.
+  deletedAt      DateTime?
   conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   sender         User         @relation(fields: [senderId], references: [id])
 
   replyTo ConversationMessage?  @relation("messageReply", fields: [replyToId], references: [id])
   replies ConversationMessage[] @relation("messageReply")
   files   ConversationFile[]
+  changes ConversationMessageChange[]
 
   @@unique([conversationId, seq])
   @@unique([conversationId, senderId, clientId])
   @@index([replyToId])
+}
+
+enum MessageChangeKind {
+  EDITED
+  DELETED
+}
+
+/// The history of a message: one row for each edit and for the deletion, never changed afterwards. Who wrote the message
+/// and when is on the message itself. No screen or API shows it.
+model ConversationMessageChange {
+  id          String              @id @default(uuid())
+  messageId   String
+  kind        MessageChangeKind
+  /// The text before this change; for the first edit, the original.
+  bodyBefore  String
+  /// The text after an edit. Null for a deletion.
+  bodyAfter   String?
+  /// Who edited or deleted it.
+  changedById String
+  createdAt   DateTime            @default(now())
+  message     ConversationMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  changedBy   User                @relation(fields: [changedById], references: [id])
+
+  @@index([messageId])
 }
 
 model ConversationFile {

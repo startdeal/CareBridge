@@ -18,10 +18,10 @@ const MIME: Record<string, string> = {
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
-const ext = (name: string) => path.extname(name).slice(1).toLowerCase();
+export const ext = (name: string) => path.extname(name).slice(1).toLowerCase();
 
 /** The content must match the extension; the browser-supplied type is never trusted. */
-function contentMatches(e: string, head: Buffer) {
+export function contentMatches(e: string, head: Buffer) {
   const hex = head.toString('hex');
   switch (e) {
     case 'png': return hex.startsWith('89504e470d0a1a0a');
@@ -36,7 +36,7 @@ function contentMatches(e: string, head: Buffer) {
   }
 }
 
-function cleanName(raw: string, latin1 = true) {
+export function cleanName(raw: string, latin1 = true) {
   const utf8 = latin1 ? Buffer.from(raw, 'latin1').toString('utf8') : raw; // multipart names arrive as latin1
   const name = utf8.includes('�') ? raw : utf8;
   return name.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').slice(-150) || 'file';

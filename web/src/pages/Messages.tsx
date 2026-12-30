@@ -2,10 +2,11 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { NavLink, useNavigate, useParams, useSearchParams } from 'react-router';
 import { useInfiniteQuery } from '@tanstack/react-query';
-import { ChevronLeft, CornerUpLeft, Lock, Megaphone, MessagesSquare, Pencil, Send, SquarePen, Trash2, UserPlus, Users as UsersIcon, X } from 'lucide-react';
+import { Ban, ChevronLeft, CornerUpLeft, EllipsisVertical, Lock, Megaphone, MessagesSquare, Pencil, Send, SquarePen, Trash2, UserPlus, Users as UsersIcon, X } from 'lucide-react';
 import { MESSAGE_AUDIENCE_LABEL, MESSAGE_AUDIENCES, MESSAGE_MAX, type MessageAudience } from '@sscc/shared';
 import { api, ApiError, queryClient, useAction, useGet, withQuery, type ChatMessage, type Colleague, type Conversation, type ConversationKind, type ConversationRow, type FileInfo, type FoundMessage, type Member, type Page } from '../api.ts';
 import { FileList, FilePicker, withFiles } from '../components/Files.tsx';
+import { useDismiss } from '../Layout.tsx';
 import { useLive } from '../live.ts';
 import { useCan, useMe } from '../session.tsx';
 import { Ago, Avatar, Button, cx, Dialog, Empty, ErrorState, Field, fmtTime, FormDialog, Load, Loading, SearchBox, Tag, useConfirm } from '../ui.tsx';
@@ -14,8 +15,13 @@ import { Ago, Avatar, Button, cx, Dialog, Empty, ErrorState, Field, fmtTime, For
 const newId = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, '0')).join('');
 /** What is typed but not sent, kept while moving between conversations (until the page is closed). */
 const drafts = new Map<string, string>();
+/** A bulk message being answered, by the direct conversation the answer is written in, until it is sent or cancelled or that conversation is left. */
+const bulkReplies = new Map<string, ChatMessage>();
 const fileUrl = (f: FileInfo) => `/api/messages/files/${f.id}`;
 const filesText = (n: number) => (n === 1 ? '1 file' : `${n} files`);
+const DELETED = 'This message was deleted';
+/** One line for a message in the list or in a reply. */
+const brief = (m: { body: string; files: number; deleted: boolean }) => (m.deleted ? DELETED : m.body || filesText(m.files));
 
 const KIND_ICON = { GROUP: UsersIcon, ANNOUNCEMENT: Megaphone };
 function Mark({ kind, name, size = 36 }: { kind: ConversationKind; name: string; size?: number }) {
@@ -69,7 +75,7 @@ function ConversationList({ q }: { q: string }) {
             <Mark kind={c.kind} name={c.title} />
             <span className="min-w-0 flex-1">
               <span className="flex items-baseline gap-2"><span className={cx('min-w-0 flex-1 truncate', c.unread ? 'font-semibold' : 'font-medium')}>{c.title}</span><Ago d={c.lastMessageAt} className="shrink-0 text-xs text-muted" /></span>
-              <span className="flex items-center gap-2"><span className={cx('min-w-0 flex-1 truncate text-sm', c.unread ? 'text-ink' : 'text-muted')}>{c.last ? `${c.last.mine ? 'You: ' : c.kind === 'GROUP' ? `${c.last.sender}: ` : ''}${c.last.body || filesText(c.last.files)}` : 'No messages yet'}</span>
+              <span className="flex items-center gap-2"><span className={cx('min-w-0 flex-1 truncate text-sm', c.unread ? 'text-ink' : 'text-muted')}>{c.last ? `${c.last.mine ? 'You: ' : c.kind === 'GROUP' ? `${c.last.sender}: ` : ''}${brief(c.last)}` : 'No messages yet'}</span>
                 {c.unread > 0 && <span className="num shrink-0 rounded-full bg-primary px-1.5 text-[11px] leading-[18px] font-semibold text-on-primary">{c.unread > 99 ? '99+' : c.unread}<span className="sr-only"> unread</span></span>}</span>
             </span>
           </NavLink>
@@ -118,7 +124,9 @@ function Thread({ id }: { id: string }) {
     getNextPageParam: (last) => (last.more ? last.items.at(-1)!.seq : undefined),
   });
   const found = useGet<{ items: ChatMessage[] }>(at ? withQuery(url, { around: at }) : null);
-  const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
+  const [replyTo, setReply] = useState<ChatMessage | null>(bulkReplies.get(id) ?? null);
+  const setReplyTo = (m: ChatMessage | null) => { bulkReplies.delete(id); setReply(m); };
+  useEffect(() => () => { bulkReplies.delete(id); }, [id]);
   const [panel, setPanel] = useState<'members' | ChatMessage | null>(null);
   const box = useRef<HTMLDivElement>(null);
   const latest = useCallback(() => { setSp({}, { replace: true }); box.current?.scrollTo({ top: 0 }); }, [setSp]);
@@ -141,6 +149,7 @@ function Thread({ id }: { id: string }) {
   if (!conv.data || !pages.data) { const e = conv.error ?? pages.error; return e ? <ErrorState error={e} retry={() => { void conv.refetch(); void pages.refetch(); }} /> : <Loading />; }
   const c = conv.data, shown = (at ? found.data?.items ?? [] : pages.data.pages.flatMap((p) => p.items)).toReversed();
   const count = c.members?.length ?? 0;
+  const answering = replyTo && !shown.find((m) => m.id === replyTo.id)?.deleted ? replyTo : null; // deleted while a reply was being written
   return (
     <>
       <header className="flex shrink-0 items-center gap-3 border-b border-line pb-3">
@@ -159,10 +168,10 @@ function Thread({ id }: { id: string }) {
           {!at && pages.hasNextPage && <div className="mb-3 text-center"><Button sm kind="ghost" busy={pages.isFetchingNextPage} onClick={() => void pages.fetchNextPage()}>Show earlier messages</Button></div>}
           {at && found.error ? <ErrorState error={found.error} /> : at && !found.data ? <Loading rows={4} /> : null}
           {!shown.length && !at && <p className="py-6 text-center text-muted">{c.canPost ? 'No messages yet. Write the first one below.' : 'No messages yet.'}</p>}
-          <ol>{shown.map((m, i) => <Bubble key={m.id} m={m} prev={shown[i - 1]} c={c} target={m.seq === at} onReply={c.canPost ? () => setReplyTo(m) : undefined} onReaders={() => setPanel(m)} />)}</ol>
+          <ol>{shown.map((m, i) => <Bubble key={m.id} m={m} prev={shown[i - 1]} c={c} target={m.seq === at} onReply={c.canPost && !m.deleted ? () => setReplyTo(m) : undefined} onReaders={() => setPanel(m)} />)}</ol>
         </div>
       </div>
-      {c.canPost ? <Composer c={c} replyTo={replyTo} onCancelReply={() => setReplyTo(null)} onSent={() => { setReplyTo(null); latest(); }} /> : <CannotPost c={c} />}
+      {c.canPost ? <Composer c={c} replyTo={answering} onCancelReply={() => setReplyTo(null)} onSent={() => { setReplyTo(null); latest(); }} /> : <CannotPost c={c} last={pages.data.pages.flatMap((p) => p.items).find((m) => !m.deleted)} />}
       {panel === 'members' && <GroupPanel c={c} onClose={() => setPanel(null)} />}
       {panel && panel !== 'members' && <Readers id={id} m={panel} onClose={() => setPanel(null)} />}
     </>
@@ -174,9 +183,47 @@ const day = new Intl.DateTimeFormat(undefined, { weekday: 'long', day: 'numeric'
 const sameDay = (a: string, b: string) => new Date(a).toDateString() === new Date(b).toDateString();
 const dayName = (d: string) => (sameDay(d, new Date().toISOString()) ? 'Today' : sameDay(d, new Date(Date.now() - 86_400_000).toISOString()) ? 'Yesterday' : day.format(new Date(d)));
 
+/** What one can do with one's own message, behind the three dots. The server checks whose it is. */
+function MessageMenu({ onEdit, onDelete }: { onEdit?: () => void; onDelete: () => void }) {
+  const [open, setOpen] = useState(false);
+  const ref = useDismiss(open, () => setOpen(false));
+  const item = 'flex w-full items-center gap-2.5 px-4 py-2 text-left text-sm text-ink hover:bg-hover', pick = (f: () => void) => () => { setOpen(false); f(); };
+  return (
+    <div className="relative" ref={ref}>
+      <button type="button" aria-label="Message options" title="Message options" aria-expanded={open} onClick={() => setOpen(!open)} className="grid size-7 place-items-center rounded-md hover:bg-hover hover:text-ink"><EllipsisVertical size={15} /></button>
+      {/* Upwards: below the newest message there is no room. */}
+      {open && <div className="menu absolute right-0 bottom-8 z-30 w-36 overflow-hidden py-1.5">
+        {onEdit && <button type="button" className={item} onClick={pick(onEdit)}><Pencil size={15} />Edit</button>}
+        <button type="button" className={cx(item, 'text-urgent-text')} onClick={pick(onDelete)}><Trash2 size={15} />Delete</button>
+      </div>}
+    </div>
+  );
+}
+
+function EditMessage({ m, conversationId, onClose }: { m: ChatMessage; conversationId: string; onClose: () => void }) {
+  const [body, setBody] = useState(m.body);
+  const input = useRef<HTMLTextAreaElement>(null);
+  const save = useAction(() => api.patch(`/messages/conversations/${conversationId}/messages/${m.id}`, { body }), { quiet: true, onDone: onClose });
+  const ready = (!!body.trim() || m.files.length > 0) && !save.isPending;
+  const submit = () => { if (!ready) return; if (body.trim() === m.body) onClose(); else save.mutate(); };
+  useEffect(() => { const t = input.current; t?.focus(); t?.setSelectionRange(t.value.length, t.value.length); }, []);
+  return (
+    <form className="w-[min(420px,70vw)] max-w-full" onSubmit={(e) => { e.preventDefault(); submit(); }}>
+      <textarea ref={input} aria-label="Edit message" rows={2} maxLength={MESSAGE_MAX} value={body} onChange={(e) => setBody(e.target.value)} className="input max-h-48 [field-sizing:content]"
+        onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); onClose(); } if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing && enterSends()) { e.preventDefault(); submit(); } }} />
+      {save.error && <p role="alert" className="mt-1.5 text-sm text-urgent-text">{save.error.fields.body ?? save.error.message}</p>}
+      <div className="mt-2 flex justify-end gap-2"><Button kind="ghost" sm onClick={onClose}>Cancel</Button><Button kind="primary" sm type="submit" busy={save.isPending} disabled={!ready}>Save</Button></div>
+    </form>
+  );
+}
+
 function Bubble({ m, prev, c, target, onReply, onReaders }: { m: ChatMessage; prev?: ChatMessage; c: Conversation; target: boolean; onReply?: () => void; onReaders: () => void }) {
   const ref = useRef<HTMLLIElement>(null);
   useLayoutEffect(() => { if (target) ref.current?.scrollIntoView({ block: 'center' }); }, [target]);
+  const confirm = useConfirm(), [editing, setEditing] = useState(false);
+  const del = useAction(() => api.del(`/messages/conversations/${c.id}/messages/${m.id}`), { done: 'Message deleted' });
+  const askDelete = async () => { if (await confirm({ title: 'Delete this message?', body: `Everyone in this conversation will see “${DELETED}” instead${m.files.length ? ', and its files can no longer be opened' : ''}. You cannot undo this.`, confirm: 'Delete', danger: true })) del.mutate(); };
+  const edits = editing && !m.deleted; // it may be deleted in another window meanwhile
   const newDay = !prev || !sameDay(prev.createdAt, m.createdAt), run = !newDay && prev?.sender.id === m.sender.id;
   return (
     <li ref={ref}>
@@ -185,15 +232,19 @@ function Bubble({ m, prev, c, target, onReply, onReaders }: { m: ChatMessage; pr
         {!m.mine && !run && c.kind !== 'DIRECT' && <p className="mb-1 text-sm font-medium">{m.sender.name}</p>}
         {m.mine && <span className="sr-only">You wrote:</span>}
         <div className={cx('max-w-[min(68ch,88%)] min-w-0 rounded-lg border px-3 py-2', m.mine ? 'border-transparent bg-accent-soft' : 'border-line bg-surface', target && 'ring-2 ring-primary')}>
-          {m.replyTo && <p className="mb-1.5 border-l-2 border-line-strong pl-2 text-sm text-muted"><span className="font-medium">{m.replyTo.sender}</span><span className="line-clamp-2 break-words">{m.replyTo.body || filesText(m.replyTo.files)}</span></p>}
-          {m.body && <p className="break-words whitespace-pre-wrap">{m.body}</p>}
+          {m.deleted && <p className="text-muted italic"><Ban size={14} aria-hidden className="mr-1.5 inline align-[-2px]" />{DELETED}</p>}
+          {m.replyTo && <p className="mb-1.5 border-l-2 border-line-strong pl-2 text-sm text-muted"><span className="font-medium">{m.replyTo.sender}</span><span className="line-clamp-2 break-words">{brief(m.replyTo)}</span></p>}
+          {edits ? <EditMessage m={m} conversationId={c.id} onClose={() => setEditing(false)} /> : m.body && <p className="break-words whitespace-pre-wrap">{m.body}</p>}
           {m.files.length > 0 && <div className={cx('w-[min(420px,70vw)] max-w-full [&_ul]:grid-cols-1', m.body && 'mt-2')}><FileList files={m.files} href={fileUrl} /></div>}
         </div>
-        <p className="mt-0.5 flex items-center gap-2 px-1 text-xs text-muted">
+        <div className="mt-0.5 flex min-h-7 items-center gap-2 px-1 text-xs text-muted">
           <time dateTime={m.createdAt} title={fmtTime(m.createdAt)}>{clock.format(new Date(m.createdAt))}</time>
-          {m.read && (c.kind === 'DIRECT' ? <span>{m.read.by ? 'Read' : 'Sent'}</span> : m.read.of > 0 && <button className="hover:text-ink hover:underline" onClick={onReaders}>Read by {m.read.by} of {m.read.of}</button>)}
+          {m.editedAt && <span title={`Edited ${fmtTime(m.editedAt)}`}>Edited</span>}
+          {m.read && !m.deleted && (c.kind === 'DIRECT' ? <span>{m.read.by ? 'Read' : 'Sent'}</span> : m.read.of > 0 && <button className="hover:text-ink hover:underline" onClick={onReaders}>Read by {m.read.by} of {m.read.of}</button>)}
           {onReply && <button className="font-medium hover:text-ink hover:underline" onClick={onReply} aria-label={`Reply to ${m.mine ? 'your message' : m.sender.name}`}>Reply</button>}
-        </p>
+          {/* A bulk message goes to everyone who got it, so changing its text takes the permission to send one. */}
+          {m.mine && !m.deleted && !edits && <MessageMenu onEdit={c.kind !== 'ANNOUNCEMENT' || c.canPost ? () => setEditing(true) : undefined} onDelete={() => void askDelete()} />}
+        </div>
       </div>
     </li>
   );
@@ -224,9 +275,10 @@ function Composer({ c, replyTo, onCancelReply, onSent }: { c: Conversation; repl
   );
 }
 
-function CannotPost({ c }: { c: Conversation }) {
+function CannotPost({ c, last }: { c: Conversation; /** The newest message in it. */ last?: ChatMessage }) {
   const me = useMe();
-  const open = useOpenDirect((id) => { if (!drafts.has(id)) drafts.set(id, `Re: ${c.title}\n`); });
+  // The answer carries which message it is to, as any reply does, so nothing is written into the box.
+  const open = useOpenDirect((id) => { if (last) bulkReplies.set(id, last); });
   const from = c.createdBy;
   if (c.kind !== 'ANNOUNCEMENT') return <p className="shrink-0 border-t border-line py-4 text-muted">{c.title} no longer has an active account, so nothing can be sent. The conversation is kept.</p>;
   if (from.id === me.id) return <p className="shrink-0 border-t border-line py-4 text-muted">You no longer have the bulk messaging permission, so you cannot add to this.</p>;

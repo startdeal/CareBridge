@@ -18,17 +18,18 @@ export function OfficeLocation() {
 
 function OfficeForm({ d, map }: { d: OfficeSettings; map: MapConfig | undefined }) {
   const o = d.office, lim = d.limits;
-  const stored = () => ({ latitude: o ? String(o.latitude) : '', longitude: o ? String(o.longitude) : '', radius: String(o?.radius ?? 200) });
+  const stored = () => ({ latitude: o ? String(o.latitude) : '', longitude: o ? String(o.longitude) : '', radius: String(o?.radius ?? 200), accuracy: String(o?.maxAccuracy ?? lim.maxAccuracy) });
   const storedView = (): MapView => (o ? { lat: o.latitude, lon: o.longitude, z: zoomFor(o.latitude, o.radius, MAP_HEIGHT, map?.maxZoom ?? 19) } : { lat: 20, lon: 0, z: 2 });
   // A saved office is shown as it is; Edit opens the form. With none saved yet, the form is open from the start.
   const [editing, setEditing] = useState(!o);
   const [v, set] = useState(stored);
   const [view, setView] = useState<MapView>(storedView);
   const [here, setHere] = useState<{ s: 'finding' } | { s: 'ok'; accuracy: number } | { s: 'error'; message: string } | null>(null);
-  const lat = coord(v.latitude, 90), lon = coord(v.longitude, 180), radius = Number(v.radius);
+  const lat = coord(v.latitude, 90), lon = coord(v.longitude, 180), radius = Number(v.radius), accuracy = Number(v.accuracy);
   const radiusOk = Number.isInteger(radius) && radius >= lim.radiusMin && radius <= lim.radiusMax;
+  const accuracyOk = Number.isInteger(accuracy) && accuracy >= lim.accuracyMin && accuracy <= lim.accuracyMax;
   const point = lat !== null && lon !== null ? { lat, lon } : null;
-  const changed = !o || o.latitude !== lat || o.longitude !== lon || o.radius !== radius;
+  const changed = !o || o.latitude !== lat || o.longitude !== lon || o.radius !== radius || o.maxAccuracy !== accuracy;
 
   const place = (p: { lat: number; lon: number }) => set((x) => ({ ...x, latitude: p.lat.toFixed(6), longitude: p.lon.toFixed(6) }));
   const centre = (p: { lat: number; lon: number }, r = radiusOk ? radius : 200) => setView({ lat: p.lat, lon: p.lon, z: zoomFor(p.lat, r, MAP_HEIGHT, map?.maxZoom ?? 19) });
@@ -42,7 +43,7 @@ function OfficeForm({ d, map }: { d: OfficeSettings; map: MapConfig | undefined 
     );
   };
   const cancel = () => { set(stored()); setView(storedView()); setHere(null); save.reset(); setEditing(false); };
-  const save = useAction(() => api.put<OfficeSettings>('/attendance/office', { latitude: lat, longitude: lon, radius }), { done: 'Office location saved', quiet: true });
+  const save = useAction(() => api.put<OfficeSettings>('/attendance/office', { latitude: lat, longitude: lon, radius, maxAccuracy: accuracy }), { done: 'Office location saved', quiet: true });
   const e = save.error?.fields ?? {};
   const link = o && mapLink(map, o.latitude, o.longitude);
 
@@ -56,6 +57,7 @@ function OfficeForm({ d, map }: { d: OfficeSettings; map: MapConfig | undefined 
               Office at {o.latitude.toFixed(6)}, {o.longitude.toFixed(6)}
               {link && <> · <a className="link" href={link} target="_blank" rel="noopener">Open in map</a></>}
             </p>
+            <p className="text-sm text-muted">Required accuracy: within {o.maxAccuracy.toLocaleString()} m</p>
             {o.updatedAt && <p className="text-sm text-muted">Last changed {fmtTime(o.updatedAt)}{o.updatedBy && ` by ${o.updatedBy.name}`}</p>}
             {editing && <p className="text-sm font-medium text-wait">Editing: nothing changes until you save.</p>}
           </div>
@@ -92,10 +94,14 @@ function OfficeForm({ d, map }: { d: OfficeSettings; map: MapConfig | undefined 
           <Field label="Permitted radius (metres)" required error={e.radius} hint={`${lim.radiusMin.toLocaleString()} to ${lim.radiusMax.toLocaleString()} m. Phone locations are often off by 10–50 m, so leave some room.`}>
             {(p) => <input {...p} type="number" className="input num" min={lim.radiusMin} max={lim.radiusMax} step={10} value={v.radius} onChange={(x) => set({ ...v, radius: x.target.value })} />}
           </Field>
+          <Field label="Required accuracy (metres)" required error={e.maxAccuracy} hint={`${lim.accuracyMin} to ${lim.accuracyMax} m, apart from the radius. Phones usually reach 10–30 m. Laptops have no GPS and often reach only 100–250 m.`}>
+            {(p) => <input {...p} type="number" className="input num" min={lim.accuracyMin} max={lim.accuracyMax} step={10} value={v.accuracy} onChange={(x) => set({ ...v, accuracy: x.target.value })} />}
+          </Field>
+          {accuracyOk && accuracy > lim.maxAccuracy && <p className="text-sm text-muted">A location less precise than {lim.maxAccuracy} m will count only if the person is inside the radius even when it is wrong by that much.{radiusOk && radius < accuracy + lim.maxAccuracy && ' With this small a radius, few of them will.'}</p>}
           {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
-          <p className="text-sm text-muted">Applies from the next punch of every employee, in and out. A reading less precise than {lim.maxAccuracy} m is refused. Days already recorded are not changed.</p>
+          <p className="text-sm text-muted">Applies from the next punch of every employee, in and out. {accuracyOk && <>A location less precise than {accuracy} m is refused. </>} Days already recorded are not changed.</p>
           <div className="flex flex-wrap gap-2">
-            <Button kind="primary" type="submit" busy={save.isPending} disabled={!point || !radiusOk || !changed}>{o ? 'Save changes' : 'Save office location'}</Button>
+            <Button kind="primary" type="submit" busy={save.isPending} disabled={!point || !radiusOk || !accuracyOk || !changed}>{o ? 'Save changes' : 'Save office location'}</Button>
             {o && <Button kind="ghost" onClick={cancel} disabled={save.isPending}>Cancel</Button>}
           </div>
         </form>}

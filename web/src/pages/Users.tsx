@@ -23,7 +23,7 @@ export function Users() {
             <tbody>{l.map((u) => (
               <RowLink key={u.id} to={`/users/${u.id}`}>
                 <td className="td"><span className="flex items-center gap-3"><Avatar name={u.name} size={32} /><span className="min-w-0"><Link to={`/users/${u.id}`} className="block font-medium">{u.name}</Link><span className="block text-sm break-all text-muted">{u.email}</span></span></span></td>
-                <td className="td whitespace-nowrap">{u.role.name}{u.bulkMessaging && u.role.key !== ADMIN_ROLE_KEY && <span className="block text-sm text-muted">Bulk messaging</span>}</td>
+                <td className="td whitespace-nowrap">{u.role.name}{(u.bulkMessaging || u.role.bulkMessaging) && u.role.key !== ADMIN_ROLE_KEY && <span className="block text-sm text-muted">Bulk messaging</span>}</td>
                 <td className="td"><ActiveBadge active={u.isActive} /></td>
                 <td className="td hidden whitespace-nowrap text-muted sm:table-cell">{u.lastLoginAt ? <Ago d={u.lastLoginAt} /> : 'Never'}</td>
               </RowLink>
@@ -77,10 +77,11 @@ function ResetPassword({ user, onClose }: { user: User; onClose: () => void }) {
   );
 }
 
-/** Admin allows bulk messaging person by person; no role comes with it. */
+/** The person's own permission. Their role may give the same one: either is enough, and neither takes the other away. */
 function BulkMessaging({ u }: { u: User }) {
   const always = u.role.key === ADMIN_ROLE_KEY;
-  const save = useAction((allowed: boolean) => api.put(`/users/${u.id}/bulk-messaging`, { allowed }), { done: u.bulkMessaging ? 'Bulk messaging turned off' : 'Bulk messaging allowed' });
+  const byRole = !always && u.role.bulkMessaging;
+  const save = useAction((allowed: boolean) => api.put(`/users/${u.id}/bulk-messaging`, { allowed }), { done: !u.bulkMessaging ? 'Bulk messaging allowed' : byRole ? `Turned off here; still allowed by the ${u.role.name} role` : 'Bulk messaging turned off' });
   return (
     <section className="mb-10 max-w-[70ch]">
       <h2 className="mb-3">Bulk messaging permission</h2>
@@ -88,6 +89,7 @@ function BulkMessaging({ u }: { u: User }) {
         <input type="checkbox" className="mt-1 size-4 shrink-0" checked={always || u.bulkMessaging} disabled={always || save.isPending} onChange={(e) => save.mutate(e.target.checked)} />
         <span><span className="font-medium">Allow groups and bulk messages</span><span className="block text-sm text-muted">{always ? 'Admins can always do this.' : `Lets ${u.name} create and manage message groups, and message all Developers, all Sales Executives or everyone at once. Direct messages need no permission.`}</span></span>
       </label>
+      {byRole && <p className="mt-3 text-sm">{u.name} {u.bulkMessaging ? 'also has this' : 'already has this'} from the {u.role.name} role. <span className="text-muted">{u.bulkMessaging ? 'Unticking the box does not take away what the role gives; to do that, edit the role.' : 'Tick the box only if they should keep it when the role changes. To take it away, edit the role.'}</span></p>}
     </section>
   );
 }

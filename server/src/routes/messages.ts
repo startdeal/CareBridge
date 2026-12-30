@@ -54,6 +54,16 @@ messagesRouter.post('/conversations/:id/messages', async (req, _res, next) => {
   res.status(added ? 201 : 200).json(m);
 }));
 
+/** One's own messages only (services/messages.ts). A deleted message stays stored and shows as deleted. */
+messagesRouter.patch('/conversations/:id/messages/:messageId', async (req, res) => {
+  await messages.editMessage(req.auth, param(req, 'id'), param(req, 'messageId'), parse(z.object({ body: text(MESSAGE_MAX) }).strict(), req.body).body);
+  res.json({ ok: true });
+});
+messagesRouter.delete('/conversations/:id/messages/:messageId', async (req, res) => {
+  await messages.deleteMessage(req.auth, param(req, 'id'), param(req, 'messageId'));
+  res.json({ ok: true });
+});
+
 messagesRouter.post('/groups', bulk, async (req, res) => {
   const r = await messages.createGroup(req.auth, parse(z.object({ name: required(80, 'Group name'), userIds: people, clientId }), req.body));
   res.status(r.created ? 201 : 200).json({ id: r.id });

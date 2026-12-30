@@ -175,18 +175,77 @@ describe('unread counts and read status', () => {
 describe('the bulk messaging permission', () => {
   const tries = (c: Client, id = 'x') => [group(c, 'Mine', [dev1]), announce(c, {}), c.patch(`/messages/groups/${id}`, { name: 'Mine' }), c.post(`/messages/groups/${id}/members`, { userIds: [dev2.id] }), c.delete(`/messages/groups/${id}/members/${dev2.id}`)];
 
-  it('is Admin\'s, no role\'s, and off for everyone else until Admin allows it for that person', async () => {
+  it('is Admin\'s, and off for everyone else until Admin allows it', async () => {
     expect((await admin.get('/auth/me')).body.permissions).toContain('messages.bulk');
     for (const c of [manager, d1, s1]) {
       expect((await c.get('/auth/me')).body.permissions).not.toContain('messages.bulk');
       for (const r of await Promise.all(tries(c))) expect(r.status).toBe(403);
     }
     expect(await prisma.conversation.count()).toBe(0);
-    // No role can be given it, and one that has it stored gets nothing from it.
-    expect((await admin.post('/roles', { name: 'Broadcaster', description: '', permissions: ['messages.bulk'] })).status).toBe(400);
-    const c = await signIn(await makeUser('Role Holder', (await makeRole('Stored', ['messages.bulk'])).id));
-    expect((await group(c, 'Mine', [dev1])).status).toBe(403);
-    await prisma.user.updateMany({ where: { name: 'Role Holder' }, data: { isActive: false } });
+  });
+
+  it.each(['GENERAL', 'DEVELOPER', 'SALES'] as const)('can be given to a %s role, for groups, their management and bulk messages alike, and taken away again', async (type) => {
+    const made = await admin.post('/roles', { name: `Broadcaster ${type}`, description: '', type, permissions: ['messages.bulk'] });
+    expect(made.status, made.text).toBe(201);
+    const roleId = made.body.id as string, u = await makeUser(`Role ${type}`, roleId), c = await signIn(u);
+    expect((await admin.get('/roles')).body.find((r: { id: string }) => r.id === roleId)).toMatchObject({ permissions: ['messages.bulk'], kept: [] });
+    expect((await c.get('/auth/me')).body.permissions).toEqual(['messages.bulk']);
+    expect((await admin.get(`/users/${u.id}`)).body).toMatchObject({ bulkMessaging: false, role: { id: roleId, bulkMessaging: true } });
+    const g = await group(c, 'Ours', [dev1]);
+    expect(g.status, g.text).toBe(201);
+    const id = g.body.id as string, manage = async () => [(await c.patch(`/messages/groups/${id}`, { name: 'Ours too' })).status, (await c.post(`/messages/groups/${id}/members`, { userIds: [dev2.id] })).status, (await c.delete(`/messages/groups/${id}/members/${dev2.id}`)).status, (await announce(c, {})).status];
+    expect(await manage()).toEqual([200, 200, 200, 201]);
+    expect((await c.get(`/messages/conversations/${id}`)).body.canManage).toBe(true);
+    // Taken from the role: gone for its people at the next request; direct messages and the group itself go on.
+    expect((await admin.patch(`/roles/${roleId}`, { permissions: [] })).status).toBe(200);
+    expect(await manage()).toEqual([403, 403, 403, 403]);
+    expect((await group(c, 'Another', [dev1])).status).toBe(403);
+    expect((await say(c, id, 'Still a member')).status).toBe(201);
+    expect((await say(c, await direct(c, dev1), 'Hello')).status).toBe(201);
+    expect(await prisma.auditLog.findMany({ where: { entityId: roleId, action: 'role.update' }, select: { actorName: true, details: true } })).toEqual([{ actorName: 'Ada Admin', details: { added: [], removed: ['messages.bulk'] } }]);
+    await prisma.user.update({ where: { id: u.id }, data: { isActive: false } });
+  });
+
+  it('counts from the role or the person: either is enough, and neither changes the other', async () => {
+    const role = await makeRole('Either', []), plain = await makeRole('Neither', []), u = await makeUser('Eli Either', role.id), mate = await makeUser('Eva Either', role.id), [c, m] = await Promise.all([signIn(u), signIn(mate)]);
+    const give = (on: boolean) => admin.patch(`/roles/${role.id}`, { permissions: on ? ['messages.bulk'] : [] });
+    const state = async (x: Client, id: string) => { const s = (await admin.get(`/users/${id}`)).body, r = (await announce(x, {})).status; return [s.role.bulkMessaging, s.bulkMessaging, r === 201 ? 'may' : r]; };
+    expect(await state(c, u.id)).toEqual([false, false, 403]);
+    await allow(u);
+    expect(await state(c, u.id)).toEqual([false, true, 'may']);
+    expect(await state(m, mate.id)).toEqual([false, false, 403]); // only that person
+    await give(true);
+    expect(await state(c, u.id)).toEqual([true, true, 'may']);
+    expect(await state(m, mate.id)).toEqual([true, false, 'may']); // the whole role
+    await allow(u, false); // taking the person's own away leaves the role's
+    expect(await state(c, u.id)).toEqual([true, false, 'may']);
+    await allow(u);
+    await give(false); // and taking the role's away leaves the person's own
+    expect(await state(c, u.id)).toEqual([false, true, 'may']);
+    expect(await state(m, mate.id)).toEqual([false, false, 403]);
+    // Another role: the person's own goes with them, the role's does not.
+    await give(true);
+    for (const x of [u, mate]) expect((await admin.patch(`/users/${x.id}`, { roleId: plain.id })).status).toBe(200);
+    expect(await state(c, u.id)).toEqual([false, true, 'may']);
+    expect(await state(m, mate.id)).toEqual([false, false, 403]);
+    // The team list says the same, and gives away no other permission of the role.
+    expect((await admin.get('/users')).body.find((x: { id: string }) => x.id === u.id)).toMatchObject({ bulkMessaging: true, role: { id: plain.id, name: 'Neither', key: null, bulkMessaging: false } });
+    expect(JSON.stringify((await admin.get('/users')).body)).not.toContain('"permission');
+    await prisma.user.updateMany({ where: { id: { in: [u.id, mate.id] } }, data: { isActive: false } });
+  });
+
+  it('is put into a role by Admin alone, and nobody can hand out a role with it without having it', async () => {
+    const lead = await makeUser('Lou Lead', (await makeRole('Staffing', ['users.view', 'users.create', 'users.manage'])).id), t = await signIn(lead);
+    const role = await makeRole('With Bulk', ['messages.bulk']), member = await makeUser('Mia Member', role.id);
+    for (const x of [t, manager, s1]) {
+      expect((await x.post('/roles', { name: 'Mine', description: '', permissions: ['messages.bulk'] })).status).toBe(403);
+      expect((await x.patch(`/roles/${R.manager.id}`, { permissions: ['messages.bulk'] })).status).toBe(403);
+    }
+    expect((await t.patch(`/users/${sal2.id}`, { roleId: role.id })).status).toBe(403);
+    expect((await t.post('/users', { name: 'New One', email: 'new.one@test.dev', roleId: role.id, password: 'Another-passw0rd!' })).status).toBe(403);
+    expect((await t.post(`/users/${member.id}/reset-password`, { password: 'Another-passw0rd!' })).status).toBe(403);
+    expect((await t.get(`/users/${member.id}`)).body).toMatchObject({ editable: false, role: { bulkMessaging: true } });
+    await prisma.user.updateMany({ where: { id: { in: [lead.id, member.id] } }, data: { isActive: false } });
   });
 
   it('is given and taken by Admin alone, for one person, at once, and recorded', async () => {
@@ -246,6 +305,18 @@ describe('groups', () => {
     expect(mine.read).toEqual({ by: 2, of: 2 });
     expect((await d1.get(`/messages/conversations/${id}/messages/${mine.id}/readers`)).body).toMatchObject({ read: [{ name: 'Ada Admin' }, { name: 'Sal One' }], unread: [] });
     expect((await s1.get(`/messages/conversations/${id}/messages/${mine.id}/readers`)).status).toBe(404); // the sender's to see
+  });
+
+  it('take a reply for the whole group, with the message answered, and tell each member once', async () => {
+    const id = (await group(admin, 'Launch', [dev1, sal1])).body.id as string, first = (await say(d1, id, 'Ready on Monday')).body.id as string;
+    await prisma.notification.deleteMany({});
+    const r = await say(s1, id, 'Great', { replyToId: first });
+    expect(r.status, r.text).toBe(201);
+    expect(await prisma.conversationMessage.findUniqueOrThrow({ where: { id: r.body.id } })).toMatchObject({ body: 'Great', replyToId: first, conversationId: id });
+    for (const c of [admin, d1, s1]) expect((await read(c, id)).items[0]).toMatchObject({ body: 'Great', replyTo: { id: first, sender: 'Dev One', body: 'Ready on Monday' } });
+    for (const u of [ada, dev1]) expect(await notices(u)).toEqual([expect.objectContaining({ conversationId: id, title: 'New message in Launch', body: 'From Sal One' })]);
+    expect(await notices(sal1)).toEqual([]);
+    expect(await list(s1)).toHaveLength(1); // no direct conversation was opened on the way
   });
 
   it('are created once however often the request arrives, and refuse unusable people', async () => {
@@ -332,6 +403,30 @@ describe('bulk messages', () => {
     await allow(sal1, false);
     expect((await say(s1, id, 'One more')).status).toBe(403);
     expect((await s1.get(`/messages/conversations/${id}`)).body.canPost).toBe(false);
+  });
+
+  it('are answered to their sender with the message answered kept as such, not written into the text', async () => {
+    await allow(sal1);
+    const id = (await announce(s1, { title: 'Test message 4', body: 'Please confirm' })).body.id as string, original = (await read(d1, id)).items[0]!.id;
+    const back = await direct(d1, sal1), answer = await say(d1, back, 'Confirmed', { replyToId: original });
+    expect(answer.status, answer.text).toBe(201);
+    expect(await prisma.conversationMessage.findUniqueOrThrow({ where: { id: answer.body.id } })).toMatchObject({ body: 'Confirmed', replyToId: original, conversationId: back, senderId: dev1.id });
+    // Only the sender of the bulk message gets it, once, with what it answers.
+    expect((await read(s1, back)).items).toEqual([expect.objectContaining({ body: 'Confirmed', replyTo: expect.objectContaining({ id: original, sender: 'Sal One', body: 'Please confirm' }) })]);
+    expect(await notices(sal1)).toEqual([expect.objectContaining({ conversationId: back, title: 'Dev One sent you a message' })]);
+    expect((await read(s1, id)).items).toHaveLength(1);
+    for (const c of [d2, admin]) expect((await c.get(`/messages/conversations/${back}`)).status).toBe(404);
+    // Nowhere else: not to another person, not in a group, not by its own sender, not by someone who never got it.
+    expect((await say(d1, await direct(d1, sal2), 'Confirmed', { replyToId: original })).status).toBe(400);
+    const g = (await group(s1, 'Both', [dev1])).body.id as string;
+    expect((await say(d1, g, 'Confirmed', { replyToId: original })).status).toBe(400);
+    expect((await say(s1, back, 'Mine', { replyToId: original })).status).toBe(400);
+    const few = (await announce(s1, { audience: 'SELECTED', userIds: dev2.id })).body.id as string, other = (await read(d2, few)).items[0]!.id;
+    expect((await say(d1, back, 'What was it?', { replyToId: other })).status).toBe(400);
+    // Deleted meanwhile: what was answered is gone from the answer too, and it cannot be answered again.
+    expect((await s1.delete(`/messages/conversations/${id}/messages/${original}`)).status).toBe(200);
+    expect((await read(d1, back)).items[0]!.replyTo).toMatchObject({ body: '', deleted: true });
+    expect((await say(d1, back, 'Again', { replyToId: original })).status).toBe(409);
   });
 
   it('are refused without a title, a message, a known audience or anyone to receive them', async () => {

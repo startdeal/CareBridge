@@ -14,6 +14,8 @@ import { Customers } from './pages/Customers.tsx';
 import { RoleDashboard } from './pages/RoleDashboards.tsx';
 import { LeadPage } from './pages/Lead.tsx';
 import { Leads } from './pages/Leads.tsx';
+import { LeadImport } from './pages/LeadImport.tsx';
+import { LeadImportPage, LeadImports } from './pages/LeadImports.tsx';
 import { SalesPerformance } from './pages/SalesPerformance.tsx';
 import { Messages } from './pages/Messages.tsx';
 import { Notifications } from './pages/Notifications.tsx';
@@ -70,6 +72,9 @@ export function App() {
           <Route path="customers/:id" element={g('customers.view', <CustomerPage />)} />
           <Route path="leads" element={g('leads.view', <Leads />)} />
           <Route path="leads/performance" element={g('leads.view', <SalesPerformance />)} />
+          <Route path="leads/import" element={g('leads.import', <LeadImport />)} />
+          <Route path="leads/imports" element={g('leads.import', <LeadImports />)} />
+          <Route path="leads/imports/:ref" element={g('leads.import', <LeadImportPage />)} />
           <Route path="leads/:ref" element={g('leads.view', <LeadPage />)} />
           <Route path="services" element={g('services.view', <Services />)} />
           <Route path="reports" element={g('reports.view', <Reports />)} />

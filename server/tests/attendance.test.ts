@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { leaveDays, PAST_LEAVE, pastLeave, type Permission } from '@sscc/shared';
 import { config } from '../src/config.ts';
-import { adminRows, decideLeave, addDays, asDate, cancelLeave, captureToken, createRule, dayIn, decideEarlyCheckout, distanceMetres, myToday, punch, requestEarlyCheckout, requestLeave, setHours, updateLeave } from '../src/services/attendance.ts';
+import { adminRows, decideLeave, addDays, asDate, cancelLeave, captureToken, createRule, dayIn, decideEarlyCheckout, deviceName, distanceMetres, myToday, punch, requestEarlyCheckout, requestLeave, setHours, updateLeave } from '../src/services/attendance.ts';
 import request from 'supertest';
 import { app, Client, makeUser, prisma, reset, signIn } from './helpers.ts';
 
@@ -251,7 +251,7 @@ describe('office area (geofence)', () => {
   });
 
   it('lets only Admin read and change the office location, validates it, and never sends it to others', async () => {
-    expect((await admin.get('/attendance/office')).body).toEqual({ office: null, limits: { radiusMin: 50, radiusMax: 5000, maxAccuracy: 100 } });
+    expect((await admin.get('/attendance/office')).body).toEqual({ office: null, limits: { radiusMin: 50, radiusMax: 5000, accuracyMin: 50, accuracyMax: 300, maxAccuracy: 100 } });
     for (const c of [sam, manager, dev]) {
       expect((await c.get('/attendance/office')).status).toBe(403);
       expect((await c.put('/attendance/office', { ...office, radius: 200 })).status).toBe(403);
@@ -300,7 +300,7 @@ describe('office area (geofence)', () => {
     expect(await prisma.attendance.count()).toBe(0);
 
     // The pre-check gives the screen the same answer, without the office's position.
-    expect((await sam.post('/attendance/location-check', { latitude: 12.99, longitude: 77.5946, accuracy: 15 })).body).toEqual({ required: true, inside: false, accurate: true, distance: 2046, radius: 200, maxAccuracy: 100 });
+    expect((await sam.post('/attendance/location-check', { latitude: 12.99, longitude: 77.5946, accuracy: 15 })).body).toEqual({ required: true, inside: false, accurate: true, distance: 2046, radius: 200, maxAccuracy: 100, needed: 100 });
     expect((await sam.post('/attendance/location-check', { latitude: 12.9725, longitude: 77.5946, accuracy: 300 })).body).toMatchObject({ inside: true, accurate: false, distance: 100 });
     for (const c of [admin, manager]) expect((await c.post('/attendance/location-check', { latitude: 1, longitude: 1, accuracy: 5 })).status).toBe(403);
 
@@ -318,6 +318,82 @@ describe('office area (geofence)', () => {
     await admin.put('/attendance/office', { ...office, radius: 3000 });
     await clearDay();
     expect((await punchAs(sara, { location: 'none', fields: far })).status).toBe(201);
+  });
+
+  it('keeps the required accuracy apart from the radius: 100 m until Admin changes it, within limits', async () => {
+    await removeOffice();
+    const put = (b: object) => admin.put('/attendance/office', b);
+    // A page opened before the setting existed does not send it: the standard applies, then whatever is set stays.
+    expect((await put({ ...office, radius: 5000 })).body.office).toMatchObject({ radius: 5000, maxAccuracy: 100 });
+    for (const maxAccuracy of [49, 301, 120.5, '250', null]) { const r = await put({ ...office, radius: 5000, maxAccuracy }); expect(r.status, String(maxAccuracy)).toBe(400); expect(r.body.error.details).toHaveProperty('maxAccuracy'); }
+    for (const c of [sam, manager, dev]) expect((await c.put('/attendance/office', { ...office, radius: 5000, maxAccuracy: 250 })).status).toBe(403);
+    expect((await admin.get('/attendance/office')).body.office.maxAccuracy).toBe(100);
+    expect((await put({ ...office, radius: 5000, maxAccuracy: 250 })).body.office).toMatchObject({ radius: 5000, maxAccuracy: 250 });
+    expect((await prisma.auditLog.findFirst({ where: { action: 'attendance.office' }, orderBy: { createdAt: 'desc' }, select: { details: true } }))!.details).toEqual({ 'Required accuracy (m)': { from: 100, to: 250 } });
+    expect((await put({ ...office, radius: 4000 })).body.office).toMatchObject({ radius: 4000, maxAccuracy: 250 });
+    expect((await sam.get('/attendance/me?tz=UTC')).body.geofence).toEqual({ radius: 4000, maxAccuracy: 250 });
+    // An office saved before the setting existed, and a damaged value, both mean the standard.
+    for (const x of [{}, { maxAccuracy: 99_999 }, { maxAccuracy: 'any' }]) {
+      await prisma.setting.update({ where: { key: 'attendance.office' }, data: { value: { ...office, radius: 5000, ...x } } });
+      expect((await admin.get('/attendance/office')).body.office).toMatchObject({ radius: 5000, maxAccuracy: 100 });
+    }
+  });
+
+  it('accepts a laptop reading only as far as Admin allows, and only when it is inside the area even at its worst', async () => {
+    const check = async (metresNorth: number, accuracy: number) => (await sam.post('/attendance/location-check', { latitude: office.latitude + metresNorth / 111_195, longitude: office.longitude, accuracy })).body;
+    const laptop = (metresNorth: number, accuracy: number) => ({ location: 'none' as const, fields: at(office.latitude + metresNorth / 111_195, office.longitude, accuracy) });
+    // A wide radius alone never makes an imprecise reading good enough.
+    await admin.put('/attendance/office', { ...office, radius: 5000, maxAccuracy: 100 }); await clearDay();
+    expect((await punchAs(sam, laptop(369, 212))).body.error).toMatchObject({ code: 'LOCATION_INACCURATE', message: expect.stringContaining('about 210 m; within 100 m is needed') });
+    await admin.put('/attendance/office', { ...office, radius: 5000, maxAccuracy: 250 });
+    expect(await check(369, 212)).toEqual({ required: true, inside: true, accurate: true, distance: 369, radius: 5000, maxAccuracy: 250, needed: 250 });
+    expect(await check(369, 251)).toMatchObject({ accurate: false, needed: 250 });
+    expect(await check(4850, 212)).toMatchObject({ inside: true, accurate: false, needed: 150 }); // could be outside
+    expect(await check(4850, 150)).toMatchObject({ inside: true, accurate: true });
+    expect(await check(4990, 100)).toMatchObject({ inside: true, accurate: true, needed: 100 }); // as before for precise readings
+    expect(await check(5100, 20)).toMatchObject({ inside: false, accurate: true });
+    expect(await check(0, 0)).toMatchObject({ accurate: false }); // "0" is a device that does not know
+    expect((await punchAs(sam, laptop(0, 0))).body.error.code).toBe('LOCATION_INACCURATE');
+    expect((await punchAs(sam, laptop(4850, 212))).body.error).toMatchObject({ code: 'LOCATION_INACCURATE', message: expect.stringContaining('within 150 m') });
+    expect((await punchAs(sam, laptop(5100, 212))).body.error.code).toBe('OUTSIDE_OFFICE');
+    expect(await prisma.attendance.count()).toBe(0);
+    const r = await punchAs(sam, laptop(369, 212));
+    expect(r.status, r.text).toBe(201);
+    expect(r.body.punches[0]).toMatchObject({ accuracy: 212, locationError: null });
+    expect((await punchAs(sam, { kind: 'OUT', ...laptop(369, 260) })).body.error.code).toBe('LOCATION_INACCURATE');
+    expect((await punchAs(sam, { kind: 'OUT', ...laptop(369, 139) })).status).toBe(200);
+  });
+
+  it('notes in the log why a location failed, without the position or a name', async () => {
+    await admin.put('/attendance/office', { ...office, radius: 5000, maxAccuracy: 100 }); await clearDay();
+    const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await punchAs(sam, { location: 'none', fields: at(12.9749, 77.5946, 212) });
+      await punchAs(sam, { location: 'denied' });
+      await punchAs(sam, { location: 'none', fields: { ...at(12.9749, 77.5946, 12), locationAge: '400000' } });
+      const report = { reason: 'inaccurate', accuracy: 139, firstAccuracy: 212, needed: 100, distance: 367, readings: 5, seconds: 25 };
+      expect((await sam.post('/attendance/location-report', report)).status).toBe(204);
+      expect((await sam.post('/attendance/location-report', { reason: 'denied', readings: 0, seconds: 1 })).status).toBe(204);
+      const lines = log.mock.calls.map((c) => String(c[0]));
+      expect(lines).toEqual([
+        expect.stringContaining('punch-in refused: reason=LOCATION_INACCURATE accuracy=212 needed=100 distance=367 radius=5000 age=0 '),
+        expect.stringContaining('punch-in refused: reason=LOCATION_REQUIRED error=denied radius=5000 '),
+        expect.stringMatching(/reason=LOCATION_STALE .* age=40\d /),
+        expect.stringContaining('location not confirmed: reason=inaccurate accuracy=139 firstAccuracy=212 needed=100 distance=367 readings=5 seconds=25 '),
+        expect.stringContaining('location not confirmed: reason=denied readings=0 seconds=1 '),
+      ]);
+      for (const l of lines) { expect(l).toContain(`user=${samId}`); expect(l).not.toMatch(/12\.97|77\.59|Sam/); }
+      // Accepted punches are not noted; only employees report; nothing else can be written into the log.
+      log.mockClear();
+      expect((await punchAs(sam, { location: 'none', fields: near })).status).toBe(201);
+      for (const c of [admin, manager]) expect((await c.post('/attendance/location-report', report)).status).toBe(403);
+      for (const bad of [{ ...report, reason: 'x\n[payments] forged' }, { ...report, note: 'hello' }, { ...report, readings: 'many' }]) expect((await sam.post('/attendance/location-report', bad)).status).toBe(400);
+      expect(log).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); }
+    expect(deviceName('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36')).toBe('Windows Chrome/140');
+    expect(deviceName('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0')).toBe('Windows Edg/140');
+    expect(deviceName('Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1')).toBe('iOS Safari/18');
+    expect(deviceName('evil" user=1\n[x]')).toBe('unknown device');
   });
 
   it('leaves days recorded before the office was set exactly as they were', async () => {

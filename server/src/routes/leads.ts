@@ -1,28 +1,28 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { LEAD_INTERACTIONS, LEAD_KINDS, LEAD_SOURCES, LEAD_STAGES, OPEN_STATUSES, type LeadKind } from '@sscc/shared';
+import { CALL_OUTCOMES, LEAD_INTERACTIONS, LEAD_KINDS, LEAD_SOURCES, LEAD_STAGES, OPEN_STATUSES, type LeadKind } from '@sscc/shared';
 import { badRequest, forbidden } from '../lib/errors.ts';
-import { csvEnum, currencyField, emailField, idField, pageFields, paged, paging, param, parse, required, text, timezone, toCsv, when } from '../lib/http.ts';
+import { csvEnum, currencyField, idField, pageFields, paged, paging, param, parse, required, text, timezone, toCsv, when } from '../lib/http.ts';
 import { Prisma, prisma } from '../lib/prisma.ts';
 import { requirePermission } from '../middleware/auth.ts';
 import { customerScope, findLeadId, leadScope, openableCustomers, proposalScope, ticketScope } from '../services/access.ts';
 import { actorOf, can, type Auth } from '../services/context.ts';
-import { addInteraction, bulkAssignLeads, convertLead, createLead, customerMatches, LEAD_BULK_MAX, leadOwners, updateLead } from '../services/leads.ts';
+import { leadDetails } from '../services/lead-fields.ts';
+import { addInteraction, bulkAssignLeads, convertLead, createLead, customerMatches, deletableLeads, deleteLeads, LEAD_BULK_MAX, LEAD_DELETE_MAX, leadOwners, notConverted, updateLead } from '../services/leads.ts';
 import { audit } from '../services/records.ts';
 import { board, monthNow, performance, setTarget, type Money } from '../services/sales.ts';
 import { getSettings } from '../services/settings.ts';
+import { leadImportsRouter } from './lead-imports.ts';
 
-const phone = text(40).refine((v) => v === '' || /^[+\d][\d\s().-]{4,}$/.test(v), 'Enter a valid phone number');
-const email = z.union([z.literal(''), emailField]);
 /** Empty clears the number. */
 const orNone = <T extends z.ZodType>(t: T) => z.preprocess((v) => (v === '' ? null : v), t.nullable());
 const amount = orNone(z.coerce.number('Enter an amount').min(0, 'Enter 0 or more').max(9_999_999_999, 'That amount is too large'));
 const owner = idField.nullable().or(z.literal('')).transform((v) => v || null);
 
 const fields = {
-  businessName: required(160, 'Business name'), contactName: required(120, 'Contact person'), email, phone,
+  ...leadDetails,
   businessType: text(80), requirements: text(5000), source: z.enum(LEAD_SOURCES), nextFollowUpAt: when, followUpNote: text(500), ownerId: owner,
-  interestedIn: text(160), expectedValue: amount, currency: currencyField,
+  expectedValue: amount, currency: currencyField,
 };
 const contactable = (v: { email?: string; phone?: string }) => !!(v.email || v.phone);
 /** `customerId` and `kind` make it a further sale to a customer the team already has. */
@@ -33,6 +33,8 @@ const interactionSchema = z.object({
   kind: z.enum(LEAD_INTERACTIONS), body: required(5000, 'What happened'), nextFollowUpAt: when.optional(), followUpNote: text(500).optional(),
   followUpDone: z.boolean().optional(), stage: z.enum(LEAD_STAGES).optional(), lostReason: text(500).optional(),
 }).strict();
+/** How a call went, asked after the phone's dialer. The note may be empty, and the stage is not part of it. */
+const callSchema = z.object({ kind: z.literal('CALL'), outcome: z.enum(CALL_OUTCOMES), body: text(5000).default(''), requestId: z.string().regex(/^[\w-]{16,64}$/) }).strict();
 
 const LIST = {
   id: true, number: true, businessName: true, contactName: true, email: true, phone: true, businessType: true, source: true, stage: true, kind: true, interestedIn: true, expectedValue: true, currency: true,
@@ -43,6 +45,7 @@ const SORTS = { createdAt: 'createdAt', updatedAt: 'updatedAt', nextFollowUpAt: 
 
 export const leadsRouter = Router();
 leadsRouter.use(requirePermission('leads.view'));
+leadsRouter.use('/imports', leadImportsRouter);
 
 const filterFields = {
   q: text(200).optional(), stage: csvEnum(LEAD_STAGES), source: csvEnum(LEAD_SOURCES), kind: csvEnum(LEAD_KINDS), owner: text(64).optional(),
@@ -153,6 +156,23 @@ leadsRouter.post('/bulk-assign', requirePermission('leads.edit'), async (req, re
   res.json(await bulkAssignLeads(req.auth, body.leadIds, body.ownerId));
 });
 
+/**
+ * For Select all: the leads matching the list's filters, on every page, that the person may delete. Converted ones are
+ * left out for Admin too, who can still choose them one by one.
+ */
+leadsRouter.get('/deletable', requirePermission('leads.delete'), async (req, res) => {
+  const where = { AND: [leadWhere(req.auth, parse(filterSchema, req.query)), deletableLeads(req.auth), notConverted] };
+  const [found, total] = await Promise.all([prisma.lead.findMany({ where, orderBy: [{ createdAt: 'desc' }, { id: 'asc' }], take: LEAD_DELETE_MAX, select: { id: true } }), prisma.lead.count({ where })]);
+  res.json({ ids: found.map((l) => l.id), total });
+});
+
+leadsRouter.post('/bulk-delete', requirePermission('leads.delete'), async (req, res) => {
+  const { leadIds } = parse(z.object({
+    leadIds: z.array(z.uuid('Invalid lead ID')).min(1, 'Choose at least one lead').max(LEAD_DELETE_MAX, `Delete up to ${LEAD_DELETE_MAX} leads at a time`).transform((ids) => [...new Set(ids)]),
+  }).strict(), req.body);
+  res.json(await deleteLeads(req.auth, leadIds));
+});
+
 leadsRouter.post('/', requirePermission('leads.create'), async (req, res) => {
   const a = req.auth;
   const b = parse(createSchema, req.body);
@@ -170,7 +190,7 @@ leadsRouter.post('/', requirePermission('leads.create'), async (req, res) => {
   const lead = await createLead(a, actorOf(a), {
     businessName: b.businessName, contactName: b.contactName, email: b.email ?? '', phone: b.phone ?? '', businessType: b.businessType ?? '',
     requirements: b.requirements ?? '', source: b.source ?? 'OTHER', nextFollowUpAt: b.nextFollowUpAt ?? null, followUpNote: b.followUpNote ?? '', ownerId,
-    interestedIn: b.interestedIn ?? '', expectedValue: b.expectedValue ?? null, currency: b.currency ?? (await getSettings()).currency,
+    interestedIn: b.interestedIn ?? '', place: b.place ?? '', expectedValue: b.expectedValue ?? null, currency: b.currency ?? (await getSettings()).currency,
   }, forCustomer);
   res.status(201).json({ id: lead.id, number: lead.number });
 });
@@ -211,10 +231,15 @@ leadsRouter.patch('/:ref', requirePermission('leads.edit'), async (req, res) => 
   res.json({ ok: true });
 });
 
+leadsRouter.delete('/:ref', requirePermission('leads.delete'), async (req, res) => {
+  await deleteLeads(req.auth, [await findLeadId(req.auth, param(req, 'ref'))]);
+  res.json({ ok: true });
+});
+
 leadsRouter.post('/:ref/interactions', requirePermission('leads.edit'), async (req, res) => {
   const a = req.auth;
   const id = await findLeadId(a, param(req, 'ref'));
-  await addInteraction(a, actorOf(a), id, parse(interactionSchema, req.body));
+  await addInteraction(a, actorOf(a), id, req.body?.outcome === undefined ? parse(interactionSchema, req.body) : parse(callSchema, req.body));
   res.status(201).json({ ok: true });
 });
 

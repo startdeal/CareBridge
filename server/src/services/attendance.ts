@@ -373,28 +373,32 @@ export async function decideEarlyCheckout(a: Auth, id: string, decision: 'APPROV
  * place (as before this setting existed); once set, every punch, in and out, must be within the radius.
  */
 const OFFICE_KEY = 'attendance.office';
-export interface Office { latitude: number; longitude: number; radius: number; updatedAt: string; updatedById: string | null }
+export interface Office { latitude: number; longitude: number; radius: number; /** The accuracy a reading must have, in metres. */ maxAccuracy: number; updatedAt: string; updatedById: string | null }
 const finite = (v: unknown, min: number, max: number) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
 export async function getOffice(db: Tx = prisma): Promise<Office | null> {
   const v = (await db.setting.findUnique({ where: { key: OFFICE_KEY } }))?.value as Partial<Office> | undefined;
   if (!v || !finite(v.latitude, -90, 90) || !finite(v.longitude, -180, 180) || !finite(v.radius, L.officeRadiusMin, L.officeRadiusMax)) return null;
-  return { latitude: v.latitude!, longitude: v.longitude!, radius: v.radius!, updatedAt: String(v.updatedAt ?? ''), updatedById: typeof v.updatedById === 'string' ? v.updatedById : null };
+  // An office saved before this setting existed has the standard one.
+  const maxAccuracy = finite(v.maxAccuracy, L.accuracyMin, L.accuracyMax) ? v.maxAccuracy! : L.locationMaxAccuracy;
+  return { latitude: v.latitude!, longitude: v.longitude!, radius: v.radius!, maxAccuracy, updatedAt: String(v.updatedAt ?? ''), updatedById: typeof v.updatedById === 'string' ? v.updatedById : null };
 }
 export async function officeView(db: Tx = prisma) {
   const o = await getOffice(db);
   if (!o) return null;
   const by = o.updatedById ? await db.user.findUnique({ where: { id: o.updatedById }, select: { name: true } }) : null;
-  return { latitude: o.latitude, longitude: o.longitude, radius: o.radius, updatedAt: o.updatedAt || null, updatedBy: by };
+  return { latitude: o.latitude, longitude: o.longitude, radius: o.radius, maxAccuracy: o.maxAccuracy, updatedAt: o.updatedAt || null, updatedBy: by };
 }
-export async function setOffice(a: Auth, input: { latitude: number; longitude: number; radius: number }, now = new Date()) {
+export async function setOffice(a: Auth, input: { latitude: number; longitude: number; radius: number; maxAccuracy?: number }, now = new Date()) {
   return transaction(async (tx) => {
     const was = await getOffice(tx);
-    const value = { latitude: input.latitude, longitude: input.longitude, radius: input.radius, updatedAt: now.toISOString(), updatedById: a.userId };
+    const maxAccuracy = input.maxAccuracy ?? was?.maxAccuracy ?? L.locationMaxAccuracy;
+    const value = { latitude: input.latitude, longitude: input.longitude, radius: input.radius, maxAccuracy, updatedAt: now.toISOString(), updatedById: a.userId };
     await tx.setting.upsert({ where: { key: OFFICE_KEY }, create: { key: OFFICE_KEY, value }, update: { value } });
     const moved = !was || was.latitude !== input.latitude || was.longitude !== input.longitude;
     await audit(tx, actorOf(a), 'attendance.office', 'Setting', { name: 'Office location for attendance' }, {
       ...(moved ? { 'Office location': was ? 'Moved' : 'Set' } : {}),
       ...(was?.radius !== input.radius ? { 'Radius (m)': { from: was?.radius ?? null, to: input.radius } } : {}),
+      ...(was?.maxAccuracy !== maxAccuracy ? { 'Required accuracy (m)': { from: was?.maxAccuracy ?? null, to: maxAccuracy } } : {}),
     });
     return officeView(tx);
   });
@@ -409,11 +413,33 @@ export function distanceMetres(a: { latitude: number; longitude: number }, b: { 
 /** "about 340 m", "about 1.2 km": a reading is never exact, so neither is the figure. */
 export const aboutDistance = (m: number) => (m < 1000 ? `about ${m < 100 ? Math.round(m) : Math.round(m / 10) * 10} m` : `about ${(m / 1000).toFixed(m < 10_000 ? 1 : 0)} km`);
 
-export type OfficeCheck = { inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number };
+/** `needed` is the accuracy this reading must have: Admin's setting, or less near the edge of the area. */
+export type OfficeCheck = { inside: boolean; accurate: boolean; distance: number; radius: number; maxAccuracy: number; needed: number };
 export const checkAgainst = (o: Office, loc: { latitude: number; longitude: number; accuracy: number | null }): OfficeCheck => {
   const distance = Math.round(distanceMetres(o, loc));
-  return { inside: distance <= o.radius, accurate: loc.accuracy !== null && loc.accuracy <= L.locationMaxAccuracy, distance, radius: o.radius, maxAccuracy: L.locationMaxAccuracy };
+  const inside = distance <= o.radius;
+  // Admin may allow less precise readings (a laptop finds itself by Wi-Fi). Beyond the standard accuracy, such a reading
+  // must still put the person inside the area even if it is wrong by its whole accuracy.
+  const needed = inside ? Math.min(o.maxAccuracy, Math.max(L.locationMaxAccuracy, o.radius - distance)) : o.maxAccuracy;
+  // Some devices say 0 when they do not know.
+  return { inside, accurate: loc.accuracy !== null && loc.accuracy > 0 && loc.accuracy <= needed, distance, radius: o.radius, maxAccuracy: o.maxAccuracy, needed };
 };
+
+/** "Windows Chrome/140": enough to see which devices have trouble, from what the browser says about itself. */
+export function deviceName(userAgent: string | undefined) {
+  const u = userAgent ?? '';
+  const os = /iPhone|iPad|iPod/.test(u) ? 'iOS' : /Android/.test(u) ? 'Android' : /Windows/.test(u) ? 'Windows' : /Macintosh/.test(u) ? 'Mac' : /CrOS/.test(u) ? 'ChromeOS' : /Linux/.test(u) ? 'Linux' : 'unknown device';
+  const browser = /(?:Edg|EdgA|EdgiOS|OPR|SamsungBrowser|Firefox|FxiOS|CriOS)\/\d{1,4}/.exec(u) ?? /Chrome\/\d{1,4}/.exec(u) ?? /Version\/\d{1,4}/.exec(u);
+  return browser ? `${os} ${browser[0].replace('Version', 'Safari')}` : os;
+}
+/**
+ * Why a location was not accepted, in the server's log. It has the person's id and rounded figures only: never the
+ * position, the office's or the person's name.
+ */
+export function logLocationProblem(a: Auth, userAgent: string | undefined, what: string, f: Record<string, number | string | null | undefined>) {
+  const says = Object.entries(f).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => `${k}=${typeof v === 'number' ? Math.round(v) : v}`).join(' ');
+  console.warn(`[attendance] ${what}: ${says} device="${deviceName(userAgent)}" user=${a.userId}`);
+}
 
 /** Refuses a punch that cannot be shown to be within the office area. Returns the distance for the audit log. */
 function requireAtOffice(o: Office, location: PunchInput['location'], error: LocationError | null) {
@@ -425,9 +451,9 @@ function requireAtOffice(o: Office, location: PunchInput['location'], error: Loc
   }
   const c = checkAgainst(o, location);
   if (!c.accurate) {
-    throw new AppError(422, 'LOCATION_INACCURATE', location.accuracy === null
+    throw new AppError(422, 'LOCATION_INACCURATE', !location.accuracy
       ? `Your device did not say how precise its location is, so it cannot show you are at the office. Turn on precise location and try again.`
-      : `Your location is only precise to ${aboutDistance(location.accuracy)}; within ${L.locationMaxAccuracy} m is needed to check you are at the office. Turn on precise location, or move near a window or outdoors, then try again.`);
+      : `Your location is only precise to ${aboutDistance(location.accuracy)}; within ${c.needed} m is needed to check you are at the office. On a phone, turn on precise location or move near a window. On a computer, turn on Wi-Fi. Then try again.`);
   }
   if (!c.inside) throw new AppError(422, 'OUTSIDE_OFFICE', `You are ${aboutDistance(c.distance)} from the office. ${within}`);
   return c.distance;
@@ -450,12 +476,18 @@ const tellEveryone = async (tx: Tx) => signalAttendance(tx, [...await admins(tx)
 export async function punch(a: Auth, kind: 'IN' | 'OUT', input: PunchInput, photo: Buffer, now = new Date()) {
   checkToken(input.token, a.userId, kind, now);
   const picture = cleanPhoto(photo);
-  if (input.location) {
-    const age = now.getTime() - input.location.locatedAt.getTime();
-    if (age > L.locationMaxAgeSeconds * 1000) throw new AppError(422, 'LOCATION_STALE', 'The location reading is too old. Try again to get a fresh one.');
+  const office = await getOffice(), age = input.location && now.getTime() - input.location.locatedAt.getTime();
+  let fromOffice: number | null = null;
+  try {
+    if (age !== null && age > L.locationMaxAgeSeconds * 1000) throw new AppError(422, 'LOCATION_STALE', 'The location reading is too old. Try again to get a fresh one.');
+    if (office) fromOffice = requireAtOffice(office, input.location, input.locationError);
+  } catch (e) {
+    if (e instanceof AppError) {
+      const c = office && input.location && checkAgainst(office, input.location);
+      logLocationProblem(a, input.userAgent, `punch-${kind === 'IN' ? 'in' : 'out'} refused`, { reason: e.code, error: input.location ? null : input.locationError, accuracy: input.location?.accuracy, needed: c?.needed, distance: c?.distance, radius: office?.radius, age: age === null ? null : age / 1000 });
+    }
+    throw e;
   }
-  const office = await getOffice();
-  const fromOffice = office ? requireAtOffice(office, input.location, input.locationError) : null;
   const stored = await storePhoto(picture);
   const punchData = {
     kind, ...stored, latitude: input.location?.latitude ?? null, longitude: input.location?.longitude ?? null, accuracy: input.location?.accuracy ?? null,
@@ -532,7 +564,7 @@ export async function myToday(a: Auth, now = new Date()) {
     // While at work: when the working day ends (halfway with the second half off), and from when punching out is allowed (earlier with an approved request).
     checkout: endsAt && from && { endsAt, from, canRequest: now < endsAt && !rec!.earlyCheckout },
     // Whether punches must be made at the office, and how close; the office's position itself is not sent.
-    geofence: await getOffice().then((o) => (o ? { radius: o.radius, maxAccuracy: L.locationMaxAccuracy } : null)),
+    geofence: await getOffice().then((o) => (o ? { radius: o.radius, maxAccuracy: o.maxAccuracy } : null)),
     pendingLeave: await prisma.leaveRequest.count({ where: { userId: a.userId, status: 'PENDING' } }),
   };
 }

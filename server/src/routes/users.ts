@@ -19,7 +19,10 @@ import { signalAccess, signalSessions } from '../services/live.ts';
 export const usersRouter = Router();
 usersRouter.use(requirePermission('users.view'));
 
-const select = { id: true, name: true, email: true, isActive: true, bulkMessaging: true, mustChangePassword: true, lastLoginAt: true, createdAt: true, role: { select: { id: true, name: true, key: true } }, _count: { select: { assignedTickets: true } } } as const;
+const select = { id: true, name: true, email: true, isActive: true, bulkMessaging: true, mustChangePassword: true, lastLoginAt: true, createdAt: true, role: { select: { id: true, name: true, key: true, permissions: { select: { permission: true } } } }, _count: { select: { assignedTickets: true } } } as const;
+/** `bulkMessaging` is the person's own permission; `role.bulkMessaging` says whether their role gives it as well. */
+const shown = <U extends { role: { id: string; name: string; key: string | null; permissions: { permission: string }[] } }>({ role: { permissions, ...role }, ...u }: U) =>
+  ({ ...u, role: { ...role, bulkMessaging: effectivePermissions({ key: role.key, permissions }).includes('messages.bulk') } });
 const uniqueEmail = async <T>(fn: () => Promise<T>) => { try { return await fn(); } catch (e) { if (isUniqueViolation(e)) throw conflict('Someone already uses this email address.', 'DUPLICATE_EMAIL'); throw e; } };
 
 async function loadRole(tx: Tx, auth: Auth, roleId: string) {
@@ -39,7 +42,7 @@ async function loadTarget(tx: Tx, auth: Auth, id: string) {
 usersRouter.get('/', async (req, res) => {
   const q = parse(z.object({ q: text(200).optional() }), req.query);
   const contains = q.q ? { contains: q.q, mode: 'insensitive' as const } : undefined;
-  res.json(await prisma.user.findMany({ where: contains ? { OR: [{ name: contains }, { email: contains }] } : {}, orderBy: [{ isActive: 'desc' }, { name: 'asc' }], select }));
+  res.json((await prisma.user.findMany({ where: contains ? { OR: [{ name: contains }, { email: contains }] } : {}, orderBy: [{ isActive: 'desc' }, { name: 'asc' }], select })).map(shown));
 });
 
 usersRouter.post('/', requirePermission('users.create'), async (req, res) => {
@@ -87,7 +90,10 @@ usersRouter.post('/:id/reset-password', requirePermission('users.manage'), async
   res.json({ ok: true });
 });
 
-/** Lets one person create message groups and message many people at once, or takes that away. Admin only; no role gives it. */
+/**
+ * Lets one person create message groups and message many people at once, or takes that away. Admin only. A role can give
+ * the same (messages.bulk); this changes only the person's own.
+ */
 usersRouter.put('/:id/bulk-messaging', requirePermission('roles.manage'), async (req, res) => {
   const { allowed } = parse(z.object({ allowed: z.boolean() }), req.body);
   const id = param(req, 'id');
@@ -106,8 +112,7 @@ usersRouter.get('/:id', async (req, res) => {
   const u = await prisma.user.findUnique({ where: { id: param(req, 'id') }, select });
   if (!u) throw notFound('User');
   // The rule loadTarget applies to a change, so the page offers only what will be accepted.
-  const role = await prisma.role.findUniqueOrThrow({ where: { id: u.role.id }, include: { permissions: true } });
-  res.json({ ...u, editable: can(req.auth, 'users.manage') && personPermissions({ ...u, role }).every((p) => can(req.auth, p)) });
+  res.json({ ...shown(u), editable: can(req.auth, 'users.manage') && personPermissions(u).every((p) => can(req.auth, p)) });
 });
 
 usersRouter.get('/:id/activity', async (req, res) => {

@@ -1,7 +1,8 @@
 // Leads: prospective customers worked by a sales person until they are converted into a customer or lost.
 // Every change leaves a line in the lead's history (LeadActivity) and the audit log.
-import { LEAD_INTERACTION_LABEL, LEAD_STAGE_LABEL, type LeadInteraction, type LeadKind, type LeadSource, type LeadStage } from '@sscc/shared';
-import { AppError, badRequest, conflict } from '../lib/errors.ts';
+import { createHash } from 'node:crypto';
+import { ADMIN_ROLE_KEY, LEAD_INTERACTION_LABEL, LEAD_STAGE_LABEL, CALL_OUTCOME_LABEL, type CallOutcome, type LeadInteraction, type LeadKind, type LeadSource, type LeadStage } from '@sscc/shared';
+import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/errors.ts';
 import { Prisma, prisma, transaction, type Tx } from '../lib/prisma.ts';
 import { customerScope, findCustomerId, leadScope } from './access.ts';
 import { actorOf, can, type Actor, type Auth } from './context.ts';
@@ -18,7 +19,7 @@ async function assertOwner(tx: Tx, id: string | null | undefined) {
 }
 
 const day = (d: Date) => d.toISOString().slice(0, 16).replace('T', ' ');
-const digits = (phone: string) => phone.replace(/\D/g, '');
+export const digits = (phone: string) => phone.replace(/\D/g, '');
 /**
  * The same phone number written differently: "+91 98450 12345" and "98450-12345" match on their last ten digits.
  * Numbers shorter than six digits are not compared.
@@ -30,12 +31,12 @@ function samePhone(phone: string) {
   return Prisma.sql`right(regexp_replace("phone", '\\D', '', 'g'), ${n}) = ${d.slice(-n)} AND length(regexp_replace("phone", '\\D', '', 'g')) >= ${n}`;
 }
 
-export function logLead(tx: Tx, actor: Actor, leadId: string, type: string, summary: string, body = '') {
-  return tx.leadActivity.create({ data: { leadId, type, summary, body, actorId: actor.id, actorName: actor.name } });
+export function logLead(tx: Tx, actor: Actor, leadId: string, type: string, summary: string, body = '', id?: string) {
+  return tx.leadActivity.create({ data: { id, leadId, type, summary, body, actorId: actor.id, actorName: actor.name } });
 }
 
 /** One at a time: two people registering, changing or reopening leads with the same contact. */
-const lockContacts = (tx: Tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('lead-contact'))`;
+export const lockContacts = (tx: Tx) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('lead-contact'))`;
 
 /** An open lead with the same email or phone. Several opportunities for one customer naturally share a contact. */
 async function findDuplicate(tx: Tx, email: string, phone: string, exceptId?: string, forCustomerId?: string | null) {
@@ -60,7 +61,23 @@ async function refuseDuplicate(tx: Tx, auth: Auth, email: string, phone: string,
 
 export interface LeadInput {
   businessName: string; contactName: string; email: string; phone: string; businessType: string; requirements: string; source: LeadSource;
-  nextFollowUpAt: Date | null; followUpNote: string; ownerId: string | null; interestedIn: string; expectedValue: number | null; currency: string;
+  nextFollowUpAt: Date | null; followUpNote: string; ownerId: string | null; interestedIn: string; expectedValue: number | null; currency: string; place: string;
+}
+
+/**
+ * Writes a new lead with its number, history and audit entry: one from the form, or one of an import. The caller holds
+ * lockContacts and has checked the contact and the owner.
+ */
+export async function writeLead(tx: Tx, actor: Actor, data: LeadInput & { forCustomerId?: string | null; kind?: LeadKind; importId?: string; createdAt?: Date; updatedAt?: Date }, summary = 'Lead registered', ownerName?: string) {
+  const lead = await tx.lead.create({ data: { ...data, number: await nextNumber(tx, 'LD'), createdById: actor.id } });
+  await logLead(tx, actor, lead.id, 'CREATED', summary, data.requirements);
+  if (data.ownerId && data.ownerId !== actor.id) {
+    const name = ownerName ?? (await tx.user.findUniqueOrThrow({ where: { id: data.ownerId }, select: { name: true } })).name;
+    await logLead(tx, actor, lead.id, 'ASSIGNED', `Assigned to ${name} (previously Unassigned)`);
+  }
+  // Who it was given to, as an assignment from nobody, so the audit log can say so.
+  await audit(tx, actor, 'lead.create', 'Lead', { id: lead.id, name: `${lead.number} ${lead.businessName}` }, lead.ownerId ? { ownerId: { from: null, to: lead.ownerId } } : undefined);
+  return lead;
 }
 
 /** With `forCustomer`, the lead is a further sale to that customer (one the person can open). */
@@ -74,16 +91,11 @@ export async function createLead(auth: Auth, actor: Actor, input: LeadInput, for
     }
     await refuseDuplicate(tx, auth, input.email, input.phone, undefined, forCustomerId);
     await assertOwner(tx, input.ownerId);
-    const lead = await tx.lead.create({ data: { ...input, forCustomerId, kind: forCustomer?.kind ?? 'NEW_BUSINESS', number: await nextNumber(tx, 'LD'), createdById: actor.id } });
-    await logLead(tx, actor, lead.id, 'CREATED', 'Lead registered', input.requirements);
+    const lead = await writeLead(tx, actor, { ...input, forCustomerId, kind: forCustomer?.kind ?? 'NEW_BUSINESS' });
     if (input.ownerId && input.ownerId !== actor.id) {
-      const owner = await tx.user.findUniqueOrThrow({ where: { id: input.ownerId }, select: { name: true } });
-      await logLead(tx, actor, lead.id, 'ASSIGNED', `Assigned to ${owner.name} (previously Unassigned)`);
       await notify(tx, actor, [input.ownerId], { type: 'LEAD_ASSIGNED', title: `New lead: ${lead.businessName}`, body: `${actor.name} gave you lead ${lead.number}.`, leadId: lead.id });
     }
     if (input.nextFollowUpAt) await logLead(tx, actor, lead.id, 'FOLLOW_UP', `Follow-up set for ${day(input.nextFollowUpAt)} UTC`, input.followUpNote);
-    // Who it was given to, as an assignment from nobody, so the audit log can say so.
-    await audit(tx, actor, 'lead.create', 'Lead', { id: lead.id, name: `${lead.number} ${lead.businessName}` }, lead.ownerId ? { ownerId: { from: null, to: lead.ownerId } } : undefined);
     return lead;
   });
 }
@@ -151,6 +163,8 @@ async function updateLeadTx(tx: Tx, auth: Auth, actor: Actor, id: string, patch:
 }
 
 export const LEAD_BULK_MAX = 100;
+/** Leads deleted in one action, or chosen with Select all: as many as one import can add. */
+export const LEAD_DELETE_MAX = 1000;
 export interface LeadBulkResult { leadId: string; number: string | null; outcome: 'assigned' | 'unchanged' | 'skipped' | 'failed'; from?: string | null; error?: string }
 
 /**
@@ -191,11 +205,14 @@ export async function bulkAssignLeads(auth: Auth, leadIds: string[], ownerId: st
 }
 
 /** A call, email, meeting, message or note, optionally with the next follow-up and a new stage. */
-export async function addInteraction(auth: Auth, actor: Actor, id: string, i: { kind: LeadInteraction; body: string; nextFollowUpAt?: Date | null; followUpNote?: string; followUpDone?: boolean; stage?: LeadStage; lostReason?: string }) {
+export async function addInteraction(auth: Auth, actor: Actor, id: string, i: { kind: LeadInteraction; body: string; nextFollowUpAt?: Date | null; followUpNote?: string; followUpDone?: boolean; stage?: LeadStage; lostReason?: string; outcome?: CallOutcome; /** One per call, so that saving it again adds nothing. */ requestId?: string }) {
+  const entryId = i.requestId && createHash('sha256').update(`${id}:${actor.id}:${i.requestId}`).digest('hex');
   await transaction(async (tx) => {
-    await tx.$queryRaw`SELECT "id" FROM "Lead" WHERE "id" = ${id} FOR UPDATE`;
+    const found = await tx.$queryRaw<unknown[]>`SELECT "id" FROM "Lead" WHERE "id" = ${id} FOR UPDATE`;
+    if (!found.length) throw notFound('Lead'); // deleted with its import a moment ago
+    if (entryId && await tx.leadActivity.count({ where: { id: entryId } })) return; // saved already; the lead is locked, so no other request can be saving it
     const contact = i.kind !== 'NOTE';
-    await logLead(tx, actor, id, i.kind, LEAD_INTERACTION_LABEL[i.kind], i.body);
+    await logLead(tx, actor, id, i.kind, i.outcome ? `${LEAD_INTERACTION_LABEL[i.kind]}: ${CALL_OUTCOME_LABEL[i.outcome]}` : LEAD_INTERACTION_LABEL[i.kind], i.body, entryId);
     const { nextFollowUpAt: planned } = await tx.lead.findUniqueOrThrow({ where: { id }, select: { nextFollowUpAt: true } });
     const done = !!i.followUpDone && !!planned;
     if (done) await logLead(tx, actor, id, 'FOLLOW_UP_DONE', `Follow-up done (planned for ${day(planned)} UTC)`);
@@ -203,13 +220,49 @@ export async function addInteraction(auth: Auth, actor: Actor, id: string, i: { 
       where: { id }, select: { stage: true },
       data: { ...(contact && { lastContactedAt: new Date() }), ...(done && { nextFollowUpAt: null, followUpNote: '', followUpRemindedAt: null }) },
     });
-    // A first contact moves a new lead on, unless a stage was chosen.
-    const stage = i.stage ?? (lead.stage === 'NEW' && contact ? 'CONTACTED' : undefined);
+    // A first contact moves a new lead on, unless a stage was chosen. A call that reached nobody is not one.
+    const reached = contact && (!i.outcome || i.outcome === 'CONNECTED');
+    const stage = i.stage ?? (lead.stage === 'NEW' && reached ? 'CONTACTED' : undefined);
     const patch: LeadPatch = {};
     if (stage && stage !== lead.stage) Object.assign(patch, { stage, lostReason: i.lostReason });
     if (i.nextFollowUpAt !== undefined) Object.assign(patch, { nextFollowUpAt: i.nextFollowUpAt, followUpNote: i.followUpNote ?? '' });
     if (Object.keys(patch).length) await updateLeadTx(tx, auth, actor, id, patch);
   });
+}
+
+// ---------- Deletion ----------
+export const notConverted = { stage: { not: 'WON' }, customerId: null, convertedAt: null } satisfies Prisma.LeadWhereInput;
+const isConverted = (l: { stage: LeadStage; customerId: string | null; convertedAt: Date | null }) => l.stage === 'WON' || !!l.customerId || !!l.convertedAt;
+/**
+ * The leads a person may delete: any for Admin; for everyone else those they own, whatever other leads they can open. A
+ * converted lead says who a customer's conversion and payments are credited to, so only Admin can delete one.
+ */
+export const deletableLeads = (a: Auth): Prisma.LeadWhereInput => (a.roleKey === ADMIN_ROLE_KEY ? {} : { ownerId: a.userId, ...notConverted });
+
+/**
+ * Deletes the chosen leads for good, with their history, and leaves alone the ones the person may not delete. Customers,
+ * and everything of theirs, stay. The audit log keeps what was deleted. Refused when none of them may be deleted.
+ */
+export async function deleteLeads(auth: Auth, leadIds: string[]) {
+  return prisma.$transaction(async (tx) => {
+    // Locked, so a lead given to someone else, converted or called at this moment is seen here as it now is.
+    await tx.$queryRaw`SELECT "id" FROM "Lead" WHERE "id" = ANY(${leadIds}) ORDER BY "id" FOR UPDATE`;
+    const select = { id: true, number: true, businessName: true, stage: true, ownerId: true, customerId: true, convertedAt: true } satisfies Prisma.LeadSelect;
+    const [open, gone] = [
+      await tx.lead.findMany({ where: { AND: [{ id: { in: leadIds } }, leadScope(auth)] }, select }),
+      await tx.lead.findMany({ where: { AND: [{ id: { in: leadIds } }, deletableLeads(auth)] }, orderBy: { number: 'asc' }, select }),
+    ];
+    const kept = leadIds.filter((id) => !gone.some((l) => l.id === id)).map((leadId) => {
+      const l = open.find((x) => x.id === leadId); // one they cannot open is "not found", whether or not it exists
+      return { leadId, number: l?.number ?? null, reason: !l ? 'Lead not found.' : l.ownerId !== auth.userId ? 'You can only delete leads you own.' : 'Converted leads count in the sales reports, so only an administrator can delete them.' };
+    });
+    if (!gone.length) throw forbidden(kept.length === 1 ? kept[0]!.reason : 'None of these leads can be deleted. They may be converted, belong to someone else or be gone already.');
+    await tx.lead.deleteMany({ where: { AND: [{ id: { in: gone.map((l) => l.id) } }, deletableLeads(auth)] } });
+    const converted = gone.filter(isConverted).length, one = gone.length === 1 ? gone[0]! : null;
+    if (one) await audit(tx, actorOf(auth), 'lead.delete', 'Lead', { id: one.id, name: `${one.number} ${one.businessName}` }, { ownerId: one.ownerId, stage: LEAD_STAGE_LABEL[one.stage] });
+    else await audit(tx, actorOf(auth), 'lead.bulk_delete', 'Lead', { name: `${gone.length} leads` }, { ...(converted && { converted }), leads: gone.map((l) => `${l.number} ${l.businessName}`) });
+    return { deleted: gone.length, kept };
+  }, { timeout: 60_000, maxWait: 10_000 });
 }
 
 /**

@@ -53,8 +53,8 @@ export async function emitEvent(tx: Tx, type: OutboundEventType, ids: { customer
   if (endpoints.length) await tx.webhookDelivery.createMany({ data: endpoints.map((e) => ({ eventId: event.id, endpointId: e.id })) });
 }
 
-/** Next number in a yearly sequence, e.g. SS-2026-00001 (LD for leads). Atomic under concurrency. */
-export async function nextNumber(tx: Tx, scope: 'SS' | 'SP' | 'SF' | 'LD') {
+/** Next number in a yearly sequence, e.g. SS-2026-00001 (LD for leads, IM for lead imports). Atomic under concurrency. */
+export async function nextNumber(tx: Tx, scope: 'SS' | 'SP' | 'SF' | 'LD' | 'IM') {
   const year = new Date().getUTCFullYear();
   const [row] = await tx.$queryRaw<{ value: number }[]>`
     INSERT INTO "Counter" ("scope", "year", "value") VALUES (${scope}, ${year}, 1)

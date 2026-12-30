@@ -10,7 +10,11 @@ import type { Auth } from './context.ts';
 export const effectivePermissions = (role: { key: string | null; permissions: { permission: string }[] }): Permission[] =>
   role.key === ADMIN_ROLE_KEY ? ALL_PERMISSIONS : role.permissions.map((x) => x.permission).filter(isPermission).filter((p) => !ADMIN_ONLY_PERMISSIONS.includes(p));
 
-/** What a person may do: their role's permissions, and bulk messaging when Admin allowed it for them. */
+/**
+ * What a person may do: their role's permissions, and groups and bulk messages when Admin allowed those for them. Either
+ * one is enough and neither can take away the other: the person's own stays when their role changes, and the role's stays
+ * when their own is taken away.
+ */
 export const personPermissions = (u: { bulkMessaging: boolean; role: Parameters<typeof effectivePermissions>[0] }): Permission[] =>
   [...new Set([...effectivePermissions(u.role), ...(u.bulkMessaging ? ['messages.bulk' as const] : [])])];
 

@@ -28,9 +28,23 @@ When the server starts it adds the permission to the database. Admin has it at o
 
 `server/tests/permissions.test.ts` fails when an API route has no permission check (or no reason on its reviewed list), when a declared permission is never checked, and when a declaration is faulty.
 
-## The one given per person
+## The one that can also be given per person
 
-`messages.bulk` (groups and bulk messages) is `adminOnly`, so no role can carry it. Admin allows it for one person at a time on their page under **Team**; it is stored in `User.bulkMessaging` and added to that person's permissions by `personPermissions` (`server/src/services/roles.ts`). In the code it is checked like any other permission. Direct messages need none.
+`messages.bulk` (groups and bulk messages) can be given in two ways, both by Admin only:
+
+- **To a role**, in the role editor, like any other permission. Everyone with the role has it, and a role of any type may hold it.
+- **To one person**, on their page under **Team**. This is stored in `User.bulkMessaging` and stays theirs when their role changes.
+
+Either is enough, and neither takes the other away (`personPermissions` in `server/src/services/roles.ts`):
+
+| Role | Person | Allowed |
+|---|---|---|
+| Yes | Yes | Yes |
+| Yes | No | Yes, from the role. To take it away, edit the role or give the person another one |
+| No | Yes | Yes, their own |
+| No | No | No |
+
+There is no way to refuse it to one person whose role gives it. In the code it is checked like any other permission: creating groups, managing them and bulk messages all need this one key. Direct messages need none.
 
 ## Changing or removing one
 

@@ -3,6 +3,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router';
 import { Bell, Blocks, CalendarCheck, ChartNoAxesColumn, FileClock, Inbox, KeyRound, LayoutDashboard, LogOut, Menu, MessagesSquare, Moon, Plus, Search, Settings, Sun, Target, UserCog, Users, X, type LucideIcon } from 'lucide-react';
 import { isAttendanceRole, type Permission } from '@sscc/shared';
 import { api, queryClient, useAction, useGet, type Me, type Notice, type Page } from './api.ts';
+import { CallOutcomePrompt } from './LeadContact.tsx';
 import { NoticeList } from './pages/Notifications.tsx';
 import { useCan, useMe, useSignOut } from './session.tsx';
 import { Avatar, Button, cx, Load, PageBoundary } from './ui.tsx';
@@ -57,7 +58,7 @@ export function ThemeToggle({ className }: { className?: string }) {
 const Unread = ({ n, className }: { n: number; className?: string }) => (n > 0 ? <span className={cx('num min-w-[18px] rounded-full bg-primary px-1 text-center text-[11px] leading-[18px] font-semibold text-on-primary', className)}>{n > 99 ? '99+' : n}<span className="sr-only"> unread</span></span> : null);
 
 /** Closes a popup on outside click or Escape. */
-function useDismiss(open: boolean, close: () => void) {
+export function useDismiss(open: boolean, close: () => void) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -170,6 +171,7 @@ export function Layout() {
         <main id="main" className="mx-auto max-w-[1280px] px-4 py-7 sm:px-8 lg:px-10 lg:py-9"><PageBoundary at={pathname + search}><Outlet /></PageBoundary></main>
       </div>
 
+      <CallOutcomePrompt />
       {menu && (
         <div className="fixed inset-0 z-40 lg:hidden">
           <div className="absolute inset-0 bg-black/40" onClick={() => setMenu(false)} />

@@ -35,6 +35,9 @@ async function lockConversation(tx: Tx, a: Auth, id: string) {
 const EXCERPT = 160;
 const excerpt = (s: string) => (s.length > EXCERPT ? `${s.slice(0, EXCERPT).trimEnd()}…` : s);
 
+/** The start of a message, for a list or a reply. Of a deleted one, only that it was deleted. */
+const quote = (m: { body: string; deletedAt: Date | null; _count: { files: number } }) => (m.deletedAt ? { body: '', files: 0, deleted: true } : { body: excerpt(m.body), files: m._count.files, deleted: false });
+
 /** All unread messages, over every conversation the person is in. Their own never count: sending marks as read. */
 export async function unreadMessages(userId: string): Promise<number> {
   const [r] = await prisma.$queryRaw<{ n: number }[]>`
@@ -54,7 +57,7 @@ export async function listConversations(a: Auth, o: { q?: string; skip: number; 
   const [rows, total] = await Promise.all([
     prisma.conversation.findMany({ where, orderBy: [{ lastMessageAt: 'desc' }, { id: 'asc' }], skip: o.skip, take: o.take, select: {
       ...head, lastMessageAt: true, participants: { where: { userId: a.userId }, select: { lastReadSeq: true } },
-      messages: { orderBy: { seq: 'desc' }, take: 1, select: { body: true, sender: { select: { id: true, name: true } }, _count: { select: { files: true } } } },
+      messages: { orderBy: { seq: 'desc' }, take: 1, select: { body: true, deletedAt: true, sender: { select: { id: true, name: true } }, _count: { select: { files: true } } } },
     } }),
     prisma.conversation.count({ where }),
   ]);
@@ -64,7 +67,7 @@ export async function listConversations(a: Auth, o: { q?: string; skip: number; 
     const last = c.messages[0], who = others.get(c.id);
     return {
       id: c.id, kind: c.kind, title: who?.name ?? c.title, person: who ?? null, unread: c.lastSeq - c.participants[0]!.lastReadSeq, lastMessageAt: c.lastMessageAt,
-      last: last ? { sender: last.sender.name, mine: last.sender.id === a.userId, body: excerpt(last.body), files: last._count.files } : null,
+      last: last ? { sender: last.sender.name, mine: last.sender.id === a.userId, ...quote(last) } : null,
     };
   }) };
 }
@@ -96,8 +99,8 @@ export async function listMessages(a: Auth, id: string, o: { before?: number; ar
     where: { conversationId: id, ...(o.around ? { seq: { gte: o.around - PAGE / 2, lte: o.around + PAGE / 2 } } : o.before ? { seq: { lt: o.before } } : {}) },
     orderBy: { seq: 'desc' }, take: PAGE + 1,
     select: {
-      id: true, seq: true, body: true, createdAt: true, sender: { select: { id: true, name: true } },
-      replyTo: { select: { id: true, seq: true, body: true, sender: { select: { name: true } }, _count: { select: { files: true } } } },
+      id: true, seq: true, body: true, createdAt: true, editedAt: true, deletedAt: true, sender: { select: { id: true, name: true } },
+      replyTo: { select: { id: true, seq: true, body: true, deletedAt: true, sender: { select: { name: true } }, _count: { select: { files: true } } } },
       files: { orderBy: { fileName: 'asc' }, select: { id: true, fileName: true, mimeType: true, size: true } },
     },
   });
@@ -105,11 +108,13 @@ export async function listMessages(a: Auth, id: string, o: { before?: number; ar
   const readers = items.some((m) => m.sender.id === a.userId) ? await prisma.conversationParticipant.findMany({ where: { conversationId: id, leftAt: null, userId: { not: a.userId } }, select: { lastReadSeq: true, joinedSeq: true } }) : [];
   return {
     more: !o.around && rows.length > PAGE,
-    items: items.map((m) => {
+    items: items.map(({ deletedAt, ...m }) => {
       const to = readers.filter((p) => p.joinedSeq < m.seq); // someone added later was never sent it
       return {
-        ...m, mine: m.sender.id === a.userId,
-        replyTo: m.replyTo && { id: m.replyTo.id, seq: m.replyTo.seq, sender: m.replyTo.sender.name, body: excerpt(m.replyTo.body), files: m.replyTo._count.files },
+        ...m, mine: m.sender.id === a.userId, deleted: !!deletedAt,
+        // What a deleted message said, had attached or answered is not given to anyone, its sender included.
+        ...(deletedAt && { body: '', files: [], editedAt: null }),
+        replyTo: m.replyTo && !deletedAt ? { id: m.replyTo.id, seq: m.replyTo.seq, sender: m.replyTo.sender.name, ...quote(m.replyTo) } : null,
         /** Your own message: how many of the people it went to have read it. */
         read: m.sender.id === a.userId ? { by: to.filter((p) => p.lastReadSeq >= m.seq).length, of: to.length } : null,
       };
@@ -129,7 +134,7 @@ export async function messageReaders(a: Auth, id: string, messageId: string) {
 
 export async function searchMessages(a: Auth, q: string) {
   const rows = await prisma.conversationMessage.findMany({
-    where: { conversation: conversationScope(a), OR: [{ body: { contains: q, mode: 'insensitive' } }, { files: { some: { fileName: { contains: q, mode: 'insensitive' } } } }] },
+    where: { conversation: conversationScope(a), deletedAt: null, OR: [{ body: { contains: q, mode: 'insensitive' } }, { files: { some: { fileName: { contains: q, mode: 'insensitive' } } } }] },
     orderBy: { createdAt: 'desc' }, take: 30,
     select: { id: true, seq: true, body: true, createdAt: true, sender: { select: { id: true, name: true } }, files: { select: { fileName: true } }, conversation: { select: { id: true, kind: true, title: true, participants: { where: { userId: { not: a.userId } }, take: 1, select: { user: { select: { name: true } } } } } } },
   });
@@ -149,9 +154,9 @@ export async function messagePeople(a: Auth) {
   return users.map((u) => ({ id: u.id, name: u.name, role: u.role.name, roleType: u.role.key === ADMIN_ROLE_KEY ? 'GENERAL' : u.role.type }));
 }
 
-/** A file of a conversation the person is in now. */
+/** A file of a conversation the person is in now. With its message deleted, it is kept but no longer given out. */
 export async function findMessageFile(a: Auth, fileId: string) {
-  const f = await prisma.conversationFile.findFirst({ where: { id: fileId, message: { conversation: conversationScope(a) } } });
+  const f = await prisma.conversationFile.findFirst({ where: { id: fileId, message: { deletedAt: null, conversation: conversationScope(a) } } });
   if (!f) throw notFound('File');
   return f;
 }
@@ -199,7 +204,13 @@ async function addMessage(tx: Tx, a: Auth, c: Head, m: NewMessage) {
   const again = await tx.conversationMessage.findUnique({ where: { conversationId_senderId_clientId: { conversationId: c.id, senderId: a.userId, clientId: m.clientId } }, select: { id: true, seq: true } });
   if (again) return { ...again, added: false };
   if (!m.body && !m.files.length) throw badRequest('Write a message or attach a file.', { body: 'Write a message or attach a file' });
-  if (m.replyToId && !(await tx.conversationMessage.count({ where: { id: m.replyToId, conversationId: c.id } }))) throw badRequest('The message you are replying to is not in this conversation.');
+  if (m.replyToId) {
+    // A message of this conversation; or, in a direct one, a bulk message its writer got from the other person.
+    const bulk: Prisma.ConversationMessageWhereInput = { senderId: { not: a.userId }, sender: { conversations: { some: { conversationId: c.id } } }, conversation: { kind: 'ANNOUNCEMENT', ...conversationScope(a) } };
+    const to = await tx.conversationMessage.findFirst({ where: { id: m.replyToId, OR: [{ conversationId: c.id }, ...(c.kind === 'DIRECT' ? [bulk] : [])] }, select: { deletedAt: true } });
+    if (!to) throw badRequest('The message you are replying to is not in this conversation.');
+    if (to.deletedAt) throw conflict('The message you are replying to was deleted.');
+  }
   const now = new Date(), { lastSeq: seq } = await tx.conversation.update({ where: { id: c.id }, data: { lastSeq: { increment: 1 }, lastMessageAt: now }, select: { lastSeq: true } });
   const { id } = await tx.conversationMessage.create({ data: { conversationId: c.id, seq, senderId: a.userId, body: m.body, clientId: m.clientId, replyToId: m.replyToId, createdAt: now, files: { create: m.files } }, select: { id: true } });
   await tx.conversationParticipant.update({ where: { conversationId_userId: { conversationId: c.id, userId: a.userId } }, data: { lastReadSeq: seq } });
@@ -219,6 +230,44 @@ export const postMessage = (a: Auth, id: string, m: NewMessage) => transaction(a
     need(a, 'messages.bulk');
   }
   return addMessage(tx, a, c, m);
+});
+
+/** A message the person sent, in a conversation they are in now. Nobody changes someone else's, Admin included. */
+async function ownMessage(tx: Tx, a: Auth, id: string, messageId: string) {
+  const c = await lockConversation(tx, a, id);
+  const m = await tx.conversationMessage.findFirst({ where: { id: messageId, conversationId: id }, select: { id: true, senderId: true, body: true, deletedAt: true, _count: { select: { files: true } } } });
+  if (!m) throw notFound('Message');
+  if (m.senderId !== a.userId) throw forbidden('You can only change messages you sent.');
+  return { c, m };
+}
+/** Keeps what the message said, in its history, and shows the change on the screens of the people in the conversation. */
+async function changed(tx: Tx, a: Auth, conversationId: string, change: { messageId: string; kind: 'EDITED' | 'DELETED'; bodyBefore: string; bodyAfter: string | null; createdAt: Date }) {
+  await tx.conversationMessageChange.create({ data: { ...change, changedById: a.userId } });
+  // The audit log says that it happened, not what was written: its readers may not be in the conversation.
+  await audit(tx, actorOf(a), change.kind === 'EDITED' ? 'message.edit' : 'message.delete', 'Conversation', { id: conversationId }, {});
+  await signalConversation(tx, conversationId, (await tx.conversationParticipant.findMany({ where: { conversationId, leftAt: null }, select: { userId: true } })).map((p) => p.userId));
+}
+
+/** Changes the text of one's own message. Its place, files, replies and who has read it stay; nobody is notified again. */
+export const editMessage = (a: Auth, id: string, messageId: string, body: string) => transaction(async (tx) => {
+  const { c, m } = await ownMessage(tx, a, id, messageId);
+  if (m.deletedAt) throw conflict('This message was deleted.');
+  // New text in a bulk message reaches everyone who got it, so that takes the same permission as sending one.
+  if (c.kind === 'ANNOUNCEMENT') need(a, 'messages.bulk');
+  if (!body && !m._count.files) throw badRequest('Write a message, or delete it instead.', { body: 'Write a message, or delete it instead' });
+  if (body === m.body) return;
+  const now = new Date();
+  await tx.conversationMessage.update({ where: { id: m.id }, data: { body, editedAt: now } });
+  await changed(tx, a, id, { messageId: m.id, kind: 'EDITED', bodyBefore: m.body, bodyAfter: body, createdAt: now });
+});
+
+/** Hides one's own message from everyone. The message, its files and its history stay stored. Deleting it again changes nothing. */
+export const deleteMessage = (a: Auth, id: string, messageId: string) => transaction(async (tx) => {
+  const { m } = await ownMessage(tx, a, id, messageId);
+  if (m.deletedAt) return;
+  const now = new Date();
+  await tx.conversationMessage.update({ where: { id: m.id }, data: { deletedAt: now } });
+  await changed(tx, a, id, { messageId: m.id, kind: 'DELETED', bodyBefore: m.body, bodyAfter: null, createdAt: now });
 });
 
 const byKey = (uniqueKey: string) => prisma.conversation.findUnique({ where: { uniqueKey }, select: { id: true } });

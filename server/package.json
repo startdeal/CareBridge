@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch --clear-screen=false src/index.ts",
-    "build": "prisma generate && esbuild src/index.ts src/worker.ts src/scripts/seed.ts src/scripts/create-admin.ts --bundle --platform=node --format=esm --target=node22 --packages=external --alias:@sscc/shared=../shared/src/index.ts --outdir=dist --sourcemap",
+    "build": "prisma generate && esbuild src/index.ts src/worker.ts src/lib/sheet-worker.ts src/scripts/seed.ts src/scripts/create-admin.ts --bundle --platform=node --format=esm --target=node22 --packages=external --alias:@sscc/shared=../shared/src/index.ts --outdir=dist --sourcemap",
     "start": "node --enable-source-maps dist/index.js",
     "start:worker": "node --enable-source-maps dist/worker.js",
     "typecheck": "tsc --noEmit",
@@ -28,6 +28,7 @@
     "helmet": "^8.3.0",
     "multer": "^2.5.0",
     "pg": "^8.23.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
     "zod": "^4.6.7"
   },
   "devDependencies": {

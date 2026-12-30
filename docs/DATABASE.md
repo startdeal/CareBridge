@@ -20,6 +20,7 @@ erDiagram
   Customer ||--o{ Activity : timeline
   User |o--o{ Lead : owns
   Lead }o--o| Customer : "becomes"
+  LeadImport |o--o{ Lead : added
   Customer |o--o{ Lead : "further sales"
   Customer ||--o{ CustomerFollowUp : "is followed up"
   User ||--o{ SalesTarget : "aims for"
@@ -28,6 +29,7 @@ erDiagram
   User ||--o{ ConversationParticipant : "takes part as"
   Conversation ||--o{ ConversationMessage : holds
   ConversationMessage ||--o{ ConversationFile : has
+  ConversationMessage ||--o{ ConversationMessageChange : "was changed by"
   Customer ||--o{ OutboundEvent : "is told"
   OutboundEvent ||--o{ WebhookDelivery : "is sent by"
   WebhookEndpoint ||--o{ WebhookDelivery : receives
@@ -44,11 +46,12 @@ erDiagram
 |---|---|---|
 | `Role`, `RolePermission` | Roles and their permissions | Built-in roles have a `key` (`ADMIN`, `MANAGER`). Admin's permissions are not stored: it always has all |
 | `Permission` | The permissions the app declares ([PERMISSIONS.md](PERMISSIONS.md)) | Updated when the server starts; rows are never deleted. `reviewedAt` is null while it is new to Admins, `retiredAt` is set once the app no longer has it. `RolePermission.permission` holds the same key |
-| `User` | Team members | `email` unique; only a password hash is stored. `bulkMessaging`: Admin allowed this person to create message groups and send bulk messages |
+| `User` | Team members | `email` unique; only a password hash is stored. `bulkMessaging`: Admin allowed this person to create message groups and send bulk messages (their role may allow it too: `messages.bulk` in `RolePermission`) |
 | `Session` | Signed-in sessions | The ID is a hash of the cookie |
 | `Customer` | Customers | `socialSellAccountId` unique: the link to SocialSell |
 | `CustomerNote`, `TicketNote` | Internal notes | Separate tables, never read by the integration |
 | `Lead`, `LeadActivity` | Possible sales and their history | `kind` and `forCustomerId` mark a further sale to an existing customer. `expectedValue` is an estimate, never revenue |
+| `LeadImport` | Imports of leads from Excel or CSV | Counts only: the file is not stored. `Lead.importId` marks the leads it added. Kept when those are deleted; what was deleted, and by whom, is in `AuditLog` (`lead.import_delete`) |
 | `CustomerFollowUp` | Onboarding, renewals, satisfaction checks | `remindedAt` stops a second reminder; a new date clears it |
 | `SalesTarget` | Monthly targets | One per person and month. Revenue is not stored: it is counted from `Payment` |
 | `Ticket` | Requests | `number` unique (`SS-2026-00001`). `priority` and `status` are separate. `externalRef` unique: SocialSell's ticket ID. `deletedAt`: deleted in SocialSell, kept read-only and left out of lists and counts. `sourceUpdatedAt`: time of the last SocialSell edit applied. `serviceId` or `customServiceName`: what the customer asked for. `estimate…`: from before proposals were the only quotation, read-only |
@@ -66,9 +69,10 @@ erDiagram
 | `Notification` | Alerts in the app | `conversationId`: about internal messages; at most one unread per person and conversation |
 | `Conversation` | Internal messages between team members: direct, group or bulk (`ANNOUNCEMENT`) | Separate tables, never read by the integration. `uniqueKey` allows one direct conversation per pair, and stops a repeated request from creating a second group or bulk message. `lastSeq`: number of the latest message |
 | `ConversationParticipant` | Who is in it, and how far they have read | One per person and conversation. Unread is `lastSeq` minus `lastReadSeq`. `leftAt`: removed, without access; the row stays. `joinedSeq`: the latest message when they came in |
-| `ConversationMessage`, `ConversationFile` | Messages and their files | `seq` counts from 1 in each conversation. `clientId` is unique per sender and conversation, so a repeat is not stored twice. Never edited or deleted. Files are in `UPLOAD_DIR` |
+| `ConversationMessage`, `ConversationFile` | Messages and their files | `seq` counts from 1 in each conversation. `clientId` is unique per sender and conversation, so a repeat is not stored twice. Never removed: `editedAt` and `deletedAt` mark a message its sender changed or deleted. Files are in `UPLOAD_DIR`, also after a deletion |
+| `ConversationMessageChange` | History of a message: one row per edit and for the deletion | `kind`, `bodyBefore`, `bodyAfter` (null for a deletion), `changedById` and the time. The sender and the time it was sent are on the message. Not shown on any screen or by the API; the audit log records that a message was edited or deleted, without its text |
 | `AuditLog` | Who changed what, and when | |
-| `Setting` | Company name, currency, plans, modules, the attendance office area and the working hours | `attendance.office` (latitude, longitude, radius) and `attendance.hours` (start, end, time zone) and `attendance.developersFrom` (when attendance began to cover Developers, so earlier days are not shown as missed) are read only by the attendance service and are not sent with the general settings |
+| `Setting` | Company name, currency, plans, modules, the attendance office area and the working hours | `attendance.office` (latitude, longitude, radius, required accuracy) and `attendance.hours` (start, end, time zone) and `attendance.developersFrom` (when attendance began to cover Developers, so earlier days are not shown as missed) are read only by the attendance service and are not sent with the general settings |
 | `Attendance` | A Sales Executive's or Developer's working day | One per person and `date` (in `timeZone`: the company's, from `attendance.hours`, or `Asia/Kolkata` until Admin saves the hours; days from earlier versions may have the device's). `punchInAt`/`punchOutAt` are server times; a check keeps punch-out after punch-in. `timing`, `onTimeUntil` and `lateUntil` keep the punch-in result and the times it was judged by (null for days before time rules existed) |
 | `AttendanceRule` | Punch-in times set by Admin | One per `startDate`; the latest started one is in force. With none, the standard times in `shared` apply. A check keeps `onTimeUntil` before `lateUntil` |
 | `EarlyCheckout` | A request to punch out before the working hours end | One per `Attendance`. `leaveAt` is the checkout time asked for; `status`, `decidedBy` and `decisionComment` hold Admin's decision |

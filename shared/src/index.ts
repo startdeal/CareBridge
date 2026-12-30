@@ -86,6 +86,12 @@ export const LEAD_SOURCE_LABEL: Record<LeadSource, string> = {
   EVENT: 'Event', ADVERTISEMENT: 'Advertisement', PARTNER: 'Partner', OTHER: 'Other',
 };
 /** New business, or a further sale to a customer the team already has. */
+/** What a file of leads may hold (the size limit is UPLOAD's). */
+export const LEAD_IMPORT = { extensions: ['xlsx', 'xls', 'csv'], maxRows: 1000, maxColumns: 50 } as const;
+export const LEAD_IMPORT_FIELDS = ['name', 'phone', 'email', 'place', 'company', 'source', 'service', 'executive'] as const;
+export type LeadImportField = (typeof LEAD_IMPORT_FIELDS)[number];
+export const LEAD_IMPORT_LABEL: Record<LeadImportField, string> = { name: 'Name', phone: 'Phone', email: 'Email', place: 'Place', company: 'Company', source: 'Lead Source', service: 'Service', executive: 'Sales Executive' };
+export type LeadImportStatus = 'ready' | 'invalid' | 'duplicate' | 'excluded';
 export const LEAD_KINDS = ['NEW_BUSINESS', 'ADDITIONAL_SERVICE', 'CUSTOM_DEVELOPMENT'] as const;
 export type LeadKind = (typeof LEAD_KINDS)[number];
 export const LEAD_KIND_LABEL: Record<LeadKind, string> = { NEW_BUSINESS: 'New business', ADDITIONAL_SERVICE: 'Additional service', CUSTOM_DEVELOPMENT: 'Custom development' };
@@ -100,6 +106,10 @@ export const FOLLOW_UP_KIND_LABEL: Record<FollowUpKind, string> = { ONBOARDING: 
 export const LEAD_INTERACTIONS = ['CALL', 'EMAIL', 'MEETING', 'MESSAGE', 'NOTE'] as const;
 export type LeadInteraction = (typeof LEAD_INTERACTIONS)[number];
 export const LEAD_INTERACTION_LABEL: Record<LeadInteraction, string> = { CALL: 'Call', EMAIL: 'Email', MEETING: 'Meeting or demo', MESSAGE: 'Message', NOTE: 'Note' };
+/** How a call to a lead went. Part of the call in the lead's history, and separate from the lead's stage. */
+export const CALL_OUTCOMES = ['CONNECTED', 'NOT_ANSWERED', 'BUSY', 'CALL_LATER'] as const;
+export type CallOutcome = (typeof CALL_OUTCOMES)[number];
+export const CALL_OUTCOME_LABEL: Record<CallOutcome, string> = { CONNECTED: 'Connected', NOT_ANSWERED: 'Not Answered', BUSY: 'Busy', CALL_LATER: 'Call Later' };
 
 export const ADMIN_ROLE_KEY = 'ADMIN';
 export const MANAGER_ROLE_KEY = 'MANAGER';
@@ -140,8 +150,8 @@ export type RoleType = (typeof ROLE_TYPES)[number];
 export const ROLE_TYPE_LABEL: Record<RoleType, string> = { GENERAL: 'General', DEVELOPER: 'Developer', SALES: 'Sales' };
 export const ROLE_TYPE_HELP: Record<RoleType, string> = {
   GENERAL: 'Any permissions except the ones only Admin has, with the standard dashboard.',
-  DEVELOPER: 'Technical tickets: the Developer dashboard, tickets, linked customers, reports and, if chosen, technical proposals for their own tickets. Never users, roles, settings, payments or leads.',
-  SALES: 'Leads and sales only: the Sales dashboard, leads and, if chosen, viewing the customers linked to them, with their follow-ups and where their requests and proposals stand. Never opening tickets, changing customers, users, roles, settings or payments.',
+  DEVELOPER: 'Technical tickets: the Developer dashboard, tickets, linked customers, reports and, if chosen, technical proposals for their own tickets. Never users, roles, settings, payments or leads. Can also be allowed groups and bulk messages.',
+  SALES: 'Leads and sales only: the Sales dashboard, leads and, if chosen, viewing the customers linked to them, with their follow-ups and where their requests and proposals stand. Never opening tickets, changing customers, users, roles, settings or payments. Can also be allowed groups and bulk messages.',
 };
 export const NOTIFICATION_TYPES = [
   'TICKET_NEW', 'TICKET_URGENT', 'TICKET_ASSIGNED', 'TICKET_REASSIGNED', 'CUSTOMER_REPLIED', 'MANAGER_REPLIED',
@@ -302,6 +312,9 @@ export function pastLeave(today: string, next: { startDate: string; endDate: str
   const dayAfter = new Date(Date.parse(was.endDate) + 86_400_000).toISOString().slice(0, 10);
   return next.endDate > was.endDate && dayAfter < today ? 'endDate' : null;
 }
+/** Why an employee's screen could not confirm that they are at the office (reported to the server's log). */
+export const LOCATION_PROBLEMS = [...LOCATION_ERRORS, 'inaccurate', 'outside'] as const;
+export type LocationProblem = (typeof LOCATION_PROBLEMS)[number];
 export const ATTENDANCE_LIMITS = {
   /** A captured photo, as JPEG. */
   photoMaxBytes: 2 * 1024 * 1024,
@@ -320,6 +333,16 @@ export const ATTENDANCE_LIMITS = {
   /** The office area Admin sets: punches are accepted only within this many metres of the office, once it is set. */
   officeRadiusMin: 50,
   officeRadiusMax: 5000,
-  /** A reading less precise than this (metres) cannot show whether the person is at the office, so it is refused. */
+  /**
+   * How precise a reading must be, in metres (apart from the radius): Admin's setting, within these limits, and what
+   * applies until Admin sets one. A reading less precise than locationMaxAccuracy is accepted only if Admin allows it
+   * and the person is inside the radius even if the reading is wrong by that much (requiredAccuracy).
+   */
+  accuracyMin: 50,
+  accuracyMax: 300,
   locationMaxAccuracy: 100,
+  /** A punch keeps reading the location for at most this long, to get a more precise one. */
+  locateSeconds: 25,
+  /** On a computer, which has no GPS and settles slowly, it goes on until here while no reading was good enough. */
+  locateSecondsComputer: 60,
 } as const;

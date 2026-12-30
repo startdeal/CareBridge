@@ -42,7 +42,7 @@ describe('the registry', () => {
       expect([key, allowedForRoleType('GENERAL', key), allowedForRoleType('DEVELOPER', key), allowedForRoleType('SALES', key)]).toEqual([key, true, types.includes('D'), types.includes('S')]);
       expect(withRequired([key]).sort()).toEqual([...new Set([key, ...(name === 'view' || ['dashboard', 'reports', 'audit'].includes(m) ? [] : [`${m}.view`])])].sort());
     }
-    expect([...ADMIN_ONLY_PERMISSIONS].sort()).toEqual(['attendance.approve', 'attendance.manage', 'attendance.view_all', 'customers.assign_manager', 'leads.bulk_assign', 'leads.targets', 'messages.bulk', 'payments.export', 'payments.refund', 'roles.manage', 'services.sync', 'settings.manage']);
+    expect([...ADMIN_ONLY_PERMISSIONS].sort()).toEqual(['attendance.approve', 'attendance.manage', 'attendance.view_all', 'customers.assign_manager', 'leads.bulk_assign', 'leads.import_history', 'leads.targets', 'payments.export', 'payments.refund', 'roles.manage', 'services.sync', 'settings.manage']);
     for (const k of ADMIN_ONLY_PERMISSIONS) for (const t of ['GENERAL', 'DEVELOPER', 'SALES'] as const) expect(allowedForRoleType(t, k), k).toBe(false);
   });
 });
@@ -158,6 +158,7 @@ describe('every API route', () => {
     'services.ts get /': 'payments: Admin or services.manage', 'services.ts get /export': 'payments.export', 'services.ts get /fees': 'settings.manage or services.create', 'services.ts get /settings': 'settings.manage',
     'services.ts post /:id/simulate-refund': 'payments.refund', 'services.ts post /:id/refund': 'payments.refund',
     ...Object.fromEntries(['get /unread-count', 'get /people', 'get /search', 'get /files/:id', 'get /conversations', 'get /conversations/:id', 'get /conversations/:id/messages', 'get /conversations/:id/messages/:messageId/readers', 'post /conversations/:id/read', 'post /conversations/:id/messages', 'post /direct'].map((r) => [`messages.ts ${r}`, 'one\'s own conversations'])),
+    ...Object.fromEntries(['patch', 'delete'].map((m) => [`messages.ts ${m} /conversations/:id/messages/:messageId`, 'one\'s own messages; see message-changes.test.ts'])),
     'users.ts get /': 'roles: roles.manage or users.view',
   };
   it('checks a permission, or is on the reviewed list', () => {

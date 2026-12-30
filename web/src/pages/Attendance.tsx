@@ -6,12 +6,13 @@ import { Link } from 'react-router';
 import { CalendarCheck, CalendarPlus, CircleCheckBig, Clock, ExternalLink, Hourglass, ImageOff, LogIn, LogOut, MapPin, MapPinOff, Pencil, RefreshCw, TimerOff, Undo2, UserX, type LucideIcon } from 'lucide-react';
 import {
   ATTENDANCE_LIMITS, ATTENDANCE_ROLE_LABEL, ATTENDANCE_ROLE_TYPES, ATTENDANCE_STATES, ATTENDANCE_STATE_LABEL, ATTENDANCE_TIMINGS, ATTENDANCE_TIMING_LABEL, clockIn, dayIn, instantAt, isSunday, LEAVE_HALF_LABEL, LEAVE_HALVES, leaveDays, leaveLength, LEAVE_STATUSES, LEAVE_STATUS_LABEL, LEAVE_TYPES, LEAVE_TYPE_LABEL, PAST_LEAVE, pastLeave, LOCATION_ERROR_LABEL, SUNDAY_HOLIDAY,
-  type AttendanceState, type AttendanceTiming, type LeaveHalf, type LeaveType, type LocationError,
+  type AttendanceState, type AttendanceTiming, type LeaveHalf, type LeaveType,
 } from '@sscc/shared';
 import { api, ApiError, queryClient, useAction, useGet, withQuery, type AttendanceRecord, type AttendanceRow, type AttendanceSummary as Summary, type EarlyCheckout, type Employee, type LeaveRequest, type LocationCheck, type MyDay, type Page, type Person, type Punch } from '../api.ts';
 import { clockTime, isoDay, otherClock, timeZone, useFilters, validDay } from '../filters.ts';
 import { keepsAttendance } from '../Layout.tsx';
 import { useLive } from '../live.ts';
+import { findLocation, type Search } from '../locate.ts';
 import { aboutDistance, mapLink, useMapConfig } from '../map.tsx';
 import { useMe } from '../session.tsx';
 import { AttendanceBadge, Button, cx, DateFilter, Dialog, Empty, Field, fmtDay, fmtTime, FormDialog, LeaveBadge, Load, PageHeader, Pager, TimingBadge, toast, useConfirm, useLastPage, Views } from '../ui.tsx';
@@ -97,32 +98,17 @@ export function TodayCard({ compact }: { compact?: boolean }) {
 }
 
 type Cam = 'starting' | 'ready' | 'denied' | 'missing' | 'insecure' | 'error';
-type Loc = { s: 'finding' } | { s: 'ok'; latitude: number; longitude: number; accuracy: number; /** How old the reading is by now, in milliseconds. */ age: () => number } | { s: 'error'; error: LocationError };
-
-/**
- * One fresh location reading and its age. The age is measured on this device alone, so it does not matter whether its
- * clock agrees with the server's. A phone whose clock is wrong may still stamp readings with satellite time; those look
- * old, or from the future, without being so. Reading again then tells: when they are live, the stamp has moved on and the
- * difference has not. Otherwise the device is repeating an old reading, which keeps its age and is refused if too old.
- */
-async function readLocation() {
-  const read = () => new Promise<GeolocationPosition>((ok, fail) => navigator.geolocation.getCurrentPosition(ok, fail, { enableHighAccuracy: true, timeout: 15_000, maximumAge: 0 }));
-  const SAME = 60_000, behind = (p: GeolocationPosition) => (p.timestamp ? Date.now() - p.timestamp : 0);
-  let p = await read(), off = behind(p), live = false;
-  for (let again = 0; again < 3 && !live && Math.abs(off) > SAME; again++) {
-    await new Promise((r) => setTimeout(r, 1000));
-    const next = await read().catch(() => null);
-    if (!next) break;
-    const was = off;
-    off = behind(next);
-    live = next.timestamp > p.timestamp && Math.abs(off - was) < 5_000;
-    p = next;
-  }
-  const age = live ? 0 : Math.abs(off) <= SAME ? Math.max(0, off) : Math.abs(off);
-  // Two clocks: the wall clock can be corrected meanwhile, and the other one stops on some phones while they sleep.
-  const wall = Date.now(), tick = performance.now();
-  return { coords: p.coords, age: () => Math.round(age + Math.max(0, Date.now() - wall, performance.now() - tick)) };
-}
+const LOOKING: Search<LocationCheck> = { reading: null, check: null, error: null, done: false, readings: 0, seconds: 0, firstAccuracy: null };
+/** A reading this precise (metres) ends the search; until then a better one is looked for, for a short while. */
+const PRECISE = 50;
+/** Phones have GPS and computers mostly do not, so they need different advice. (An iPad calls itself a Mac, with touch.) */
+const isPhone = () => /Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent) || (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+/** Computers get longer to find a good enough location; phones settle quickly. */
+const lookFor = () => (isPhone() ? ATTENDANCE_LIMITS.locateSeconds : ATTENDANCE_LIMITS.locateSecondsComputer);
+const accepted = (c: Search<LocationCheck>['check']) => typeof c === 'object' && !!c?.required && c.accurate && c.inside;
+const preciseHelp = () => (isPhone() ? 'Turn on precise location, or move near a window or outdoors, then try again.'
+  : 'A computer finds its place from the Wi-Fi networks around it. Turn on Wi-Fi (even when a cable is plugged in) and location in the computer’s settings, then try again, or punch from your phone.');
+const turnOnHelp = () => (isPhone() ? 'Turn on location (GPS), then try again.' : 'Turn on Wi-Fi and location in the computer’s settings (in Windows: Privacy & security, Location), then try again.');
 const CAMERA_HELP: Record<Exclude<Cam, 'starting' | 'ready'>, string> = {
   denied: 'Camera access is blocked. Allow the camera for this site in your browser (usually the camera icon in the address bar, or the site settings), then try again.',
   missing: 'No camera was found. A live photo is needed to punch, so use a phone or a computer with a camera.',
@@ -131,17 +117,17 @@ const CAMERA_HELP: Record<Exclude<Cam, 'starting' | 'ready'>, string> = {
 };
 
 /**
- * Takes a live photo from the camera (there is deliberately no way to pick a saved picture) and reads the location
- * once. Nothing keeps running after the dialog closes: the camera is switched off and no location is watched.
+ * Takes a live photo from the camera (there is deliberately no way to pick a saved picture) and reads the location for
+ * a short while (see locate.ts). Nothing keeps running after the dialog closes: both are switched off.
  */
 function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence: MyDay['geofence']; onClose: () => void }) {
   const video = useRef<HTMLVideoElement>(null);
   const [cam, setCam] = useState<Cam>('starting');
   const [camTry, setCamTry] = useState(0);
   const [photo, setPhoto] = useState<{ blob: Blob; url: string; token: string } | null>(null);
-  const [loc, setLoc] = useState<Loc>({ s: 'finding' });
-  // With an office area set: whether this reading would be accepted (the server checks the punch again itself).
-  const [check, setCheck] = useState<Extract<LocationCheck, { required: true }> | 'failed' | 'not_needed' | null>(null);
+  // With an office area set, each reading comes with whether it would be accepted (the server checks the punch again itself).
+  const [loc, setLoc] = useState<Search<LocationCheck>>(LOOKING);
+  const stopLooking = useRef<(() => void) | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const verb = kind === 'IN' ? 'Punch In' : 'Punch Out';
@@ -161,20 +147,35 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
   }, [camTry]);
 
   const locate = () => {
-    if (!navigator.geolocation) { setLoc({ s: 'error', error: 'unsupported' }); return; }
-    setLoc({ s: 'finding' }); setCheck(null);
-    readLocation().then(
-      (p) => {
-        setLoc({ s: 'ok', latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: p.coords.accuracy, age: p.age });
-        if (geofence) {
-          api.post<LocationCheck>('/attendance/location-check', { latitude: p.coords.latitude, longitude: p.coords.longitude, accuracy: Math.round(p.coords.accuracy) })
-            .then((c) => setCheck(c.required ? c : 'not_needed'), () => setCheck('failed'));
+    stopLooking.current?.();
+    setLoc(LOOKING);
+    stopLooking.current = findLocation<LocationCheck>({
+      geo: navigator.geolocation, seconds: ATTENDANCE_LIMITS.locateSeconds,
+      // Without an office area any reading will do, so the first is taken.
+      enough: geofence ? PRECISE : Infinity,
+      longer: geofence && !isPhone() ? { seconds: lookFor(), accepted } : undefined,
+      check: geofence ? (r) => api.post<LocationCheck>('/attendance/location-check', { latitude: r.latitude, longitude: r.longitude, accuracy: r.accuracy }) : undefined,
+      onChange: (s) => {
+        setLoc(s);
+        const c = typeof s.check === 'object' && s.check?.required ? s.check : null;
+        const reason = s.error ?? (c && !c.accurate ? 'inaccurate' : c && !c.inside ? 'outside' : null);
+        // Noted in the server's log without the position, to see why it fails on some devices. Not worth an error here.
+        if (s.done && reason) {
+          void api.post('/attendance/location-report', { reason, readings: s.readings, seconds: Math.round(s.seconds), ...(s.reading && { accuracy: s.reading.accuracy }), ...(s.firstAccuracy !== null && { firstAccuracy: s.firstAccuracy }), ...(c && { needed: c.needed, distance: c.distance }) }).catch(() => {});
         }
       },
-      (e: GeolocationPositionError) => setLoc({ s: 'error', error: e.code === e.PERMISSION_DENIED ? 'denied' : e.code === e.TIMEOUT ? 'timeout' : 'unavailable' }),
-    );
+    });
   };
-  useEffect(locate, []);
+  useEffect(() => { locate(); return () => stopLooking.current?.(); }, []);
+  // On a computer, allowing the location in the address bar carries on by itself, without "Try again".
+  const denied = loc.error === 'denied';
+  useEffect(() => {
+    if (!denied || isPhone() || !navigator.permissions) return;
+    let state: PermissionStatus | null = null, gone = false;
+    const changed = () => { if (state?.state === 'granted') locate(); };
+    navigator.permissions.query({ name: 'geolocation' }).then((p) => { if (!gone) { state = p; p.addEventListener('change', changed); } }, () => {});
+    return () => { gone = true; state?.removeEventListener('change', changed); };
+  }, [denied]);
   useEffect(() => () => { if (photo) URL.revokeObjectURL(photo.url); }, [photo]);
 
   const take = async () => {
@@ -196,19 +197,20 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
 
   // Where the office area is set, a punch needs a precise enough reading within it; the buttons wait for that.
   // If the check itself fails, trying to punch is still allowed: the server decides either way.
-  const reading = typeof check === 'object' ? check : null;
-  const blocked = !!geofence && (loc.s === 'error' || (reading !== null && (!reading.accurate || !reading.inside)));
-  const waiting = loc.s === 'finding' || (!!geofence && loc.s === 'ok' && check === null);
+  const check = typeof loc.check === 'object' && loc.check?.required ? loc.check : null;
+  const verified = accepted(loc.check);
+  const blocked = !!geofence && loc.done && (loc.error !== null || (check !== null && !verified));
+  const waiting = !loc.done && !verified;
 
   const submit = async () => {
-    if (!photo || loc.s === 'finding' || blocked) return;
+    if (!photo || waiting || blocked) return;
     setBusy(true); setError('');
     const form = new FormData();
     form.set('token', photo.token); form.set('tz', timeZone());
-    if (loc.s === 'ok') {
-      form.set('latitude', String(loc.latitude)); form.set('longitude', String(loc.longitude));
-      form.set('accuracy', String(Math.round(loc.accuracy))); form.set('locationAge', String(loc.age()));
-    } else form.set('locationError', loc.error);
+    if (loc.reading) {
+      form.set('latitude', String(loc.reading.latitude)); form.set('longitude', String(loc.reading.longitude));
+      form.set('accuracy', String(loc.reading.accuracy)); form.set('locationAge', String(loc.reading.age()));
+    } else form.set('locationError', loc.error ?? 'unavailable');
     form.set('photo', photo.blob, 'punch.jpg');
     try {
       const r = await api.post<AttendanceRecord>(`/attendance/${kind === 'IN' ? 'punch-in' : 'punch-out'}`, form);
@@ -248,37 +250,45 @@ function PunchDialog({ kind, geofence, onClose }: { kind: 'IN' | 'OUT'; geofence
             </div>
           )}
         </div>
-        <div aria-live="polite" className="flex flex-wrap items-start gap-x-3 gap-y-2 text-sm">
-          {loc.s === 'finding' && <p className="text-muted"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Finding your location…</p>}
-          {loc.s === 'ok' && !geofence && <p className="text-good"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Location captured (within {Math.round(loc.accuracy).toLocaleString()} m)</p>}
-          {loc.s === 'ok' && geofence && !check && <p className="text-muted"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Checking you are at the office…</p>}
-          {geofence && check === 'not_needed' && <p className="text-good"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />Location captured</p>}
-          {geofence && check === 'failed' && <>
-            <p role="alert" className="min-w-0 flex-1 text-wait"><MapPinOff size={15} className="mr-1.5 inline align-[-3px]" />Could not check whether you are at the office. Check your internet connection, then try again.</p>
-            <Button sm icon={RefreshCw} onClick={locate}>Try again</Button>
-          </>}
-          {reading && reading.accurate && reading.inside && <p className="text-good"><MapPin size={15} className="mr-1.5 inline align-[-3px]" />At the office: {aboutDistance(reading.distance)} from it (allowed within {reading.radius.toLocaleString()} m)</p>}
-          {reading && (!reading.accurate || !reading.inside) && <>
-            <p className="min-w-0 flex-1 text-urgent-text"><MapPinOff size={15} className="mr-1.5 inline align-[-3px]" />
-              {!reading.accurate
-                ? `Your location is only precise to ${aboutDistance(loc.s === 'ok' ? loc.accuracy : 0)}; within ${reading.maxAccuracy} m is needed to check you are at the office. Turn on precise location, or move near a window or outdoors, then try again.`
-                : `You are ${aboutDistance(reading.distance)} from the office. Attendance can be marked only within ${reading.radius.toLocaleString()} m of it.`}
-            </p>
-            <Button sm icon={RefreshCw} onClick={locate}>Try again</Button>
-          </>}
-          {loc.s === 'error' && geofence && <>
-            <p className="min-w-0 flex-1 text-urgent-text"><MapPinOff size={15} className="mr-1.5 inline align-[-3px]" />{LOCATION_ERROR_LABEL[loc.error]}. Your location is needed: attendance can be marked only within {geofence.radius.toLocaleString()} m of the office.{loc.error === 'denied' ? ' Allow location for this site in your browser, then try again.' : ' Turn on location (GPS), then try again.'}</p>
-            <Button sm icon={RefreshCw} onClick={locate}>Try again</Button>
-          </>}
-          {loc.s === 'error' && !geofence && <>
-            <p className="min-w-0 flex-1 text-wait"><MapPinOff size={15} className="mr-1.5 inline align-[-3px]" />{LOCATION_ERROR_LABEL[loc.error]}. You can still {verb.toLowerCase()}; Admin will see it was recorded without a location.{loc.error === 'denied' && ' To include it, allow location for this site and try again.'}</p>
-            <Button sm icon={RefreshCw} onClick={locate}>Try again</Button>
-          </>}
-        </div>
-        <p className="text-sm text-muted">Your location is read once, now, and is not tracked afterwards.</p>
+        <LocationStatus loc={loc} check={check} verified={verified} geofence={geofence} verb={verb} onRetry={locate} />
+        <p className="text-sm text-muted">Your location is read only while this window is open, for up to {lookFor()} seconds, and is not tracked afterwards.</p>
         {error && <p role="alert" className="font-medium text-urgent-text">{error}</p>}
       </div>
     </Dialog>
+  );
+}
+
+/** How precise the location is, how far from the office, and whether it counts; and what to do when it does not. */
+function LocationStatus({ loc, check, verified, geofence, verb, onRetry }: { loc: Search<LocationCheck>; check: Extract<LocationCheck, { required: true }> | null; verified: boolean; geofence: MyDay['geofence']; verb: string; onRetry: () => void }) {
+  const r = loc.reading, unchecked = !!geofence && loc.done && loc.check === 'failed';
+  const notNeeded = !geofence || (typeof loc.check === 'object' && loc.check?.required === false);
+  const [tone, status] = loc.error ? [geofence ? 'text-urgent-text' : 'text-wait', LOCATION_ERROR_LABEL[loc.error]]
+    : !r ? ['text-muted', 'Finding your location…']
+    : verified ? ['text-good', 'Verified: at the office']
+    : notNeeded ? ['text-good', 'Location captured']
+    : !loc.done ? ['text-wait', check && !check.accurate ? 'Improving the accuracy…' : 'Checking…']
+    : unchecked ? ['text-wait', 'Could not be checked']
+    : ['text-urgent-text', check && !check.accurate ? 'Not verified: not accurate enough' : 'Not verified: outside the office area'];
+  const Icon = loc.error || (loc.done && !verified && !notNeeded) ? MapPinOff : MapPin;
+  // Near the edge of the area a rough location could be outside it, so there more accuracy is needed than Admin's setting.
+  const needs = !check ? '' : check.needed < check.maxAccuracy ? `Within ${check.needed.toLocaleString()} m is needed here, because you are close to the edge of the office area.` : `Within ${check.needed.toLocaleString()} m is needed to check you are at the office.`;
+  const help = loc.error
+    ? geofence ? `Your location is needed: attendance can be marked only within ${geofence.radius.toLocaleString()} m of the office. ${loc.error === 'denied' ? `Allow location for this site in your browser${isPhone() ? '' : ', and check that location is on in the computer’s settings'}, then try again.` : loc.error === 'unsupported' ? 'Use another browser or your phone.' : turnOnHelp()}`
+      : `You can still ${verb.toLowerCase()}; Admin will see it was recorded without a location.${loc.error === 'denied' ? ' To include it, allow location for this site and try again.' : ''}`
+    : unchecked ? 'Check your internet connection, then try again.'
+    : loc.done && check && !check.accurate ? `${needs} ${preciseHelp()}`
+    : loc.done && check && !check.inside ? `Attendance can be marked only within ${check.radius.toLocaleString()} m of the office.`
+    : !loc.done && check && !check.accurate ? `${needs} This can take up to ${lookFor()} seconds.` : '';
+  return (
+    <div className="space-y-2 rounded-lg border border-line px-4 py-3 text-sm">
+      <p aria-live="polite" className={cx('font-medium', tone)}><Icon size={15} className="mr-1.5 inline align-[-3px]" />{status}</p>
+      {r && <dl className="flex flex-wrap gap-x-8 gap-y-1">
+        <div className="flex gap-2"><dt className="shrink-0 text-muted">Accuracy</dt><dd className="num">within {r.accuracy.toLocaleString()} m</dd></div>
+        {check && <div className="flex gap-2"><dt className="shrink-0 text-muted">Distance from office</dt><dd className="num">{aboutDistance(check.distance)} (allowed {check.radius.toLocaleString()} m)</dd></div>}
+      </dl>}
+      {help && <p role={loc.done && !notNeeded ? 'alert' : undefined} className="text-muted">{help}</p>}
+      {loc.done && !verified && (!notNeeded || !!loc.error) && <Button sm icon={RefreshCw} onClick={onRetry}>Try again</Button>}
+    </div>
   );
 }
 

@@ -1,0 +1,14 @@
+-- Sales Executives can delete their own leads, as the owner asked: the Sales roles there are now, if they can work on
+-- leads, gain "Delete leads". It covers leads they own that are not converted (services/leads.ts). Each role's change is
+-- in the audit log. Nothing else about any role changes, and an administrator can take it away again under Roles.
+WITH granted AS (
+  INSERT INTO "RolePermission" ("roleId", "permission")
+  SELECT r."id", 'leads.delete' FROM "Role" r
+  WHERE r."type" = 'SALES' AND r."key" IS NULL
+    AND (SELECT count(*) FROM "RolePermission" p WHERE p."roleId" = r."id" AND p."permission" IN ('leads.view', 'leads.edit')) = 2
+  ON CONFLICT DO NOTHING
+  RETURNING "roleId"
+)
+INSERT INTO "AuditLog" ("id", "actorType", "actorId", "actorName", "action", "entityType", "entityId", "entityName", "details", "createdAt")
+SELECT gen_random_uuid()::text, 'SYSTEM', NULL, 'CareBridge update', 'role.update', 'Role', r."id", r."name", jsonb_build_object('added', jsonb_build_array('leads.delete')), now()
+FROM granted g JOIN "Role" r ON r."id" = g."roleId";
