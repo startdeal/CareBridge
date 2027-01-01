@@ -20,7 +20,7 @@ beforeAll(async () => {
   const R = await reset();
   U = { admin: await makeUser('Ada Admin', R.admin.id), manager: await makeUser('Max Manager', R.manager.id), other: await makeUser('Olga Other', R.manager.id) };
   [admin, manager, other] = await Promise.all([signIn(U.admin), signIn(U.manager), signIn(U.other)]);
-  customerId = (await admin.post('/customers', { name: 'Acme Owner', company: 'Acme', email: 'owner@acme.test', phone: '+91 98765 43210', plan: 'Growth', socialSellAccountId: 'SSA-1', purchaseDate: '2026-01-31' })).body.id;
+  customerId = (await admin.post('/customers', { name: 'Acme Owner', company: 'Acme', email: 'owner@acme.test', phone: '9876543210', plan: 'Growth', socialSellAccountId: 'SSA-1', purchaseDate: '2026-01-31' })).body.id;
   secondCustomerId = (await admin.post('/customers', { name: 'Second Co', email: 'x@second.test' })).body.id;
 });
 

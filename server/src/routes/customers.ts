@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { CUSTOMER_STATUSES, FOLLOW_UP_KINDS } from '@sscc/shared';
 import { badRequest, conflict, forbidden } from '../lib/errors.ts';
-import { csvEnum, dateFilter, dateRange, emailField, idField, pageFields, paged, paging, param, parse, required, text, when } from '../lib/http.ts';
+import { csvEnum, dateFilter, dateRange, emailField, idField, pageFields, paged, paging, param, parse, phoneField, required, text, when } from '../lib/http.ts';
 import { Prisma, prisma, transaction } from '../lib/prisma.ts';
 import { requirePermission } from '../middleware/auth.ts';
 import { activityScope, customerScope, findCustomerId, leadScope, proposalScope, ticketScope } from '../services/access.ts';
@@ -16,7 +16,7 @@ const fields = z.object({
   name: required(160, 'Customer name'),
   company: text(160),
   email: emailField,
-  phone: text(40).refine((v) => v === '' || /^[+\d][\d\s().-]{4,}$/.test(v), 'Enter a valid phone number'),
+  phone: phoneField,
   socialSellAccountId: text(100).nullable().transform((v) => v || null),
   purchaseDate: z.union([z.literal(''), z.iso.date()]).nullable().transform((v) => (v ? new Date(`${v}T00:00:00Z`) : null)),
   plan: text(80),

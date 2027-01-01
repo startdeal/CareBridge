@@ -58,7 +58,7 @@ describe('customers of an account manager who left', () => {
   it('can still be edited, keeping that manager; choosing someone who left is refused', async () => {
     const c = (await admin.post('/customers', { name: 'Old Friend', email: 'old@friend.test', accountManagerId: gus.id })).body.id as string;
     await off(gus);
-    const r = await admin.patch(`/customers/${c}`, { name: 'Old Friend Ltd', phone: '+91 90000 22222', accountManagerId: gus.id });
+    const r = await admin.patch(`/customers/${c}`, { name: 'Old Friend Ltd', phone: '9000022222', accountManagerId: gus.id });
     expect(r.status, r.text).toBe(200);
     expect(await prisma.customer.findUniqueOrThrow({ where: { id: c } })).toMatchObject({ name: 'Old Friend Ltd', accountManagerId: gus.id });
     expect((await admin.patch(`/customers/${customerId}`, { accountManagerId: gus.id })).status).toBe(400);

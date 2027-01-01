@@ -65,6 +65,12 @@ const SOURCES = new Map<string, LeadSource>(LEAD_SOURCES.flatMap((s) => [s, LEAD
 const isFormula = (s: string) => /^[=+\-@]/.test(s);
 const FIELD_RULES = [['name', 'contactName'], ['phone', 'phone'], ['email', 'email'], ['place', 'place'], ['company', 'businessName'], ['service', 'interestedIn']] as const;
 
+/**
+ * A number as files have it ("+91 98450 12345", "098450-12345") as the ten digits a lead keeps: without spaces, dashes,
+ * dots and brackets, India's country code and the 0 for calls within the country. Anything else is left as it is, to be corrected.
+ */
+export const cleanPhone = (s: string) => /^(?:(?:\+|00)?91)?0?([0-9]{10})$/.exec(s.replace(/[\s().\-\u2010-\u2015]/g, ''))?.[1] ?? s;
+
 /** The lead form's rule: the same last ten digits (all of them, when `a` has fewer), from six digits up. */
 const samePhone = (a: string, b: string) => { const n = Math.min(a.length, 10); return a.length >= 6 && b.length >= n && a.slice(-n) === b.slice(-n); };
 
@@ -87,16 +93,17 @@ export async function checkRows(tx: Tx, auth: Auth, rows: ImportRow[], assign: A
   const inputs = new Map<number, Pick<LeadInput, 'contactName' | 'businessName' | 'phone' | 'email' | 'place' | 'interestedIn'>>();
   const out = rows.map((r): CheckedRow => {
     const errors: Notes = {}, warnings: Notes = {}, source = r.source ? SOURCES.get(key(r.source)) : 'OTHER';
-    const values = { contactName: r.name, businessName: r.company || r.name, phone: r.phone, email: r.email, place: r.place, interestedIn: r.service };
+    const phone = cleanPhone(r.phone);
+    const values = { contactName: r.name, businessName: r.company || r.name, phone, email: r.email, place: r.place, interestedIn: r.service };
     for (const [f, k] of FIELD_RULES) {
       const p = leadDetails[k].safeParse(values[k]);
       if (f !== 'phone' && f !== 'email' && isFormula(r[f])) errors[f] = `Starts with "${r[f][0]}", which a spreadsheet would run as a formula`;
       else if (p.success) values[k] = p.data;
       else if (f !== 'company' || r.company) { const i = p.error.issues[0]!; errors[f] = i.code === 'too_big' ? `Too long: use at most ${String(i.maximum)} characters` : f === 'name' ? 'A name is required' : i.message; }
     }
-    if (r.phone && !errors.phone && (digits(r.phone).length < 6 || digits(r.phone).length > 15)) errors.phone = 'Enter a valid phone number';
     if (!r.phone && !r.email) errors.phone = 'Give a phone number or an email address';
     else if (!r.phone) warnings.phone = 'No phone number';
+    else if (phone !== r.phone) warnings.phone = `Will be saved as ${phone}`;
     if (!r.company && r.name) warnings.company = 'No company: the name is used';
     if (!source) warnings.source = `"${r.source.slice(0, 60)}" is not a lead source here: it becomes ${LEAD_SOURCE_LABEL.OTHER}`;
     let owner = one;

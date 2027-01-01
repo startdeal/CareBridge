@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router';
 import { KeyRound, Pencil, Plus, Power, Users as UsersIcon } from 'lucide-react';
 import { ADMIN_ROLE_KEY, ROLE_TYPE_LABEL } from '@sscc/shared';
 import { api, useAction, useGet, type Page, type Role, type User } from '../api.ts';
+import { useContactCheck } from '../contact.ts';
 import { useCan, useMe } from '../session.tsx';
 import { ActiveBadge, Ago, Avatar, Button, Empty, Field, fmtDate, FormDialog, Load, PageHeader, Pager, PasswordInput, RowLink, SearchBox, useConfirm } from '../ui.tsx';
 import { actionLabel } from './Audit.tsx';
@@ -52,10 +53,11 @@ function UserForm({ user, onClose }: { user?: User; onClose: () => void }) {
   const roles = useGet<Role[]>('/roles').data ?? [];
   const self = user?.id === me.id;
   const save = useAction(() => (user ? api.patch(`/users/${user.id}`, { name: v.name, email: v.email, ...(!self && { roleId: v.roleId }) }) : api.post('/users', v)), { done: user ? 'User updated' : 'User added', quiet: true, onDone: onClose });
-  const e = { ...save.error?.fields };
-  if (save.error?.code === 'DUPLICATE_EMAIL') e.email = save.error.message;
+  const check = useContactCheck({ email: v.email });
+  const e = { ...save.error?.fields, ...check.errors };
+  if (save.error?.code === 'DUPLICATE_EMAIL' && !e.email) e.email = save.error.message;
   return (
-    <FormDialog title={user ? 'Edit user' : 'Add user'} onClose={onClose} onSubmit={() => save.mutate()} submit={user ? 'Save changes' : 'Add user'} busy={save.isPending}>
+    <FormDialog title={user ? 'Edit user' : 'Add user'} onClose={onClose} onSubmit={() => check.submit(() => save.mutate())} submit={user ? 'Save changes' : 'Add user'} busy={save.isPending}>
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <Field label="Name" required error={e.name}>{(p) => <input {...p} className="input" value={v.name} onChange={(x) => set({ ...v, name: x.target.value })} autoFocus />}</Field>
       <Field label="Email" required error={e.email}>{(p) => <input {...p} type="email" className="input" value={v.email} onChange={(x) => set({ ...v, email: x.target.value })} />}</Field>

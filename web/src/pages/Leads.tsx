@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router';
 import { ChartNoAxesColumn, CheckCircle2, CircleAlert, FileSpreadsheet, Goal, ListChecks, Plus, Target, Trash2, UserPlus } from 'lucide-react';
 import { LEAD_KIND_LABEL, LEAD_KINDS, LEAD_SOURCE_LABEL, LEAD_SOURCES, LEAD_STAGE_LABEL, LEAD_STAGES, OPEN_LEAD_STAGES, type LeadKind, type LeadSource, type LeadStage } from '@sscc/shared';
 import { api, useAction, useGet, withQuery, type Lead, type LeadRow, type Page, type Person } from '../api.ts';
+import { phoneKeys, useContactCheck } from '../contact.ts';
 import { monthBounds, monthLabel, useFilters } from '../filters.ts';
 import { ContactButtons } from '../LeadContact.tsx';
 import { useCan, useMe } from '../session.tsx';
@@ -227,22 +228,25 @@ export function LeadForm({ lead, customer, onClose }: { lead?: Lead; customer?: 
     kind: 'ADDITIONAL_SERVICE' as LeadKind, interestedIn: lead?.interestedIn ?? '', expectedValue: lead?.expectedValue?.replace(/\.00$/, '') ?? '', currency: lead?.expectedValue ? lead.currency : me.settings.currency, businessType: lead?.businessType ?? '', place: lead?.place ?? '',
     source: (lead?.source ?? 'OTHER') as LeadSource, requirements: lead?.requirements ?? '', ownerId: me.id, nextFollowUpAt: '', followUpNote: '',
   });
+  // A number saved before the 10-digit rule may stay as it is: it is neither checked nor sent until someone changes it.
+  const phone = lead && v.phone === lead.phone ? undefined : v.phone;
+  const check = useContactCheck({ email: v.email, phone });
   const save = useAction(() => {
-    const { ownerId, nextFollowUpAt, followUpNote, kind, ...details } = v;
+    const { ownerId, nextFollowUpAt, followUpNote, kind, ...details } = { ...v, phone };
     if (lead) return api.patch<{ number?: string }>(`/leads/${lead.number}`, details);
     return api.post<{ number: string }>('/leads', { ...details, ...(customer && { customerId: customer.id, kind }), ...(owners && { ownerId }), ...(nextFollowUpAt && { nextFollowUpAt: fromLocalInput(nextFollowUpAt), followUpNote }) });
   }, { done: lead ? 'Lead updated' : 'Lead added', quiet: true, onDone: (r) => { onClose(); if (r.number) void go(`/leads/${r.number}`); } });
-  const e = { ...save.error?.fields };
+  const e = { ...save.error?.fields, ...check.errors };
   const on = (k: keyof typeof v) => (x: { target: { value: string } }) => set({ ...v, [k]: x.target.value });
   return (
-    <FormDialog title={lead ? 'Edit lead' : customer ? `Add opportunity for ${customer.name}` : 'Add lead'} wide onClose={onClose} onSubmit={() => save.mutate()} submit={lead ? 'Save changes' : customer ? 'Add opportunity' : 'Add lead'} busy={save.isPending}>
+    <FormDialog title={lead ? 'Edit lead' : customer ? `Add opportunity for ${customer.name}` : 'Add lead'} wide onClose={onClose} onSubmit={() => check.submit(() => save.mutate())} submit={lead ? 'Save changes' : customer ? 'Add opportunity' : 'Add lead'} busy={save.isPending}>
       {save.error && (save.error.code === 'DUPLICATE_LEAD' || !Object.keys(e).length) && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <div className="grid gap-4 sm:grid-cols-2">
         {customer && <Field label="Type" className="sm:col-span-2" error={e.kind}>{(p) => <select {...p} className="input" value={v.kind} onChange={on('kind')}>{LEAD_KINDS.filter((k) => k !== 'NEW_BUSINESS').map((k) => <option key={k} value={k}>{LEAD_KIND_LABEL[k]}</option>)}</select>}</Field>}
         <Field label="Business name" required error={e.businessName}>{(p) => <input {...p} className="input" value={v.businessName} onChange={on('businessName')} autoFocus />}</Field>
         <Field label="Contact person" required error={e.contactName}>{(p) => <input {...p} className="input" value={v.contactName} onChange={on('contactName')} />}</Field>
         <Field label="Email" hint="Email or phone is required" error={e.email}>{(p) => <input {...p} type="email" className="input" value={v.email} onChange={on('email')} />}</Field>
-        <Field label="Phone" error={e.phone}>{(p) => <input {...p} type="tel" className="input" value={v.phone} onChange={on('phone')} />}</Field>
+        <Field label="Phone" error={e.phone}>{(p) => <input {...p} type="tel" className="input" value={v.phone} onBeforeInput={phoneKeys} onChange={(x) => set({ ...v, phone: check.phone(v.phone, x) })} />}</Field>
         <Field label="Business type" hint="For example: Bakery, Salon, Clothing store" error={e.businessType}>{(p) => <input {...p} className="input" value={v.businessType} onChange={on('businessType')} />}</Field>
         <Field label="Place" hint="City or area" error={e.place}>{(p) => <input {...p} className="input" value={v.place} onChange={on('place')} />}</Field>
         <Field label="Lead source" error={e.source}>{(p) => <select {...p} className="input" value={v.source} onChange={on('source')}>{LEAD_SOURCES.map((s) => <option key={s} value={s}>{LEAD_SOURCE_LABEL[s]}</option>)}</select>}</Field>

@@ -18,7 +18,7 @@ const LEAD_PERMS: Permission[] = ['leads.view', 'leads.create', 'leads.edit', 'l
 
 let admin: Client, manager: Client, sam: Client, sara: Client, dev: Client, otherDev: Client;
 let adminId = '', managerId = '', samId = '', saraId = '', devId = '';
-const lead = (c: Client, body: object) => c.post('/leads', { businessName: 'Bright Bakes', contactName: 'Priya Rao', email: 'priya@brightbakes.test', phone: '+91 98450 12345', source: 'REFERRAL', ...body });
+const lead = (c: Client, body: object) => c.post('/leads', { businessName: 'Bright Bakes', contactName: 'Priya Rao', email: 'priya@brightbakes.test', phone: '9845012345', source: 'REFERRAL', ...body });
 
 beforeAll(async () => {
   const R = await reset();
@@ -83,7 +83,7 @@ describe('leads', () => {
     expect(again.status, again.text).toBe(409);
     expect(again.body.error).toMatchObject({ code: 'DUPLICATE_LEAD', message: expect.stringContaining(ld) });
     // Another sales person learns only that someone has it.
-    const other = await lead(sara, { email: '', phone: '98450-12345' });
+    const other = await lead(sara, { email: '', phone: '9845012345' });
     expect(other.status).toBe(409);
     expect(other.body.error.message).not.toContain(ld);
   });
@@ -177,7 +177,7 @@ describe('follow-up reminders', () => {
 describe('converting a lead', () => {
   it('creates the customer once, keeps the lead history and owner, and links them both ways', async () => {
     const before = await prisma.customer.count();
-    const r = await lead(sam, { businessName: 'Lotus Yoga', contactName: 'Meera Iyer', email: 'Meera@LotusYoga.test', phone: '+91 90000 11111' });
+    const r = await lead(sam, { businessName: 'Lotus Yoga', contactName: 'Meera Iyer', email: 'Meera@LotusYoga.test', phone: '9000011111' });
     expect(r.status, r.text).toBe(201);
     const m = (await sam.get(`/leads/${r.body.number}/matches`)).body;
     expect(m).toEqual({ email: null, others: [] });
@@ -186,7 +186,7 @@ describe('converting a lead', () => {
     expect(c.body).toMatchObject({ reused: false, visible: true, customerName: 'Meera Iyer' });
     expect(await prisma.customer.count()).toBe(before + 1);
     const customer = await prisma.customer.findUniqueOrThrow({ where: { id: c.body.customerId } });
-    expect(customer).toMatchObject({ name: 'Meera Iyer', company: 'Lotus Yoga', email: 'meera@lotusyoga.test', phone: '+91 90000 11111', accountManagerId: samId, source: 'MANUAL' });
+    expect(customer).toMatchObject({ name: 'Meera Iyer', company: 'Lotus Yoga', email: 'meera@lotusyoga.test', phone: '9000011111', accountManagerId: samId, source: 'MANUAL' });
 
     const d = (await sam.get(`/leads/${r.body.number}`)).body;
     expect(d).toMatchObject({ stage: 'WON', owner: { id: samId }, customer: { id: customer.id, visible: true, tickets: null, openTickets: null } }); // Sam's role has no ticket access
@@ -280,14 +280,14 @@ describe('converting a lead', () => {
     expect((await ed.get('/customers/managers')).status).toBe(403);
     expect((await prisma.customer.findUniqueOrThrow({ where: { id } })).accountManagerId).toBeNull();
     // Other edits still work for them; the Admin assigns.
-    expect((await ed.patch(`/customers/${id}`, { phone: '+91 90000 22222' })).status).toBe(200);
+    expect((await ed.patch(`/customers/${id}`, { phone: '9000022222' })).status).toBe(200);
     expect((await admin.patch(`/customers/${id}`, { accountManagerId: samId })).status).toBe(200);
     expect((await sam.get(`/customers/${id}`)).status).toBe(200); // now Sam's to manage
     expect((await admin.get('/customers/managers')).body.map((x: { id: string }) => x.id)).toContain(samId);
   });
 
   it('needs an email, links a chosen visible customer, and never creates two customers at once', async () => {
-    const noEmail = await lead(sam, { businessName: 'Phone Only', contactName: 'P', email: '', phone: '+91 91111 22222' });
+    const noEmail = await lead(sam, { businessName: 'Phone Only', contactName: 'P', email: '', phone: '9111122222' });
     expect((await sam.post(`/leads/${noEmail.body.number}/convert`)).body.error.code).toBe('EMAIL_REQUIRED');
     const mine = (await prisma.customer.findFirstOrThrow({ where: { email: 'meera@lotusyoga.test' } })).id;
     const linked = await sam.post(`/leads/${noEmail.body.number}/convert`, { customerId: mine });

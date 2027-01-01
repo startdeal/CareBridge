@@ -1,5 +1,14 @@
 // Single source of truth shared by the API and the web app.
 
+// ---------- Contact details ----------
+/** A phone number as it is saved: exactly ten digits and nothing else. */
+export const PHONE_PATTERN = /^[0-9]{10}$/;
+export const PHONE_ERROR = 'Enter a valid phone number: exactly 10 digits, numbers only (+91 is optional)';
+/** A number without its spaces (and the invisible marks contact apps copy along) and India's +91 or 91, when that leaves ten digits. Anything else is left as it is, to be refused. */
+export const normalizePhone = (v: string) => /^(?:\+?91)?([0-9]{10})$/.exec(v.replace(/[\s\u200B-\u200F\u202A-\u202E\u2060-\u2069]/g, ''))?.[1] ?? v.trim();
+export const EMAIL_PATTERN = /^(?:[A-Za-z0-9_'+-]+\.)*[A-Za-z0-9_'+-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}$/;
+export const EMAIL_ERROR = 'Enter a valid email address';
+
 export const PRIORITIES = ['LOW', 'NORMAL', 'HIGH', 'URGENT'] as const;
 export type Priority = (typeof PRIORITIES)[number];
 export const PRIORITY_LABEL: Record<Priority, string> = { LOW: 'Low', NORMAL: 'Normal', HIGH: 'High', URGENT: 'Urgent' };

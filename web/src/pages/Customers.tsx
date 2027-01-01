@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router';
 import { Plus, Users } from 'lucide-react';
 import { FOLLOW_UP_KIND_LABEL, FOLLOW_UP_KINDS } from '@sscc/shared';
 import { api, useAction, useGet, withQuery, type Customer, type CustomerRow, type Page, type User } from '../api.ts';
+import { phoneKeys, useContactCheck } from '../contact.ts';
 import { useFilters } from '../filters.ts';
 import { useCan, useMe } from '../session.tsx';
 import { ActiveBadge, Avatar, Button, cx, Empty, Field, fmtDate, fmtDay, FormDialog, Load, PageHeader, Pager, RowLink, SearchBox, SortTh, useLastPage } from '../ui.tsx';
@@ -63,24 +64,27 @@ export function CustomerForm({ customer, onClose }: { customer?: Customer; onClo
   });
   // Only an Admin chooses who manages a customer (the server refuses anyone else); the choices are people who can be one.
   const users = useGet<{ id: string; name: string }[]>(me.permissions.includes('customers.assign_manager') ? '/customers/managers' : null).data;
+  // A number saved before the 10-digit rule may stay as it is: it is neither checked nor sent until someone changes it.
+  const phone = customer && v.phone === customer.phone ? undefined : v.phone;
+  const check = useContactCheck({ email: v.email, phone });
   const save = useAction(() => {
-    const { accountManagerId, ...rest } = v;
-    const body = users ? v : rest; // without the team list, leave the account manager as it is
+    const { accountManagerId, ...rest } = { ...v, phone };
+    const body = users ? { ...rest, accountManagerId } : rest; // without the team list, leave the account manager as it is
     return customer ? api.patch<{ id?: string }>(`/customers/${customer.id}`, body) : api.post<{ id?: string }>('/customers', body);
   }, { done: customer ? 'Customer updated' : 'Customer added', quiet: true, onDone: (r) => { onClose(); if (r.id) void go(`/customers/${r.id}`); } });
-  const e = { ...save.error?.fields };
-  if (save.error?.code === 'DUPLICATE_EMAIL') e.email = save.error.message;
+  const e = { ...save.error?.fields, ...check.errors };
+  if (save.error?.code === 'DUPLICATE_EMAIL' && !e.email) e.email = save.error.message;
   if (save.error?.code === 'DUPLICATE_ACCOUNT_ID') e.socialSellAccountId = save.error.message;
   const on = (k: keyof typeof v) => (x: { target: { value: string } }) => set({ ...v, [k]: x.target.value });
   const plans = [...new Set([...me.settings.plans, v.plan])].filter(Boolean);
   return (
-    <FormDialog title={customer ? 'Edit customer' : 'Add customer'} wide onClose={onClose} onSubmit={() => save.mutate()} submit={customer ? 'Save changes' : 'Add customer'} busy={save.isPending}>
+    <FormDialog title={customer ? 'Edit customer' : 'Add customer'} wide onClose={onClose} onSubmit={() => check.submit(() => save.mutate())} submit={customer ? 'Save changes' : 'Add customer'} busy={save.isPending}>
       {save.error && !Object.keys(e).length && <p role="alert" className="font-medium text-urgent-text">{save.error.message}</p>}
       <div className="grid gap-4 sm:grid-cols-2">
         <Field label="Customer name" required error={e.name}>{(p) => <input {...p} className="input" value={v.name} onChange={on('name')} autoFocus />}</Field>
         <Field label="Company" error={e.company}>{(p) => <input {...p} className="input" value={v.company} onChange={on('company')} />}</Field>
         <Field label="Email" required error={e.email}>{(p) => <input {...p} type="email" className="input" value={v.email} onChange={on('email')} />}</Field>
-        <Field label="Phone" error={e.phone}>{(p) => <input {...p} type="tel" className="input" value={v.phone} onChange={on('phone')} />}</Field>
+        <Field label="Phone" error={e.phone}>{(p) => <input {...p} type="tel" className="input" value={v.phone} onBeforeInput={phoneKeys} onChange={(x) => set({ ...v, phone: check.phone(v.phone, x) })} />}</Field>
         <Field label="SocialSell account ID" error={e.socialSellAccountId}>{(p) => <input {...p} className="input" value={v.socialSellAccountId} onChange={on('socialSellAccountId')} />}</Field>
         <Field label="Plan" error={e.plan}>{(p) => <select {...p} className="input" value={v.plan} onChange={on('plan')}><option value="">No plan</option>{plans.map((x) => <option key={x}>{x}</option>)}</select>}</Field>
         <Field label="Purchase date" error={e.purchaseDate}>{(p) => <input {...p} type="date" className="input" value={v.purchaseDate} onChange={on('purchaseDate')} />}</Field>

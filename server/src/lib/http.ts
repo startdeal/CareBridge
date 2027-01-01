@@ -1,12 +1,14 @@
 import type { Request } from 'express';
 import { z } from 'zod';
-import { isCurrency } from '@sscc/shared';
+import { EMAIL_ERROR, EMAIL_PATTERN, PHONE_ERROR, PHONE_PATTERN, isCurrency, normalizePhone } from '@sscc/shared';
 
 export const parse = <S extends z.ZodType>(schema: S, data: unknown): z.output<S> => schema.parse(data);
 
 export const text = (max: number) => z.string().trim().max(max);
 export const required = (max: number, label = 'This field') => z.string().trim().min(1, `${label} is required`).max(max);
-export const emailField = z.string().trim().toLowerCase().max(254).pipe(z.email('Enter a valid email address'));
+export const emailField = z.string().trim().toLowerCase().max(254).pipe(z.email({ pattern: EMAIL_PATTERN, error: EMAIL_ERROR }));
+/** Saved as ten digits, given with or without spaces and +91. Empty where a phone number is optional. */
+export const phoneField = z.string().transform(normalizePhone).refine((v) => v === '' || PHONE_PATTERN.test(v), PHONE_ERROR);
 /** A real currency, in capitals. */
 export const currencyField = z.string().trim().toUpperCase().refine(isCurrency, 'Choose a valid currency code, such as INR or USD');
 export const idField = z.string().min(1).max(64);

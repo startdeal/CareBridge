@@ -3,6 +3,7 @@ import { Link } from 'react-router';
 import { CheckCircle2, CircleAlert, FileSpreadsheet, History, TriangleAlert, Upload } from 'lucide-react';
 import { LEAD_IMPORT, LEAD_IMPORT_FIELDS, LEAD_IMPORT_LABEL, LEAD_SOURCE_LABEL, LEAD_SOURCES, UPLOAD, type LeadImportField, type LeadImportStatus, type LeadSource } from '@sscc/shared';
 import { api, ApiError, useAction, useGet, type Person } from '../api.ts';
+import { enterPhone, phoneKeys } from '../contact.ts';
 import { useCan, useMe } from '../session.tsx';
 import { Button, cx, Empty, Field, Loading, PageHeader, Pager, toast, Views } from '../ui.tsx';
 
@@ -217,7 +218,7 @@ function Cell({ f, r, c, owners, onChange }: { f: LeadImportField; r: Row; c: Ch
     <td className={cx('td align-top', f === 'email' ? 'min-w-52' : 'min-w-40')}>
       {f === 'source' ? <select {...p} value={c?.source ?? 'OTHER'} onChange={(e) => onChange(LEAD_SOURCE_LABEL[e.target.value as LeadSource])}>{LEAD_SOURCES.map((x) => <option key={x} value={x}>{LEAD_SOURCE_LABEL[x]}</option>)}</select>
         : f === 'executive' ? <select {...p} value={c?.owner?.id ?? (value ? '?' : '')} onChange={(e) => onChange(e.target.value)}>{value && !c?.owner && <option value="?" disabled>{value}</option>}<option value="">Unassigned</option>{owners?.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select>
-        : <input {...p} value={v} onChange={(e) => setV(e.target.value)} onBlur={() => { if (v !== value) onChange(v.trim()); }} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }} />}
+        : <input {...p} value={v} onBeforeInput={f === 'phone' ? phoneKeys : undefined} onChange={(e) => setV(f === 'phone' ? enterPhone(v, e.target.value, e.nativeEvent as InputEvent).value : e.target.value)} onBlur={() => { if (v !== value) onChange(v.trim()); }} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }} />}
       {note && !r.excluded && <span className={cx('mt-1 block text-xs', error ? 'text-urgent-text' : 'text-muted')}>{note}</span>}
     </td>
   );

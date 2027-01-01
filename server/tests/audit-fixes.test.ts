@@ -58,7 +58,7 @@ describe('account managers', () => {
     expect(r.body.error.message).toBe('Only an administrator can choose or change a customer\'s account manager.');
     expect((await prisma.customer.findUniqueOrThrow({ where: { id: customerId } })).accountManagerId).toBeNull();
     // Other changes still work, and sending the same manager back is not a change.
-    expect((await editor.patch(`/customers/${customerId}`, { phone: '+91 90000 00000', accountManagerId: null })).status).toBe(200);
+    expect((await editor.patch(`/customers/${customerId}`, { phone: '9000000000', accountManagerId: null })).status).toBe(200);
     expect((await admin.patch(`/customers/${customerId}`, { accountManagerId: editorId })).status).toBe(200);
     expect((await editor.patch(`/customers/${customerId}`, { accountManagerId: editorId, plan: '' })).status).toBe(200);
   });

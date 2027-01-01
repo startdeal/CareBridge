@@ -237,7 +237,7 @@ describe('three separate roles', () => {
     });
 
     it('gets leads assigned by the Admin, who monitors the whole team', async () => {
-      const l = (await admin.post('/leads', { businessName: 'Sunrise Salon', contactName: 'Kavya Rao', phone: '+91 98111 22334', ownerId: salesId })).body;
+      const l = (await admin.post('/leads', { businessName: 'Sunrise Salon', contactName: 'Kavya Rao', phone: '9811122334', ownerId: salesId })).body;
       expect((await sales.get(`/leads/${l.number}`)).status).toBe(200);
       expect(await prisma.notification.count({ where: { userId: salesId, type: 'LEAD_ASSIGNED' } })).toBe(1);
       const d = (await admin.get('/dashboard/sales')).body;

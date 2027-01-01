@@ -100,7 +100,7 @@ describe('reading a file', () => {
 describe('checking rows', () => {
   it('names what is wrong in each row, field by field, and creates nothing', async () => {
     const r = (await check([
-      { row: 2, name: 'Good', phone: '+91 98450 00001', email: 'Good@X.test', company: 'Good Co', source: 'instagram', place: 'Pune', service: 'Website' },
+      { row: 2, name: 'Good', phone: '9845000001', email: 'Good@X.test', company: 'Good Co', source: 'instagram', place: 'Pune', service: 'Website' },
       { row: 3, name: '', phone: '9845000002' }, { row: 4, name: 'No contact' }, { row: 5, name: 'Bad phone', phone: '98450-abc' }, { row: 6, name: 'Short', phone: '12345' }, { row: 7, name: 'Bad mail', phone: '9845000007', email: 'nope' },
       { row: 8, name: 'No phone', email: 'only@mail.test', source: 'Justdial' }, { row: 9, name: '=cmd|calc', phone: '9845000009' }, { row: 10, name: 'P', phone: '9845000010', company: '@SUM(A1)', place: '-x', service: '+1' },
       { row: 11, name: 'n'.repeat(121), phone: '9845000011' }, { row: 12, name: 'Left out', excluded: true },
@@ -117,10 +117,29 @@ describe('checking rows', () => {
     expect(await prisma.lead.count()).toBe(0);
   });
 
+  it.each([
+    ['+91 98450 12345', '9845012345'], ['+91-98450-12345', '9845012345'], ['919845012345', '9845012345'], ['0091 98450 12345', '9845012345'], ['+91 (0)98450 12345', '9845012345'],
+    ['098450 12345', '9845012345'], ['(080) 1234.5678', '8012345678'], ['98450\u00a012345', '9845012345'], ['98450–12345', '9845012345'],
+  ])('cleans "%s" to %s, and says so', async (phone, saved) => {
+    const rows = [{ row: 2, name: 'A', phone, company: 'Co' }];
+    expect((await check(rows)).body.rows[0]).toMatchObject({ status: 'ready', errors: {}, warnings: { phone: `Will be saved as ${saved}` } });
+    expect((await confirm(rows)).status).toBe(201);
+    expect((await prisma.lead.findFirstOrThrow()).phone).toBe(saved);
+  });
+
+  it.each(['+1 555 123 4567', '+9845012345', '+44 20 7946 0958', '98450 1234', '98450 123456', '9845012345 / 9845012346', '98450 12345 ext 2', '98450-abcde'])('leaves "%s" to be corrected', async (phone) => {
+    expect((await check([{ row: 2, name: 'A', phone }])).body.rows[0]).toMatchObject({ status: 'invalid', errors: { phone: expect.stringContaining('exactly 10 digits') } });
+  });
+
+  it('keeps a number that is already ten digits, whatever it starts with', async () => {
+    for (const phone of ['9845012345', '9198450123', '0801234567']) expect((await check([{ row: 2, name: 'A', phone, company: 'Co' }])).body.rows[0]).toMatchObject({ status: 'ready', warnings: {} });
+  });
+
   it('finds duplicates of leads there are, in any stage, and of earlier rows', async () => {
     const add = async (b: object, c = admin) => (await c.post('/leads', { businessName: 'B', contactName: 'C', ...b })).body as { id: string; number: string };
-    const a = await add({ phone: '+91 98450-12345' }), lost = await add({ email: 'lost@x.test' });
+    const a = await add({ phone: '9845012345' }), lost = await add({ email: 'lost@x.test' });
     await admin.patch(`/leads/${lost.number}`, { stage: 'LOST', lostReason: 'Price' });
+    await prisma.lead.update({ where: { id: a.id }, data: { phone: '+91 98450-12345' } }); // as leads from before the 10-digit rule have it
     const rows: Row[] = [
       { row: 2, name: 'A', phone: '098450 12345' }, { row: 3, name: 'B', email: 'LOST@x.test' }, { row: 4, name: 'C', phone: '9845077777', email: 'c@x.test' },
       { row: 5, name: 'D', phone: '+919845077777' }, { row: 6, name: 'E', phone: '9845088888', email: 'c@x.test' }, { row: 7, name: 'F', phone: '9845099999' }, { row: 8, name: '', phone: '9845066666' }, { row: 9, name: 'G', phone: '9845066666' },
@@ -166,7 +185,7 @@ describe('confirming', () => {
     const list = (await admin.get('/leads')).body.items;
     expect(list.map((l: { contactName: string; stage: string; owner: { name: string } }) => [l.contactName, l.stage, l.owner.name])).toEqual([['Priya Rao', 'NEW', 'Sam Sales'], ['Ravi', 'NEW', 'Sara Sales'], ['Meera', 'NEW', 'Sam Sales']]);
     const lead = (await sam.get(`/leads/${list[0].number}`)).body;
-    expect(lead).toMatchObject({ businessName: 'Bright Bakes', email: 'priya@x.test', phone: '+91 98450 12345', place: 'Bengaluru', source: 'REFERRAL', interestedIn: 'Website', kind: 'NEW_BUSINESS', createdBy: { name: 'Ada Admin' }, nextFollowUpAt: null, lastContactedAt: null });
+    expect(lead).toMatchObject({ businessName: 'Bright Bakes', email: 'priya@x.test', phone: '9845012345', place: 'Bengaluru', source: 'REFERRAL', interestedIn: 'Website', kind: 'NEW_BUSINESS', createdBy: { name: 'Ada Admin' }, nextFollowUpAt: null, lastContactedAt: null });
     expect(lead.history.map((h: { type: string; summary: string }) => [h.type, h.summary]).sort()).toEqual([['ASSIGNED', 'Assigned to Sam Sales (previously Unassigned)'], ['CREATED', `Lead imported (${r.body.number})`]]);
     expect(await prisma.leadImport.findUniqueOrThrow({ where: { id: r.body.id } })).toMatchObject({ number: r.body.number, fileName: '.._Dec leads.xlsx', sheetName: 'Leads', total: 6, imported: 3, duplicates: 1, invalid: 1, excluded: 1, createdById: adminId });
     expect(await prisma.lead.count({ where: { importId: r.body.id } })).toBe(3);
