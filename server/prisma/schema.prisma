@@ -292,6 +292,7 @@ model CustomerNote {
 // ---------- Leads ----------
 
 /// Where a prospective customer stands. WON is reached only by converting the lead into a customer.
+/// MEETING, PROPOSAL_SENT and NEGOTIATION are no longer given; leads that have them are shown as FOLLOW_UP.
 enum LeadStage {
   NEW
   CONTACTED
@@ -299,6 +300,7 @@ enum LeadStage {
   MEETING
   PROPOSAL_SENT
   NEGOTIATION
+  FOLLOW_UP
   WON
   LOST
 }

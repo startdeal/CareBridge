@@ -128,7 +128,7 @@ function SalesDashboard() {
               { label: 'Converted this month', value: p.wonThisMonth, hint: l.all ? 'All leads, the whole team' : 'Became customers', to: `/leads?stage=WON&closed=${m.month}`, icon: Trophy, tone: 'text-good' },
               { label: 'Lost this month', value: p.lostThisMonth, hint: l.all ? 'All leads, the whole team' : 'Closed without a sale', to: `/leads?stage=LOST&closed=${m.month}`, icon: CircleX },
               { label: 'Win rate', value: p.winRate === null ? '–' : `${p.winRate}%`, hint: 'Converted out of every converted or lost lead', to: '/leads?stage=WON,LOST', icon: Percent },
-              { label: 'Your interactions', value: p.interactionsThisWeek, hint: 'Calls, emails, meetings and notes you logged in 7 days', to: '/leads/performance', icon: PhoneCall },
+              { label: 'Your interactions', value: p.interactionsThisWeek, hint: 'Calls and other contacts you recorded in 7 days', to: '/leads/performance', icon: PhoneCall },
             ]} />
           </section>
           <div className="grid items-start gap-x-14 gap-y-10 xl:grid-cols-[minmax(0,1fr)_320px]">

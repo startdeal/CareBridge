@@ -1,4 +1,5 @@
 // Lead Management, the Developer and Sales Executive roles, and the role-appropriate dashboards.
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -120,22 +121,72 @@ describe('leads', () => {
     expect((await viewOnly.post(`/leads/${ld}/convert`)).status).toBe(403);
   });
 
-  it('records interactions; a first contact moves a new lead to Contacted', async () => {
-    const r = await sam.post(`/leads/${ld}/interactions`, { kind: 'CALL', body: 'Spoke to Priya; wants a demo next week' });
+  it('a first call that connects moves a new lead to Contacted; the other stages are chosen by hand', async () => {
+    const r = await sam.post(`/leads/${ld}/interactions`, { kind: 'CALL', outcome: 'CONNECTED', body: 'Spoke to Priya; wants a demo next week', requestId: randomUUID() });
     expect(r.status, r.text).toBe(201);
     let d = (await sam.get(`/leads/${ld}`)).body;
     expect(d.stage).toBe('CONTACTED');
     expect(d.lastContactedAt).toBeTruthy();
     expect(d.history[0]).toMatchObject({ type: 'STAGE_CHANGED', summary: 'Stage changed from New to Contacted' });
     expect(d.history[1]).toMatchObject({ type: 'CALL', body: 'Spoke to Priya; wants a demo next week', actorName: 'Sam Sales' });
-    expect((await sam.post(`/leads/${ld}/interactions`, { kind: 'MEETING', body: 'Demo done', stage: 'MEETING' })).status).toBe(201);
-    for (const stage of ['INTERESTED', 'PROPOSAL_SENT', 'NEGOTIATION']) expect((await sam.patch(`/leads/${ld}`, { stage })).status).toBe(200);
+    for (const stage of ['INTERESTED', 'FOLLOW_UP']) expect((await sam.patch(`/leads/${ld}`, { stage })).status).toBe(200);
     d = (await sam.get(`/leads/${ld}`)).body;
-    expect(d.stage).toBe('NEGOTIATION');
-    // A failed stage change leaves no half-recorded interaction behind.
-    const before = d.history.length;
-    expect((await sam.post(`/leads/${ld}/interactions`, { kind: 'NOTE', body: 'x', stage: 'LOST' })).status).toBe(400);
-    expect((await sam.get(`/leads/${ld}`)).body.history.length).toBe(before);
+    expect(d.stage).toBe('FOLLOW_UP');
+    expect(d.history[0].summary).toBe('Stage changed from Interested to Follow-up');
+  });
+
+  it('no longer takes interactions typed in by hand, and keeps those there are', async () => {
+    await prisma.leadActivity.create({ data: { leadId: (await prisma.lead.findUniqueOrThrow({ where: { number: ld } })).id, type: 'MEETING', summary: 'Meeting or demo', body: 'Demo went well', actorName: 'Sam Sales' } });
+    const before = (await sam.get(`/leads/${ld}`)).body.history;
+    for (const kind of ['CALL', 'EMAIL', 'MEETING', 'MESSAGE', 'NOTE']) expect((await sam.post(`/leads/${ld}/interactions`, { kind, body: 'Typed in' })).status).toBe(400);
+    const after = (await sam.get(`/leads/${ld}`)).body.history;
+    expect(after).toEqual(before);
+    expect(after[0]).toMatchObject({ type: 'MEETING', summary: 'Meeting or demo', body: 'Demo went well' });
+  });
+
+  it('completes a planned follow-up, once, and can plan the next one with it', async () => {
+    const n = (await lead(sam, { businessName: 'Done Ltd', contactName: 'D', email: 'd@done.test', phone: '', nextFollowUpAt: new Date(Date.now() - 60_000).toISOString(), followUpNote: 'Send the price list' })).body.number;
+    const [a, b] = await Promise.all([sam.patch(`/leads/${n}`, { followUpDone: true }), sam.patch(`/leads/${n}`, { followUpDone: true })]);
+    expect([a.status, b.status]).toEqual([200, 200]);
+    let d = (await sam.get(`/leads/${n}`)).body;
+    expect(d).toMatchObject({ nextFollowUpAt: null, followUpNote: '', stage: 'NEW' });
+    const done = () => d.history.filter((h: { type: string }) => h.type === 'FOLLOW_UP_DONE');
+    expect(done()).toHaveLength(1);
+    expect(done()[0]).toMatchObject({ summary: expect.stringContaining('Follow-up done (planned for'), body: 'Send the price list' });
+    expect(d.history.some((h: { summary: string }) => h.summary === 'Follow-up cleared')).toBe(false);
+    const next = new Date(Date.now() + 86_400_000).toISOString();
+    await sam.patch(`/leads/${n}`, { nextFollowUpAt: new Date(Date.now() + 3_600_000).toISOString() });
+    await sam.patch(`/leads/${n}`, { followUpDone: true, nextFollowUpAt: next, followUpNote: 'Ring again' });
+    d = (await sam.get(`/leads/${n}`)).body;
+    expect(d).toMatchObject({ nextFollowUpAt: next, followUpNote: 'Ring again' });
+    expect(done()).toHaveLength(2);
+    expect((await sara.patch(`/leads/${n}`, { followUpDone: true })).status).toBe(404);
+    await prisma.lead.deleteMany({ where: { number: n } });
+  });
+
+  it('shows leads at the stages there were before as Follow-up, without changing them', async () => {
+    const old: string[] = [];
+    for (const stage of ['MEETING', 'NEGOTIATION', 'PROPOSAL_SENT'] as const) {
+      const n = (await lead(sam, { businessName: `Old ${stage}`, contactName: 'O', email: `${stage.toLowerCase()}@old.test`, phone: '' })).body.number as string;
+      await prisma.lead.update({ where: { number: n }, data: { stage } }); old.push(n);
+    }
+    for (const n of old) expect((await sam.get(`/leads/${n}`)).body.stage).toBe('FOLLOW_UP');
+    const numbers = (b: { items: { number: string; stage: string }[] }) => b.items.filter((l) => old.includes(l.number)).map((l) => l.stage);
+    for (const q of ['stage=FOLLOW_UP', 'stage=NEW,CONTACTED,INTERESTED,FOLLOW_UP', 'stage=PROPOSAL_SENT', 'sort=stage&dir=asc']) expect(numbers((await sam.get(`/leads?pageSize=100&${q}`)).body), q).toEqual(['FOLLOW_UP', 'FOLLOW_UP', 'FOLLOW_UP']);
+    expect(numbers((await sam.get('/leads?pageSize=100&stage=INTERESTED')).body)).toEqual([]);
+    const column = (await sam.get('/leads/board')).body.columns.find((c: { stage: string }) => c.stage === 'FOLLOW_UP');
+    expect(numbers(column)).toHaveLength(3);
+    expect(column.total).toBe((await sam.get('/leads?stage=FOLLOW_UP')).body.total);
+    expect((await sam.get('/dashboard/sales')).body.leads.followUp).toBe(column.total);
+    // Choosing Follow-up changes nothing for them, and the older stages cannot be given any more.
+    expect((await sam.patch(`/leads/${old[0]}`, { stage: 'FOLLOW_UP' })).status).toBe(200);
+    expect((await prisma.lead.findUniqueOrThrow({ where: { number: old[0]! } })).stage).toBe('MEETING');
+    for (const stage of ['MEETING', 'NEGOTIATION', 'PROPOSAL_SENT']) expect((await sam.patch(`/leads/${old[0]}`, { stage })).status).toBe(400);
+    expect((await sam.patch(`/leads/${old[0]}`, { stage: 'INTERESTED' })).status).toBe(200);
+    expect((await sam.get(`/leads/${old[0]}`)).body.history[0].summary).toBe('Stage changed from Follow-up to Interested');
+    expect((await sam.post(`/leads/${old[1]}/convert`)).status).toBe(200);
+    expect((await sam.get(`/leads/${old[1]}`)).body.stage).toBe('WON');
+    await prisma.lead.deleteMany({ where: { number: { in: old } } }); await prisma.customer.deleteMany({ where: { email: { endsWith: '@old.test' } } });
   });
 
   it('marks a lead lost only with a reason, reopens it, and never marks it won by hand', async () => {
@@ -143,7 +194,7 @@ describe('leads', () => {
     expect((await sam.patch(`/leads/${ld}`, { stage: 'LOST', lostReason: 'Went with a competitor' })).status).toBe(200);
     expect((await sam.get(`/leads/${ld}`)).body).toMatchObject({ stage: 'LOST', lostReason: 'Went with a competitor' });
     expect((await sam.post(`/leads/${ld}/convert`)).body.error.code).toBe('LEAD_LOST');
-    expect((await sam.patch(`/leads/${ld}`, { stage: 'NEGOTIATION' })).status).toBe(200);
+    expect((await sam.patch(`/leads/${ld}`, { stage: 'FOLLOW_UP' })).status).toBe(200);
     expect((await sam.get(`/leads/${ld}`)).body.lostReason).toBe('');
     const won = await sam.patch(`/leads/${ld}`, { stage: 'WON' });
     expect(won.status).toBe(422);
@@ -167,7 +218,7 @@ describe('follow-up reminders', () => {
     expect(n).toHaveLength(1);
     expect(n[0]).toMatchObject({ leadId: r.body.id, title: 'Follow up with Arun (Corner Cafe)', body: 'Call about pricing' });
 
-    await sam.post(`/leads/${r.body.number}/interactions`, { kind: 'CALL', body: 'Called', nextFollowUpAt: new Date(Date.now() - 1000).toISOString(), followUpNote: 'Send quote' });
+    await sam.patch(`/leads/${r.body.number}`, { followUpDone: true, nextFollowUpAt: new Date(Date.now() - 1000).toISOString(), followUpNote: 'Send quote' });
     expect(await sendDueFollowUps()).toBe(1);
     const history = (await sam.get(`/leads/${r.body.number}`)).body.history.map((h: { summary: string }) => h.summary);
     expect(history.filter((s: string) => s.startsWith('Follow-up set'))).toHaveLength(2);
@@ -198,9 +249,9 @@ describe('converting a lead', () => {
     expect((await sam.get(`/customers/${customer.id}/timeline`)).body.items.map((x: { summary: string }) => x.summary)).toContain(`Converted from lead ${r.body.number} (Lotus Yoga)`);
     // Once only, and the stage stays Won.
     expect((await sam.post(`/leads/${r.body.number}/convert`)).body.error.code).toBe('ALREADY_CONVERTED');
-    expect((await sam.patch(`/leads/${r.body.number}`, { stage: 'NEGOTIATION' })).body.error.code).toBe('LEAD_CONVERTED');
-    // Interactions continue after conversion, for the relationship.
-    expect((await sam.post(`/leads/${r.body.number}/interactions`, { kind: 'CALL', body: 'Onboarding call' })).status).toBe(201);
+    expect((await sam.patch(`/leads/${r.body.number}`, { stage: 'FOLLOW_UP' })).body.error.code).toBe('LEAD_CONVERTED');
+    // Calls are still recorded after conversion, for the relationship.
+    expect((await sam.post(`/leads/${r.body.number}/interactions`, { kind: 'CALL', outcome: 'CONNECTED', body: 'Onboarding call', requestId: randomUUID() })).status).toBe(201);
   });
 
   it('reuses the existing customer with the same email instead of making a duplicate', async () => {
@@ -351,7 +402,7 @@ describe('dashboards', () => {
     const d = (await sam.get('/dashboard')).body;
     const mine = await prisma.lead.groupBy({ by: ['stage'], where: { OR: [{ ownerId: samId }, { createdById: samId }] }, _count: { _all: true } });
     const n = (s: string) => mine.find((x) => x.stage === s)?._count._all ?? 0;
-    expect(d.leads).toMatchObject({ all: false, total: mine.reduce((t, x) => t + x._count._all, 0), new: n('NEW'), converted: n('WON'), lost: n('LOST'), proposalSent: n('PROPOSAL_SENT'), unassigned: null });
+    expect(d.leads).toMatchObject({ all: false, total: mine.reduce((t, x) => t + x._count._all, 0), new: n('NEW'), converted: n('WON'), lost: n('LOST'), followUp: n('FOLLOW_UP'), unassigned: null });
     expect(d.leads.conversions.length).toBeGreaterThan(0);
     expect(d.sales).toBeNull();
   });

@@ -42,7 +42,12 @@ describe('the registry', () => {
       expect([key, allowedForRoleType('GENERAL', key), allowedForRoleType('DEVELOPER', key), allowedForRoleType('SALES', key)]).toEqual([key, true, types.includes('D'), types.includes('S')]);
       expect(withRequired([key]).sort()).toEqual([...new Set([key, ...(name === 'view' || ['dashboard', 'reports', 'audit'].includes(m) ? [] : [`${m}.view`])])].sort());
     }
-    expect([...ADMIN_ONLY_PERMISSIONS].sort()).toEqual(['attendance.approve', 'attendance.manage', 'attendance.view_all', 'customers.assign_manager', 'leads.bulk_assign', 'leads.import_history', 'leads.targets', 'payments.export', 'payments.refund', 'roles.manage', 'services.sync', 'settings.manage']);
+    expect([...ADMIN_ONLY_PERMISSIONS].sort()).toEqual(['attendance.approve', 'attendance.manage', 'attendance.view_all', 'customers.assign_manager', 'leads.bulk_assign', 'leads.import_history', 'payments.export', 'payments.refund', 'roles.manage', 'services.sync', 'settings.manage']);
+    // Sales targets: for General roles that see the whole team, never a Sales role, which would set its own.
+    for (const k of ['leads.targets_create', 'leads.targets_edit', 'leads.targets_delete'] as const) {
+      expect([allowedForRoleType('GENERAL', k), allowedForRoleType('DEVELOPER', k), allowedForRoleType('SALES', k)], k).toEqual([true, false, false]);
+      expect(withRequired([k]).sort()).toEqual([k, 'leads.view', 'leads.view_all'].sort());
+    }
     for (const k of ADMIN_ONLY_PERMISSIONS) for (const t of ['GENERAL', 'DEVELOPER', 'SALES'] as const) expect(allowedForRoleType(t, k), k).toBe(false);
   });
 });
@@ -153,7 +158,7 @@ describe('every API route', () => {
   const REVIEWED: Record<string, string> = {
     'auth.ts': 'signing in and out, and one\'s own name and password', 'notifications.ts': 'one\'s own notifications',
     'attendance.ts get /map': 'employees and attendance.view_all', 'attendance.ts get /punches/:id/photo': 'one\'s own, or attendance.view_all',
-    'leads.ts put /targets/:userId': 'leads.targets',
+    'leads.ts put /targets': 'leads.targets_create, _edit or _delete, by what is stored', 'leads.ts put /targets/:userId': 'the same',
     'services.ts post /sync-socialsell': 'services.sync', 'services.ts patch /:id': 'by proposal', 'services.ts post /:id/resend': 'by proposal', 'services.ts delete /:id': 'by proposal', 'services.ts put /:id/status': 'by proposal',
     'services.ts get /': 'payments: Admin or services.manage', 'services.ts get /export': 'payments.export', 'services.ts get /fees': 'settings.manage or services.create', 'services.ts get /settings': 'settings.manage',
     'services.ts post /:id/simulate-refund': 'payments.refund', 'services.ts post /:id/refund': 'payments.refund',

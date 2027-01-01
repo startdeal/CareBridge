@@ -1,16 +1,16 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { CALL_OUTCOMES, LEAD_INTERACTIONS, LEAD_KINDS, LEAD_SOURCES, LEAD_STAGES, OPEN_STATUSES, type LeadKind } from '@sscc/shared';
+import { CALL_OUTCOMES, LEAD_KINDS, LEAD_SOURCES, LEAD_STAGES, leadStage, OLD_FOLLOW_UP_STAGES, OPEN_STATUSES, storedLeadStages, type LeadKind, type StoredLeadStage } from '@sscc/shared';
 import { badRequest, forbidden } from '../lib/errors.ts';
-import { csvEnum, currencyField, idField, pageFields, paged, paging, param, parse, required, text, timezone, toCsv, when } from '../lib/http.ts';
+import { csvEnum, currencyField, idField, pageFields, paged, paging, param, parse, text, timezone, toCsv, when } from '../lib/http.ts';
 import { Prisma, prisma } from '../lib/prisma.ts';
-import { requirePermission } from '../middleware/auth.ts';
+import { requireAnyPermission, requirePermission } from '../middleware/auth.ts';
 import { customerScope, findLeadId, leadScope, openableCustomers, proposalScope, ticketScope } from '../services/access.ts';
 import { actorOf, can, type Auth } from '../services/context.ts';
 import { leadDetails } from '../services/lead-fields.ts';
-import { addInteraction, bulkAssignLeads, convertLead, createLead, customerMatches, deletableLeads, deleteLeads, LEAD_BULK_MAX, LEAD_DELETE_MAX, leadOwners, notConverted, updateLead } from '../services/leads.ts';
+import { bulkAssignLeads, convertLead, createLead, customerMatches, deletableLeads, deleteLeads, LEAD_BULK_MAX, LEAD_DELETE_MAX, leadOwners, notConverted, recordCall, updateLead } from '../services/leads.ts';
 import { audit } from '../services/records.ts';
-import { board, monthNow, performance, setTarget, type Money } from '../services/sales.ts';
+import { board, monthNow, performance, setTarget, setTargetForAll, type Money } from '../services/sales.ts';
 import { getSettings } from '../services/settings.ts';
 import { leadImportsRouter } from './lead-imports.ts';
 
@@ -28,11 +28,7 @@ const contactable = (v: { email?: string; phone?: string }) => !!(v.email || v.p
 /** `customerId` and `kind` make it a further sale to a customer the team already has. */
 const createSchema = z.object({ ...fields, customerId: idField, kind: z.enum(LEAD_KINDS) }).partial().required({ businessName: true, contactName: true })
   .refine(contactable, { message: 'Give an email address or a phone number.', path: ['email'] });
-const updateSchema = z.object({ ...fields, stage: z.enum(LEAD_STAGES), lostReason: text(500) }).partial().strict();
-const interactionSchema = z.object({
-  kind: z.enum(LEAD_INTERACTIONS), body: required(5000, 'What happened'), nextFollowUpAt: when.optional(), followUpNote: text(500).optional(),
-  followUpDone: z.boolean().optional(), stage: z.enum(LEAD_STAGES).optional(), lostReason: text(500).optional(),
-}).strict();
+const updateSchema = z.object({ ...fields, stage: z.enum(LEAD_STAGES), lostReason: text(500), followUpDone: z.boolean() }).partial().strict();
 /** How a call went, asked after the phone's dialer. The note may be empty, and the stage is not part of it. */
 const callSchema = z.object({ kind: z.literal('CALL'), outcome: z.enum(CALL_OUTCOMES), body: text(5000).default(''), requestId: z.string().regex(/^[\w-]{16,64}$/) }).strict();
 
@@ -41,6 +37,8 @@ const LIST = {
   nextFollowUpAt: true, lastContactedAt: true, createdAt: true, updatedAt: true, convertedAt: true,
   owner: { select: { id: true, name: true } }, customer: { select: { id: true } }, forCustomer: { select: { id: true, name: true } },
 } satisfies Prisma.LeadSelect;
+/** A lead as it is given out: at one of LEAD_STAGES, whatever older one the database has. */
+const shown = <T extends { stage: StoredLeadStage }>(l: T) => ({ ...l, stage: leadStage(l.stage) });
 const SORTS = { createdAt: 'createdAt', updatedAt: 'updatedAt', nextFollowUpAt: 'nextFollowUpAt', businessName: 'businessName', stage: 'stage' } as const;
 
 export const leadsRouter = Router();
@@ -48,7 +46,8 @@ leadsRouter.use(requirePermission('leads.view'));
 leadsRouter.use('/imports', leadImportsRouter);
 
 const filterFields = {
-  q: text(200).optional(), stage: csvEnum(LEAD_STAGES), source: csvEnum(LEAD_SOURCES), kind: csvEnum(LEAD_KINDS), owner: text(64).optional(),
+  q: text(200).optional(), /** Older stages are still taken, for links saved before Follow-up replaced them. */
+  stage: csvEnum([...LEAD_STAGES, ...OLD_FOLLOW_UP_STAGES]).transform((s) => [...new Set(s.map(leadStage))]), source: csvEnum(LEAD_SOURCES), kind: csvEnum(LEAD_KINDS), owner: text(64).optional(),
   followUp: z.enum(['due', 'upcoming', 'none']).optional(),
   /** Converted or lost between these moments. */
   closedFrom: when.optional(), closedTo: when.optional(),
@@ -62,7 +61,7 @@ function leadWhere(a: Auth, q: z.output<typeof filterSchema>): Prisma.LeadWhereI
   const closed = q.closedFrom || q.closedTo ? { ...(q.closedFrom && { gte: q.closedFrom }), ...(q.closedTo && { lt: q.closedTo }) } : undefined;
   return { AND: [
     leadScope(a),
-    q.stage.length ? { stage: { in: q.stage } } : {},
+    q.stage.length ? { stage: { in: storedLeadStages(q.stage) } } : {},
     q.source.length ? { source: { in: q.source } } : {},
     q.kind.length ? { kind: { in: q.kind } } : {},
     q.owner === 'me' ? { ownerId: a.userId } : q.owner === 'none' ? { ownerId: null } : q.owner ? { ownerId: q.owner } : {},
@@ -81,24 +80,25 @@ leadsRouter.get('/', async (req, res) => {
   const where = leadWhere(req.auth, q);
   if (q.sort === 'stage') {
     // In the order of the stages themselves, which is not the order the database keeps them in.
-    const rank = (s: (typeof LEAD_STAGES)[number]) => LEAD_STAGES.indexOf(s) * (q.dir === 'asc' ? 1 : -1);
+    const rank = (s: StoredLeadStage) => LEAD_STAGES.indexOf(leadStage(s)) * (q.dir === 'asc' ? 1 : -1);
     const all = (await prisma.lead.findMany({ where, orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }], select: { id: true, stage: true } })).sort((x, y) => rank(x.stage) - rank(y.stage));
     const { skip, take } = paging(q);
     const ids = all.slice(skip, skip + take).map((x) => x.id);
     const rows = await prisma.lead.findMany({ where: { id: { in: ids } }, select: LIST });
-    return void res.json(paged(ids.flatMap((id) => rows.find((r) => r.id === id) ?? []), all.length, q));
+    return void res.json(paged(ids.flatMap((id) => rows.find((r) => r.id === id) ?? []).map(shown), all.length, q));
   }
   const [items, total] = await Promise.all([
     prisma.lead.findMany({ where, ...paging(q), orderBy: [q.sort === 'nextFollowUpAt' ? { nextFollowUpAt: { sort: q.dir, nulls: 'last' } } : { [SORTS[q.sort]]: q.dir }, { id: 'asc' }], select: LIST }),
     prisma.lead.count({ where }),
   ]);
-  res.json(paged(items, total, q));
+  res.json(paged(items.map(shown), total, q));
 });
 
 /** The same leads as the list, by stage. */
 leadsRouter.get('/board', async (req, res) => {
   const q = parse(filterSchema, req.query);
-  res.json({ columns: await board(leadWhere(req.auth, q), LEAD_STAGES.filter((s) => q.stage.includes(s)), LIST) });
+  const columns = await board(leadWhere(req.auth, q), LEAD_STAGES.filter((s) => q.stage.includes(s)), LIST);
+  res.json({ columns: columns.map((c) => ({ ...c, items: c.items.map((l) => ({ ...l, stage: c.stage })) })) });
 });
 
 /** Names to suggest as what a lead is interested in: the services on offer. No prices. */
@@ -132,11 +132,20 @@ leadsRouter.get('/performance/export', async (req, res) => {
   ]));
 });
 
-/** Targets are the Admin's to set. An empty revenue removes one. */
-leadsRouter.put('/targets/:userId', async (req, res) => {
-  if (!can(req.auth, 'leads.targets')) throw forbidden('Only an administrator can set sales targets.');
-  const b = parse(z.object({ month: monthField, revenue: amount, conversions: orNone(z.coerce.number('Enter a whole number').int('Enter a whole number').min(0, 'Enter 0 or more').max(100_000, 'That number is too large')).optional(), currency: currencyField.optional() }).strict(), req.body);
-  await setTarget(actorOf(req.auth), param(req, 'userId'), { month: b.month, revenue: b.revenue, conversions: b.conversions ?? null, currency: b.currency ?? (await getSettings()).currency });
+/** Any of them to get this far. setTarget and setTargetForAll then ask for the one that adding, changing or deleting needs. */
+const someTargetRight = requireAnyPermission('leads.targets_create', 'leads.targets_edit', 'leads.targets_delete');
+const targetSchema = z.object({ month: monthField, revenue: amount, conversions: orNone(z.coerce.number('Enter a whole number').int('Enter a whole number').min(0, 'Enter 0 or more').max(100_000, 'That number is too large')).optional(), currency: currencyField.optional() }).strict();
+const targetOf = async (b: z.output<typeof targetSchema>) => ({ month: b.month, revenue: b.revenue, conversions: b.conversions ?? null, currency: b.currency ?? (await getSettings()).currency });
+
+/** One target for every active Sales Executive. It sets and replaces; removing one is done per person. */
+leadsRouter.put('/targets', someTargetRight, async (req, res) => {
+  const { revenue, ...t } = await targetOf(parse(targetSchema.refine((b) => b.revenue !== null, { message: 'Enter the revenue target', path: ['revenue'] }), req.body));
+  res.json({ updated: await setTargetForAll(req.auth, { ...t, revenue: revenue! }) });
+});
+
+/** One person's target. A revenue of null deletes it. */
+leadsRouter.put('/targets/:userId', someTargetRight, async (req, res) => {
+  await setTarget(req.auth, param(req, 'userId'), await targetOf(parse(targetSchema, req.body)));
   res.json({ ok: true });
 });
 
@@ -216,7 +225,7 @@ leadsRouter.get('/:ref', async (req, res) => {
     customer = visible ? { ...c, visible, tickets, openTickets, proposals, payments: paid } : { id: c.id, name: null, company: '', email: '', accountManager: null, visible, tickets, openTickets, proposals, payments: paid };
   }
   const { activities, forCustomer, ...rest } = lead;
-  res.json({ ...rest, forCustomer: forCustomer && { ...forCustomer, visible: (await openableCustomers(a, [forCustomer.id])).has(forCustomer.id) }, customer, history: activities });
+  res.json({ ...shown(rest), forCustomer: forCustomer && { ...forCustomer, visible: (await openableCustomers(a, [forCustomer.id])).has(forCustomer.id) }, customer, history: activities });
 });
 
 leadsRouter.patch('/:ref', requirePermission('leads.edit'), async (req, res) => {
@@ -236,10 +245,11 @@ leadsRouter.delete('/:ref', requirePermission('leads.delete'), async (req, res) 
   res.json({ ok: true });
 });
 
+/** How a call to the lead went, asked after the phone's dialer. */
 leadsRouter.post('/:ref/interactions', requirePermission('leads.edit'), async (req, res) => {
   const a = req.auth;
   const id = await findLeadId(a, param(req, 'ref'));
-  await addInteraction(a, actorOf(a), id, req.body?.outcome === undefined ? parse(interactionSchema, req.body) : parse(callSchema, req.body));
+  await recordCall(a, actorOf(a), id, parse(callSchema, req.body));
   res.status(201).json({ ok: true });
 });
 

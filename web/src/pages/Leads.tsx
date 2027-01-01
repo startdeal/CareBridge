@@ -6,7 +6,7 @@ import { api, useAction, useGet, withQuery, type Lead, type LeadRow, type Page, 
 import { phoneKeys, useContactCheck } from '../contact.ts';
 import { monthBounds, monthLabel, useFilters } from '../filters.ts';
 import { ContactButtons } from '../LeadContact.tsx';
-import { useCan, useMe } from '../session.tsx';
+import { useCan, useMe, useTargetRights } from '../session.tsx';
 import { Ago, Avatar, Button, CurrencySelect, cx, Dialog, Empty, Field, fmtDate, fmtTime, FormDialog, LeadBadge, Load, money, PageHeader, Pager, RowLink, SearchBox, SortTh, toast, useConfirm, useLastPage, Views } from '../ui.tsx';
 import { LeadBoard, type BoardData } from './LeadBoard.tsx';
 
@@ -36,6 +36,7 @@ export const deleteWarning = (n: number, converted: number) => <>
 </>;
 
 export function Leads() {
+  const targets = useTargetRights();
   const can = useCan(), me = useMe();
   const f = useFilters();
   const [adding, setAdding] = useState(false);
@@ -96,7 +97,7 @@ export function Leads() {
   return (
     <>
       <PageHeader title="Leads" sub={all ? 'Every lead, across the sales team' : 'Your leads'} actions={<>
-        <Link className="btn" to="/leads/performance">{me.isAdmin ? <><Goal size={16} />Manage sales targets</> : <><ChartNoAxesColumn size={16} />Performance</>}</Link>
+        <Link className="btn" to="/leads/performance">{targets.any ? <><Goal size={16} />Manage sales targets</> : <><ChartNoAxesColumn size={16} />Performance</>}</Link>
         {can('leads.import') && <Link className="btn" to="/leads/import"><FileSpreadsheet size={16} />Import leads</Link>}
         {can('leads.create') && <Button kind="primary" icon={Plus} onClick={() => setAdding(true)}>Add lead</Button>}
       </>} />

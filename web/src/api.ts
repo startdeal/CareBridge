@@ -81,11 +81,16 @@ export interface Me { id: string; name: string; email: string; role: string; /**
 export interface FileInfo { id: string; fileName: string; mimeType: string; size: number; createdAt?: string; uploadedBy?: Person | null }
 export interface ActivityItem { id: string; type: string; summary: string; isInternal: boolean; actorType: 'USER' | 'CUSTOMER' | 'SYSTEM'; actorName: string; createdAt: string; ticket?: { number: string } | null; customer?: Person & { visible: boolean } }
 
+export interface Installation { id: string; name: string; company: { name: string } }
+export const installationName = (i: Installation) => `${i.company.name} · ${i.name}`;
+
 export interface TicketRow {
   id: string; number: string; subject: string; category: TicketCategory; requestType: RequestType; priority: Priority; status: TicketStatus; module: string; source: string; createdAt: string; lastActivityAt: string;
   /** Set when the ticket was deleted in SocialSell: it is read-only and out of the usual lists. */
   deletedAt: string | null;
   customer: { id: string; name: string; company: string }; assignee: Person | null; _count: { replies: number; attachments: number };
+  /** The SocialSell it was raised in; null for a ticket made here. */
+  installation: Installation | null;
   resolvedAt: string | null;
   /** The ticket's deadline; staff only. */
   sla: TicketSla | null;

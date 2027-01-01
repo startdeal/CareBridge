@@ -6,7 +6,7 @@ import { sha256, sign } from '../src/lib/crypto.ts';
 import { redact } from '../src/webhooks/events.ts';
 import { backoffSeconds, giveUpOnLost, MAX_ATTEMPTS, processDue } from '../src/webhooks/queue.ts';
 import { flushStats } from '../src/webhooks/stats.ts';
-import { app, Client, makeUser, prisma, reset, signIn } from './helpers.ts';
+import { app, Client, makeRole, makeUser, prisma, reset, signIn } from './helpers.ts';
 
 const URL = '/api/webhooks/socialsell';
 interface Creds { id: string; keyId: string; key: string; signingSecret: string }
@@ -80,6 +80,32 @@ describe('several companies on one endpoint', () => {
     await send(second, ticket('SHARED', { subject: 'From branch' }));
     await drain();
     expect((await ticketsOf(second)).map((t) => [t.subject, t.companyId])).toEqual([['From branch', companies.Acme]]);
+  });
+
+  it('tells staff which installation raised a ticket, in the list, on the ticket and as a filter', async () => {
+    const second = await connect('Acme', 'Warehouse');
+    for (const c of [acme, globex, second]) await send(c, ticket('NAMED', { subject: 'Same subject' }));
+    await drain();
+    const list = async (q: string) => (await admin.get(`/tickets?pageSize=100&${q}`)).body as { total: number; items: { number: string; subject: string; installation: { id: string; name: string; company: { name: string } } | null }[] };
+    for (const [c, company, name] of [[acme, 'Acme', null], [second, 'Acme', 'Warehouse'], [globex, 'Globex', null]] as const) {
+      const t = (await ticketsOf(c)).find((x) => x.sourceTicketId === 'NAMED')!;
+      const shown = (await list('q=NAMED')).items.find((x) => x.number === t.number)!.installation!;
+      expect([shown.id, shown.company.name]).toEqual([t.installationId, company]);
+      if (name) expect(shown.name).toBe(name);
+      const one = (await admin.get(`/tickets/${t.number}`)).body.installation;
+      expect(one).toEqual(shown); // its name only: no address, no keys
+      const only = await list(`installation=${t.installationId}`);
+      expect(only.total).toBe((await ticketsOf(c)).length);
+      expect(only.items.every((x) => x.installation!.id === t.installationId)).toBe(true);
+    }
+    const made = await admin.post('/tickets', { customerId: (await prisma.customer.create({ data: { name: 'Walk In', email: 'walk@in.test' } })).id, subject: 'By hand', description: 'Made here' });
+    expect((await admin.get(`/tickets/${made.body.number}`)).body.installation).toBeNull();
+    const all = (await admin.get('/tickets/installations')).body as { id: string; name: string }[];
+    expect(all.map((i) => i.name)).toContain('Warehouse');
+    // Someone who only opens their own tickets is not told about installations they have nothing from.
+    const dev = await signIn(await makeUser('Dee Dev', (await makeRole('Ticket worker', ['tickets.view'])).id));
+    expect((await dev.get('/tickets/installations')).body).toEqual([]);
+    expect((await dev.get(`/tickets?installation=${all[0]!.id}`)).body.total).toBe(0);
   });
 
   it('cannot touch a ticket that only another company has', async () => {

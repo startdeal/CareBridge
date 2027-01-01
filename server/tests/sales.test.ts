@@ -1,5 +1,6 @@
 // The Sales Executive's work beyond the basics in leads.test.ts: the board, deal values and interests, duplicate checks
 // on reopening, finishing follow-ups, further sales to customers, customer follow-ups, targets, revenue and reports.
+import { randomUUID } from 'node:crypto';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { LEAD_STAGES, type Permission } from '@sscc/shared';
 import { sendDueCustomerFollowUps } from '../src/services/customer-follow-ups.ts';
@@ -73,7 +74,7 @@ describe('the board', () => {
     await add(sam, { stage: 'ignored', expectedValue: 1000 });
     await add(sam, { expectedValue: 250.25 });
     const { columns } = (await sam.get('/leads/board')).body as { columns: { stage: string; total: number; value: object[]; items: { number: string; stage: string }[] }[] };
-    expect(columns.map((c) => c.stage)).toEqual(['NEW', 'CONTACTED', 'INTERESTED', 'MEETING', 'NEGOTIATION', 'PROPOSAL_SENT', 'WON', 'LOST']);
+    expect(columns.map((c) => c.stage)).toEqual(['NEW', 'CONTACTED', 'INTERESTED', 'FOLLOW_UP', 'WON', 'LOST']);
     const list = (await sam.get('/leads?pageSize=100')).body;
     expect(columns.reduce((t, c) => t + c.total, 0)).toBe(list.total);
     for (const c of columns) expect(c.items.every((l) => l.stage === c.stage) && c.items.length === c.total).toBe(true);
@@ -92,7 +93,7 @@ describe('the board', () => {
 
   it('sorts the list by the order of the stages', async () => {
     const ref = await add(sam);
-    for (const stage of ['NEGOTIATION', 'PROPOSAL_SENT']) await add(sam).then((x) => sam.patch(`/leads/${x}`, { stage }));
+    for (const stage of ['FOLLOW_UP', 'INTERESTED']) await add(sam).then((x) => sam.patch(`/leads/${x}`, { stage }));
     const order = (await sam.get('/leads?sort=stage&dir=asc&pageSize=100')).body.items.map((l: { stage: (typeof LEAD_STAGES)[number] }) => LEAD_STAGES.indexOf(l.stage));
     expect(order).toEqual([...order].sort((a, b) => a - b));
     const page = (await sam.get('/leads?sort=stage&dir=desc&pageSize=2&page=1')).body;
@@ -106,9 +107,9 @@ describe('finishing a follow-up', () => {
   it('records it, clears it, and can plan the next one', async () => {
     const ref = await add(sam, { nextFollowUpAt: new Date(Date.now() - DAY).toISOString(), followUpNote: 'Call back' });
     expect((await sam.get('/leads?followUp=due')).body.items.map((l: { number: string }) => l.number)).toContain(ref);
-    expect((await sam.post(`/leads/${ref}/interactions`, { kind: 'CALL', body: 'No answer' })).status).toBe(201);
+    expect((await sam.post(`/leads/${ref}/interactions`, { kind: 'CALL', outcome: 'NOT_ANSWERED', requestId: randomUUID() })).status).toBe(201);
     expect((await sam.get(`/leads/${ref}`)).body.nextFollowUpAt).toBeTruthy(); // only when asked to
-    expect((await sam.post(`/leads/${ref}/interactions`, { kind: 'CALL', body: 'Agreed a demo', followUpDone: true })).status).toBe(201);
+    expect((await sam.patch(`/leads/${ref}`, { followUpDone: true })).status).toBe(200);
     let d = (await sam.get(`/leads/${ref}`)).body;
     expect(d).toMatchObject({ nextFollowUpAt: null, followUpNote: '' });
     expect(d.history.map((h: { type: string }) => h.type)).toContain('FOLLOW_UP_DONE');
@@ -116,7 +117,7 @@ describe('finishing a follow-up', () => {
     const at = new Date(Date.now() + DAY).toISOString();
     await sam.patch(`/leads/${ref}`, { nextFollowUpAt: at });
     const next = new Date(Date.now() + 2 * DAY).toISOString();
-    expect((await sam.post(`/leads/${ref}/interactions`, { kind: 'MEETING', body: 'Demo', followUpDone: true, nextFollowUpAt: next, followUpNote: 'Send prices' })).status).toBe(201);
+    expect((await sam.patch(`/leads/${ref}`, { followUpDone: true, nextFollowUpAt: next, followUpNote: 'Send prices' })).status).toBe(200);
     d = (await sam.get(`/leads/${ref}`)).body;
     expect(d).toMatchObject({ nextFollowUpAt: next, followUpNote: 'Send prices' });
   });
@@ -295,6 +296,92 @@ describe('targets and performance', () => {
     expect(await prisma.salesTarget.count({ where: { userId: saraId } })).toBe(0);
   });
 
+  it('one common target for every Sales Executive, kept as a target each', async () => {
+    const [y, m] = month.split('-').map(Number) as [number, number], on = (n: number) => new Date(Date.UTC(y, m - 1 + n, 1)).toISOString().slice(0, 7), next = on(1), last = on(-1);
+    const all = async (mo: string) => (await prisma.salesTarget.findMany({ where: { month: mo }, orderBy: { userId: 'asc' } })).map((t) => [t.userId, t.revenue.toFixed(2), t.currency, t.conversions]);
+    const each = (...v: unknown[]) => [samId, saraId].sort().map((id) => [id, ...v]);
+    await admin.put(`/leads/targets/${samId}`, { month: last, revenue: 111, conversions: 1 }); // a past record, and one this month
+    const before = [await all(last), await all(month)];
+    await admin.put(`/leads/targets/${samId}`, { month: next, revenue: 50, conversions: 9 }); // replaced by the common one
+    const logged = await prisma.auditLog.count({ where: { action: 'sales.target' } });
+
+    for (const c of [sam, manager, dev]) expect((await c.put('/leads/targets', { month: next, revenue: 5000 })).status).toBe(403);
+    expect((await new Client().put('/leads/targets', { month: next, revenue: 5000 })).status).toBe(401);
+    for (const [body, field] of [[{ month: next }, 'revenue'], [{ month: next, revenue: null }, 'revenue'], [{ month: next, revenue: '' }, 'revenue'], [{ month: next, revenue: -1 }, 'revenue'], [{ month: '2026-13', revenue: 1 }, 'month'], [{ month: next, revenue: 1, conversions: 1.5 }, 'conversions']] as const) {
+      const r = await admin.put('/leads/targets', body);
+      expect([r.status, !!r.body.error.details[field]], JSON.stringify(body)).toEqual([400, true]);
+    }
+    expect(await all(next)).toEqual([[samId, '50.00', 'INR', 9]]);
+
+    // The Admin, Manager, Developer and the inactive Sales person get none.
+    const r = await admin.put('/leads/targets', { month: next, revenue: '5000', currency: 'INR', conversions: '3' });
+    expect([r.status, r.body]).toEqual([200, { updated: 2 }]);
+    expect(await all(next)).toEqual(each('5000.00', 'INR', 3));
+    expect(await prisma.auditLog.count({ where: { action: 'sales.target' } })).toBe(logged + 2);
+    expect([await all(last), await all(month)]).toEqual(before);
+    const people = (await admin.get(`/leads/performance?month=${next}`)).body;
+    expect(people.totals).toMatchObject({ target: [{ currency: 'INR', amount: '10000.00' }], targetConversions: 6 });
+    expect((await sara.get(`/leads/performance?month=${next}`)).body.people[0].target).toEqual({ currency: 'INR', revenue: '5000.00', conversions: 3 });
+
+    // Changing or removing one person's afterwards leaves the other's alone.
+    expect((await admin.put(`/leads/targets/${samId}`, { month: next, revenue: 8000 })).status).toBe(200);
+    expect((await all(next)).sort()).toEqual([[samId, '8000.00', 'INR', null], [saraId, '5000.00', 'INR', 3]].sort());
+    expect((await admin.put(`/leads/targets/${samId}`, { month: next, revenue: null })).status).toBe(200);
+    expect(await all(next)).toEqual([[saraId, '5000.00', 'INR', 3]]);
+
+    // All or none: the database refuses one person's, so nobody's changes.
+    const blocked = [samId, saraId].sort()[1]!;
+    await prisma.$executeRawUnsafe(`ALTER TABLE "SalesTarget" ADD CONSTRAINT test_block CHECK (NOT ("userId" = '${blocked}' AND "revenue" = 7777))`);
+    try { expect((await admin.put('/leads/targets', { month: next, revenue: 7777 })).status).toBeGreaterThanOrEqual(400); } finally { await prisma.$executeRawUnsafe('ALTER TABLE "SalesTarget" DROP CONSTRAINT test_block'); }
+    expect(await all(next)).toEqual([[saraId, '5000.00', 'INR', 3]]);
+    await prisma.salesTarget.deleteMany({ where: { month: { in: [last, next] } } });
+  });
+
+  it('let a role add, update or delete targets, each only with its own permission', async () => {
+    const SEES: Permission[] = ['leads.view', 'leads.view_all'], A = 'leads.targets_create', E = 'leads.targets_edit', D = 'leads.targets_delete', mo = '2031-05';
+    const who = async (name: string, ...p: Permission[]) => signIn(await makeUser(name, (await makeRole(name, [...SEES, ...p])).id));
+    const [adder, editor, deleter, viewer] = [await who('Target Adder', A), await who('Target Editor', E), await who('Target Deleter', D), await who('Target Viewer')];
+    const put = async (c: Client, id: string, revenue: number | null) => (await c.put(`/leads/targets/${id}`, { month: mo, revenue })).status;
+    const all = async (c: Client, revenue: number) => c.put('/leads/targets', { month: mo, revenue });
+    const now = async () => Object.fromEntries((await prisma.salesTarget.findMany({ where: { month: mo } })).map((t) => [t.userId, Number(t.revenue)]));
+
+    for (const c of [viewer, editor, deleter, manager, sam, dev]) expect(await put(c, samId, 100)).toBe(403);
+    expect(await now()).toEqual({});
+    expect(await put(adder, samId, 100)).toBe(200);
+    for (const c of [viewer, adder, deleter, sam]) expect(await put(c, samId, 200)).toBe(403);
+    expect(await put(editor, samId, 200)).toBe(200);
+    for (const c of [viewer, adder, editor, sam]) expect(await put(c, samId, null)).toBe(403);
+    expect(await now()).toEqual({ [samId]: 200 });
+    const last = await prisma.auditLog.findFirstOrThrow({ where: { action: 'sales.target' }, orderBy: { createdAt: 'desc' } });
+    expect(last).toMatchObject({ actorName: 'Target Editor', details: { revenue: '200.00', before: 'INR 100.00' } });
+
+    // For everyone at once: one has a target and one has none, so it takes both rights, and nothing is half done.
+    const mixed = await all(adder, 300);
+    expect([mixed.status, mixed.body.error.message]).toEqual([403, '1 of 2 already have a target for that month. You do not have permission to change sales targets.']);
+    for (const c of [editor, deleter, viewer]) expect((await all(c, 300)).status).toBe(403);
+    expect(await now()).toEqual({ [samId]: 200 });
+    expect(await put(deleter, samId, null)).toBe(200);
+    expect(await put(deleter, samId, null)).toBe(200); // already gone
+    expect(await now()).toEqual({});
+    expect((await all(editor, 300)).status).toBe(403);
+    expect((await all(adder, 300)).body).toEqual({ updated: 2 });
+    expect((await all(editor, 400)).body).toEqual({ updated: 2 });
+    expect(await now()).toEqual({ [samId]: 400, [saraId]: 400 });
+    // At the same moment, an "add" never overwrites what the other one just set.
+    await prisma.salesTarget.deleteMany({ where: { month: mo } });
+    expect((await Promise.all([put(adder, samId, 1), put(adder, samId, 2)])).sort()).toEqual([200, 403]);
+
+    // It opens the team's page, and a Sales role can hold none of them.
+    expect((await editor.get(`/leads/performance?month=${mo}`)).body).toMatchObject({ all: true });
+    const sales = (await prisma.user.findUniqueOrThrow({ where: { id: samId } })).roleId;
+    for (const p of [A, E, D] as Permission[]) expect((await admin.patch(`/roles/${sales}`, { permissions: [...SALES, ...SEES, p] })).status).toBe(400);
+    // Taken from the role, it stops at once.
+    const role = (await prisma.role.findFirstOrThrow({ where: { name: 'Target Adder' } })).id;
+    expect((await admin.patch(`/roles/${role}`, { permissions: SEES })).status).toBe(200);
+    expect(await put(adder, saraId, 5)).toBe(403);
+    await prisma.salesTarget.deleteMany({ where: { month: mo } });
+  });
+
   it('match every dashboard figure to the list its card opens', async () => {
     const { from, to } = await monthRange(month, 'UTC');
     const closed = `closedFrom=${from.toISOString()}&closedTo=${to.toISOString()}`;
@@ -302,9 +389,9 @@ describe('targets and performance', () => {
       const d = (await c.get('/dashboard/sales')).body;
       const total = async (query: string) => (await c.get(`/leads?${query}`)).body.total;
       const l = d.leads;
-      expect([l.total, l.new, l.interested, l.proposalSent, l.converted, l.lost, l.followUpsDue, l.open, d.performance.wonThisMonth, d.performance.lostThisMonth]).toEqual([
-        await total(''), await total('stage=NEW'), await total('stage=INTERESTED'), await total('stage=PROPOSAL_SENT'), await total('stage=WON'), await total('stage=LOST'), await total('followUp=due'),
-        await total('stage=NEW,CONTACTED,INTERESTED,MEETING,NEGOTIATION,PROPOSAL_SENT'), await total(`stage=WON&${closed}`), await total(`stage=LOST&${closed}`),
+      expect([l.total, l.new, l.interested, l.followUp, l.converted, l.lost, l.followUpsDue, l.open, d.performance.wonThisMonth, d.performance.lostThisMonth]).toEqual([
+        await total(''), await total('stage=NEW'), await total('stage=INTERESTED'), await total('stage=FOLLOW_UP'), await total('stage=WON'), await total('stage=LOST'), await total('followUp=due'),
+        await total('stage=NEW,CONTACTED,INTERESTED,FOLLOW_UP'), await total(`stage=WON&${closed}`), await total(`stage=LOST&${closed}`),
       ]);
     }
   });

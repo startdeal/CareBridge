@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { CalendarClock, Check, CircleX, Handshake, Mail, MessageSquare, NotebookPen, Pencil, Phone, Presentation, Trash2, UserRoundCheck } from 'lucide-react';
-import { LEAD_INTERACTION_LABEL, LEAD_INTERACTIONS, LEAD_KIND_LABEL, LEAD_SOURCE_LABEL, LEAD_STAGE_LABEL, LOST_REASONS, OPEN_LEAD_STAGES, type LeadInteraction, type LeadStage } from '@sscc/shared';
+import { LEAD_KIND_LABEL, LEAD_SOURCE_LABEL, LEAD_STAGE_LABEL, LOST_REASONS, OPEN_LEAD_STAGES, type LeadInteraction, type LeadStage } from '@sscc/shared';
 import { api, useAction, useGet, type Lead, type LeadMatches, type LeadRow, type Person } from '../api.ts';
 import { ContactButtons, PhoneLink } from '../LeadContact.tsx';
 import { useCan, useMe } from '../session.tsx';
@@ -18,6 +18,7 @@ const Heading = ({ children, action }: { children: ReactNode; action?: ReactNode
 function Detail({ l }: { l: Lead }) {
   const can = useCan(), me = useMe(), go = useNavigate(), confirm = useConfirm();
   const [dialog, setDialog] = useState<'edit' | 'convert' | 'lost' | null>(null);
+  const [planning, setPlanning] = useState(false);
   const edit = can('leads.edit');
   const converted = !!l.convertedAt;
   // One's own, unless it is converted; any for Admin. The server decides again.
@@ -46,19 +47,19 @@ function Detail({ l }: { l: Lead }) {
         </>} />
       <div className="space-y-8">
         <ContactButtons l={l} labels />
-        <Stages l={l} edit={edit} onLost={() => setDialog('lost')} />
+        <Stages l={l} edit={edit} onLost={() => setDialog('lost')} onFollowUp={() => { if (!l.nextFollowUpAt) setPlanning(true); }} />
         <div className="grid items-start gap-x-14 gap-y-10 xl:grid-cols-[minmax(0,1fr)_340px]">
           <div className="min-w-0 space-y-10">
             <section aria-label="Details" className="border-y border-line py-5">
               <dl className="grid grid-cols-1 gap-x-8 gap-y-4 min-[420px]:grid-cols-2 lg:grid-cols-3">{rows.map(([k, v]) => <div key={k} className="min-w-0"><dt className="text-sm text-muted">{k}</dt><dd className="break-words">{v}</dd></div>)}</dl>
               {l.requirements && <div className="mt-4"><p className="text-sm text-muted">Requirements</p><p className="max-w-[72ch] break-words whitespace-pre-wrap">{l.requirements}</p></div>}
             </section>
-            {edit && <LogInteraction l={l} />}
             <History l={l} />
           </div>
-          <div className="min-w-0 space-y-10">
+          {/* The next step comes before the details on a phone. */}
+          <div className="min-w-0 space-y-10 max-xl:order-first">
             {l.customer && <CustomerCard l={l} />}
-            <FollowUpCard l={l} edit={edit} />
+            <FollowUpCard l={l} edit={edit} open={planning} setOpen={setPlanning} />
             <OwnerCard l={l} />
           </div>
         </div>
@@ -72,8 +73,8 @@ function Detail({ l }: { l: Lead }) {
 
 // ---------- Stage ----------
 /** The way from New to Converted, which is reached only by converting the lead; Lost asks for a reason. */
-function Stages({ l, edit, onLost }: { l: Lead; edit: boolean; onLost: () => void }) {
-  const move = useAction((stage: LeadStage) => api.patch(`/leads/${l.number}`, { stage }), { done: 'Stage updated' });
+function Stages({ l, edit, onLost, onFollowUp }: { l: Lead; edit: boolean; onLost: () => void; /** Moved to Follow-up: asks when. */ onFollowUp: () => void }) {
+  const move = useAction((stage: LeadStage) => api.patch(`/leads/${l.number}`, { stage }), { done: 'Stage updated', onDone: (_, stage) => { if (stage === 'FOLLOW_UP') onFollowUp(); } });
   const order: LeadStage[] = [...OPEN_LEAD_STAGES, 'WON'];
   const at = order.indexOf(l.stage);
   const locked = !edit || !!l.convertedAt;
@@ -110,39 +111,8 @@ export function MarkLost({ l, onClose }: { l: LeadRow; onClose: () => void }) {
   );
 }
 
-// ---------- Interactions and history ----------
+// ---------- History ----------
 const KIND_ICON = { CALL: Phone, EMAIL: Mail, MEETING: Presentation, MESSAGE: MessageSquare, NOTE: NotebookPen } as const;
-
-function LogInteraction({ l }: { l: Lead }) {
-  const blank = { kind: 'CALL' as LeadInteraction, body: '', next: '', note: '', stage: '', done: null as boolean | null };
-  const [v, set] = useState(blank);
-  // Once a follow-up is due, recording what happened normally finishes it.
-  const due = !!l.nextFollowUpAt && new Date(l.nextFollowUpAt).getTime() <= Date.now();
-  const done = !!l.nextFollowUpAt && (v.done ?? (due && v.kind !== 'NOTE'));
-  const save = useAction(() => api.post(`/leads/${l.number}/interactions`, {
-    kind: v.kind, body: v.body, ...(v.next && { nextFollowUpAt: fromLocalInput(v.next), followUpNote: v.note }), ...(v.stage && { stage: v.stage }), ...(done && { followUpDone: true }),
-  }), { done: 'Interaction recorded', onDone: () => set(blank) });
-  const stages = l.convertedAt ? [] : OPEN_LEAD_STAGES.filter((s) => s !== l.stage);
-  return (
-    <section>
-      <Heading>Record an interaction</Heading>
-      <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); if (v.body.trim()) save.mutate(); }}>
-        <div role="radiogroup" aria-label="Kind of interaction" className="flex flex-wrap gap-1.5">{LEAD_INTERACTIONS.map((k) => {
-          const Icon = KIND_ICON[k];
-          return <button key={k} type="button" role="radio" aria-checked={v.kind === k} onClick={() => set({ ...v, kind: k })} className={cx('inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-sm', v.kind === k ? 'border-primary bg-hover text-ink' : 'border-line text-muted hover:text-ink')}><Icon size={14} aria-hidden />{LEAD_INTERACTION_LABEL[k]}</button>;
-        })}</div>
-        <textarea aria-label="What happened" className="input" rows={3} value={v.body} onChange={(e) => set({ ...v, body: e.target.value })} placeholder={v.kind === 'NOTE' ? 'Write a note' : 'What was said or agreed'} />
-        <div className="grid gap-3 sm:grid-cols-3">
-          <Field label="Next follow-up">{(p) => <input {...p} type="datetime-local" className="input" value={v.next} onChange={(e) => set({ ...v, next: e.target.value })} />}</Field>
-          {v.next ? <Field label="Follow-up note">{(p) => <input {...p} className="input" value={v.note} onChange={(e) => set({ ...v, note: e.target.value })} placeholder="What to do then" />}</Field> : <div className="max-sm:hidden" />}
-          {stages.length > 0 && <Field label="Move to stage">{(p) => <select {...p} className="input" value={v.stage} onChange={(e) => set({ ...v, stage: e.target.value })}><option value="">{l.stage === 'NEW' && v.kind !== 'NOTE' ? 'Contacted (automatic)' : 'Keep the stage'}</option>{stages.map((s) => <option key={s} value={s}>{LEAD_STAGE_LABEL[s]}</option>)}</select>}</Field>}
-        </div>
-        {l.nextFollowUpAt && <label className="flex items-start gap-2"><input type="checkbox" className="mt-1" checked={done} onChange={(e) => set({ ...v, done: e.target.checked })} /><span>This completes the follow-up planned for <FollowUp at={l.nextFollowUpAt} /></span></label>}
-        <div className="flex justify-end"><Button kind="primary" type="submit" busy={save.isPending} disabled={!v.body.trim()}>Record {LEAD_INTERACTION_LABEL[v.kind].toLowerCase()}</Button></div>
-      </form>
-    </section>
-  );
-}
 
 function History({ l }: { l: Lead }) {
   return (
@@ -165,21 +135,25 @@ function History({ l }: { l: Lead }) {
 }
 
 // ---------- Side cards ----------
-function FollowUpCard({ l, edit }: { l: Lead; edit: boolean }) {
-  const [open, setOpen] = useState(false);
+function FollowUpForm({ l, onClose }: { l: Lead; onClose: () => void }) {
   const [v, set] = useState({ at: toLocalInput(l.nextFollowUpAt), note: l.followUpNote });
-  const save = useAction((clear: boolean) => api.patch(`/leads/${l.number}`, clear ? { nextFollowUpAt: null, followUpNote: '' } : { nextFollowUpAt: fromLocalInput(v.at) || null, followUpNote: v.note }), { done: 'Follow-up saved', onDone: () => setOpen(false) });
+  const save = useAction((clear: boolean) => api.patch(`/leads/${l.number}`, clear ? { nextFollowUpAt: null, followUpNote: '' } : { nextFollowUpAt: fromLocalInput(v.at) || null, followUpNote: v.note }), { done: 'Follow-up saved', onDone: onClose });
+  return (
+    <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); save.mutate(false); }}>
+      <Field label="When">{(p) => <input {...p} type="datetime-local" className="input" value={v.at} onChange={(e) => set({ ...v, at: e.target.value })} autoFocus />}</Field>
+      <Field label="Note">{(p) => <input {...p} className="input" value={v.note} onChange={(e) => set({ ...v, note: e.target.value })} placeholder="What to do then" />}</Field>
+      <div className="flex justify-end gap-2">{l.nextFollowUpAt && <Button kind="ghost" sm onClick={() => save.mutate(true)}>Clear</Button>}<Button kind="ghost" sm onClick={onClose}>Cancel</Button><Button kind="primary" sm type="submit" busy={save.isPending} disabled={!v.at}>Save</Button></div>
+    </form>
+  );
+}
+
+function FollowUpCard({ l, edit, open, setOpen }: { l: Lead; edit: boolean; open: boolean; setOpen: (v: boolean) => void }) {
+  const finish = useAction(() => api.patch(`/leads/${l.number}`, { followUpDone: true }), { done: 'Follow-up done' });
   return (
     <section>
-      <Heading action={edit && !open && <button className="link text-sm" onClick={() => { set({ at: toLocalInput(l.nextFollowUpAt), note: l.followUpNote }); setOpen(true); }}>{l.nextFollowUpAt ? 'Reschedule' : 'Plan one'}</button>}>Next follow-up</Heading>
-      {open ? (
-        <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); save.mutate(false); }}>
-          <Field label="When">{(p) => <input {...p} type="datetime-local" className="input" value={v.at} onChange={(e) => set({ ...v, at: e.target.value })} autoFocus />}</Field>
-          <Field label="Note">{(p) => <input {...p} className="input" value={v.note} onChange={(e) => set({ ...v, note: e.target.value })} placeholder="What to do then" />}</Field>
-          <div className="flex justify-end gap-2">{l.nextFollowUpAt && <Button kind="ghost" sm onClick={() => save.mutate(true)}>Clear</Button>}<Button kind="ghost" sm onClick={() => setOpen(false)}>Cancel</Button><Button kind="primary" sm type="submit" busy={save.isPending} disabled={!v.at}>Save</Button></div>
-        </form>
-      ) : l.nextFollowUpAt ? (
-        <div className="border-y border-line py-3"><p className="text-lg"><FollowUp at={l.nextFollowUpAt} closed={l.stage === 'LOST'} /></p>{l.followUpNote && <p className="text-muted">{l.followUpNote}</p>}<p className="mt-1 text-sm text-faint">{l.owner ? `${l.owner.name} is reminded when it is due.` : 'Nobody is reminded: the lead has no sales person.'}</p></div>
+      <Heading action={edit && !open && <button className="link text-sm" onClick={() => setOpen(true)}>{l.nextFollowUpAt ? 'Reschedule' : 'Plan one'}</button>}>Next follow-up</Heading>
+      {open ? <FollowUpForm l={l} onClose={() => setOpen(false)} /> : l.nextFollowUpAt ? (
+        <div className="border-y border-line py-3"><p className="text-lg"><FollowUp at={l.nextFollowUpAt} closed={l.stage === 'LOST'} /></p>{l.followUpNote && <p className="text-muted">{l.followUpNote}</p>}<p className="mt-1 text-sm text-faint">{l.owner ? `${l.owner.name} is reminded when it is due.` : 'Nobody is reminded: the lead has no sales person.'}</p>{edit && <Button sm icon={Check} className="mt-3" busy={finish.isPending} onClick={() => finish.mutate()}>Mark done</Button>}</div>
       ) : <p className="border-y border-line py-3 text-muted">No follow-up planned.</p>}
       <LastFollowUp l={l} />
     </section>

@@ -81,13 +81,21 @@ const PROPOSAL_NEXT: Record<ProposalStatus, ProposalStatus[]> = {
 export const nextProposalStatuses = (from: ProposalStatus) => PROPOSAL_NEXT[from];
 
 // ---------- Leads ----------
-export const LEAD_STAGES = ['NEW', 'CONTACTED', 'INTERESTED', 'MEETING', 'NEGOTIATION', 'PROPOSAL_SENT', 'WON', 'LOST'] as const;
+export const LEAD_STAGES = ['NEW', 'CONTACTED', 'INTERESTED', 'FOLLOW_UP', 'WON', 'LOST'] as const;
 export type LeadStage = (typeof LEAD_STAGES)[number];
 export const LEAD_STAGE_LABEL: Record<LeadStage, string> = {
-  NEW: 'New', CONTACTED: 'Contacted', INTERESTED: 'Interested', MEETING: 'Meeting/Demo', NEGOTIATION: 'Negotiation', PROPOSAL_SENT: 'Proposal Sent', WON: 'Converted', LOST: 'Lost',
+  NEW: 'New', CONTACTED: 'Contacted', INTERESTED: 'Interested', FOLLOW_UP: 'Follow-up', WON: 'Converted', LOST: 'Lost',
 };
+/** Stages that Follow-up took the place of. Leads that have one keep it in the database and count as Follow-up everywhere. */
+export const OLD_FOLLOW_UP_STAGES = ['MEETING', 'NEGOTIATION', 'PROPOSAL_SENT'] as const;
+export type StoredLeadStage = LeadStage | (typeof OLD_FOLLOW_UP_STAGES)[number];
+const oldStages: readonly string[] = OLD_FOLLOW_UP_STAGES;
+/** The stage a lead is at, from the one in the database. */
+export const leadStage = (s: StoredLeadStage) => (oldStages.includes(s) ? 'FOLLOW_UP' : s) as LeadStage;
+/** What to look for in the database to find the leads at these stages. */
+export const storedLeadStages = (stages: readonly LeadStage[]): StoredLeadStage[] => stages.flatMap((s): StoredLeadStage[] => (s === 'FOLLOW_UP' ? [s, ...OLD_FOLLOW_UP_STAGES] : [s]));
 /** Stages a lead can be moved to by hand. WON is reached only by converting the lead into a customer. */
-export const OPEN_LEAD_STAGES = ['NEW', 'CONTACTED', 'INTERESTED', 'MEETING', 'NEGOTIATION', 'PROPOSAL_SENT'] as const satisfies readonly LeadStage[];
+export const OPEN_LEAD_STAGES = ['NEW', 'CONTACTED', 'INTERESTED', 'FOLLOW_UP'] as const satisfies readonly LeadStage[];
 export const LEAD_SOURCES = ['WEBSITE', 'REFERRAL', 'SOCIAL_MEDIA', 'SOCIALSELL', 'COLD_CALL', 'EMAIL_CAMPAIGN', 'EVENT', 'ADVERTISEMENT', 'PARTNER', 'OTHER'] as const;
 export type LeadSource = (typeof LEAD_SOURCES)[number];
 export const LEAD_SOURCE_LABEL: Record<LeadSource, string> = {
@@ -111,10 +119,9 @@ export const FOLLOW_UP_KINDS = ['ONBOARDING', 'RENEWAL', 'SATISFACTION', 'GENERA
 export type FollowUpKind = (typeof FOLLOW_UP_KINDS)[number];
 export const FOLLOW_UP_KIND_LABEL: Record<FollowUpKind, string> = { ONBOARDING: 'Onboarding', RENEWAL: 'Renewal', SATISFACTION: 'Satisfaction check', GENERAL: 'General follow-up' };
 
-/** Interactions a person logs on a lead. */
+/** Contacts with a lead in its history. Calls are recorded with how they went; the others were typed in by hand, which is no longer offered, and stay. */
 export const LEAD_INTERACTIONS = ['CALL', 'EMAIL', 'MEETING', 'MESSAGE', 'NOTE'] as const;
 export type LeadInteraction = (typeof LEAD_INTERACTIONS)[number];
-export const LEAD_INTERACTION_LABEL: Record<LeadInteraction, string> = { CALL: 'Call', EMAIL: 'Email', MEETING: 'Meeting or demo', MESSAGE: 'Message', NOTE: 'Note' };
 /** How a call to a lead went. Part of the call in the lead's history, and separate from the lead's stage. */
 export const CALL_OUTCOMES = ['CONNECTED', 'NOT_ANSWERED', 'BUSY', 'CALL_LATER'] as const;
 export type CallOutcome = (typeof CALL_OUTCOMES)[number];

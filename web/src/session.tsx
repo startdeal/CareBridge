@@ -10,6 +10,11 @@ export function useCan() {
   const me = useMe();
   return (p: Permission) => me.permissions.includes(p);
 }
+/** What the person may do with other people's sales targets. */
+export function useTargetRights() {
+  const can = useCan(), add = can('leads.targets_create'), change = can('leads.targets_edit'), remove = can('leads.targets_delete');
+  return { add, change, remove, any: add || change || remove };
+}
 
 const ended = (e: unknown) => e instanceof ApiError && e.status === 401;
 /** Who is signed in, as the server sees it; null when nobody is. */

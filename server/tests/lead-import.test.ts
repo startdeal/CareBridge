@@ -1,4 +1,5 @@
 // Importing leads from Excel and CSV files: reading, checking, confirming, history, deletion, and who may do what.
+import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { deflateRawSync } from 'node:zlib';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -193,7 +194,7 @@ describe('confirming', () => {
     expect(await prisma.auditLog.count({ where: { action: 'lead.create' } })).toBe(3);
     expect(await prisma.auditLog.findFirstOrThrow({ where: { action: 'lead.import' } })).toMatchObject({ actorName: 'Ada Admin', entityType: 'LeadImport', entityId: r.body.id, details: { imported: 3, duplicates: 1, invalid: 1, excluded: 1 } });
     // From here on they are leads like any other.
-    expect((await sam.post(`/leads/${lead.number}/interactions`, { kind: 'CALL', body: 'Hello' })).status).toBe(201);
+    expect((await sam.post(`/leads/${lead.number}/interactions`, { kind: 'CALL', outcome: 'CONNECTED', body: 'Hello', requestId: randomUUID() })).status).toBe(201);
     expect((await sam.get('/dashboard/sales')).body.leads).toMatchObject({ total: 2, open: 2 });
   });
 
@@ -266,8 +267,8 @@ describe('history and deletion', () => {
 
   it('keeps every lead somebody has worked on, and says why', async () => {
     const a = await batch(9), L = (await detail(a.id)).leads as { id: string; number: string }[], n = (i: number) => L[i]!.number;
-    await sam.post(`/leads/${n(0)}/interactions`, { kind: 'NOTE', body: 'Knows us' }); // a note changes nothing on the lead itself
-    await sam.post(`/leads/${n(1)}/interactions`, { kind: 'CALL', body: 'Called' });
+    await prisma.leadActivity.create({ data: { leadId: L[0]!.id, type: 'NOTE', summary: 'Note', body: 'Knows us', actorName: 'Sam Sales' } }); // a note from before changed nothing on the lead itself
+    await sam.post(`/leads/${n(1)}/interactions`, { kind: 'CALL', outcome: 'CONNECTED', requestId: randomUUID() });
     await sam.patch(`/leads/${n(2)}`, { requirements: 'More' });
     await sam.patch(`/leads/${n(3)}`, { stage: 'INTERESTED' });
     await sam.patch(`/leads/${n(4)}`, { nextFollowUpAt: '2030-01-01T10:00:00Z' });
@@ -294,10 +295,10 @@ describe('history and deletion', () => {
 
   it('a call logged at the same moment is never lost with its lead', async () => {
     const a = await batch(12), L = (await detail(a.id)).leads as { id: string; number: string }[];
-    const [d, ...calls] = await Promise.all([del(a.id), ...L.map((l) => sam.post(`/leads/${l.number}/interactions`, { kind: 'NOTE', body: 'Now' }))]);
+    const [d, ...calls] = await Promise.all([del(a.id), ...L.map((l) => sam.post(`/leads/${l.number}/interactions`, { kind: 'CALL', outcome: 'BUSY', requestId: randomUUID() }))]);
     const saved = calls.filter((c) => c.status === 201).length;
     expect(calls.every((c) => [201, 404].includes(c.status)), calls.map((c) => c.status).join()).toBe(true);
-    expect([d.body.deleted + saved, await prisma.lead.count(), await prisma.leadActivity.count({ where: { type: 'NOTE' } })]).toEqual([12, saved, saved]);
+    expect([d.body.deleted + saved, await prisma.lead.count(), await prisma.leadActivity.count({ where: { type: 'CALL' } })]).toEqual([12, saved, saved]);
   });
 });
 
@@ -352,7 +353,7 @@ describe('who may do what', () => {
     // One goes to Isha, and one is changed in the database without any trace: neither is Ira's to delete now.
     await admin.post('/leads/bulk-assign', { leadIds: [m[0]!.id], ownerId: ishaId });
     await prisma.lead.update({ where: { id: m[1]!.id }, data: { ownerId: samId, updatedAt: m[1]!.createdAt } });
-    await importer.post(`/leads/${m[2]!.number}/interactions`, { kind: 'CALL', body: 'Called' });
+    await importer.post(`/leads/${m[2]!.number}/interactions`, { kind: 'CALL', outcome: 'CONNECTED', requestId: randomUUID() });
     const r = (await del(mine.number, importer)).body;
     expect([r.deleted, r.kept.map((k: { reason: string }) => k.reason)]).toEqual([1, ['No longer assigned to you', 'No longer assigned to you', 'Has calls, notes or changes in its history']]);
     expect((await leads(mine.id)).map((l) => l.id)).toEqual(m.slice(0, 3).map((l) => l.id));

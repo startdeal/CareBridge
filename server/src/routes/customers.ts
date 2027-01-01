@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { CUSTOMER_STATUSES, FOLLOW_UP_KINDS } from '@sscc/shared';
+import { CUSTOMER_STATUSES, FOLLOW_UP_KINDS, leadStage } from '@sscc/shared';
 import { badRequest, conflict, forbidden } from '../lib/errors.ts';
 import { csvEnum, dateFilter, dateRange, emailField, idField, pageFields, paged, paging, param, parse, phoneField, required, text, when } from '../lib/http.ts';
 import { Prisma, prisma, transaction } from '../lib/prisma.ts';
@@ -96,7 +96,7 @@ customersRouter.get('/:id', async (req, res) => {
     isSales ? prisma.ticket.findMany({ where: { customerId: id, deletedAt: null }, orderBy: { createdAt: 'desc' }, take: 50, select: { number: true, subject: true, status: true, createdAt: true, lastActivityAt: true } }) : [],
     isSales ? prisma.proposal.findMany({ where: { customerId: id, deletedAt: null, status: { not: 'DRAFT' } }, orderBy: { createdAt: 'desc' }, take: 50, select: { number: true, title: true, status: true, sentAt: true } }) : [],
   ]);
-  res.json({ ...customer, tickets, proposals, leads, followUps, progress: isSales ? { requests: requestProgress, proposals: proposalProgress } : null });
+  res.json({ ...customer, tickets, proposals, leads: leads.map((l) => ({ ...l, stage: leadStage(l.stage) })), followUps, progress: isSales ? { requests: requestProgress, proposals: proposalProgress } : null });
 });
 
 customersRouter.patch('/:id', requirePermission('customers.edit'), async (req, res) => {

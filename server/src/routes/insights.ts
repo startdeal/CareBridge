@@ -1,6 +1,6 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import { CATEGORY_LABEL, SLA_STATE_LABEL, LEAD_INTERACTIONS, LEAD_STAGES, OPEN_STATUSES, PENDING_STATUSES, PRIORITIES, PRIORITY_LABEL, STATUS_LABEL, TICKET_STATUSES, type LeadStage, type Permission, type TicketStatus } from '@sscc/shared';
+import { CATEGORY_LABEL, SLA_STATE_LABEL, LEAD_INTERACTIONS, LEAD_STAGES, leadStage, OPEN_STATUSES, PENDING_STATUSES, PRIORITIES, PRIORITY_LABEL, STATUS_LABEL, TICKET_STATUSES, type LeadStage, type Permission, type TicketStatus } from '@sscc/shared';
 import { dateFilter, dateRange, idField, pageFields, paged, paging, parse, text, timezone, toCsv, type DateRange } from '../lib/http.ts';
 import { AppError } from '../lib/errors.ts';
 import { Prisma, prisma } from '../lib/prisma.ts';
@@ -102,11 +102,11 @@ async function leadStats(a: Auth) {
     prisma.lead.findMany({ where: { AND: [scope, { customerId: { not: null } }] }, orderBy: { convertedAt: 'desc' }, take: 5, select: { id: true, number: true, businessName: true, convertedAt: true, customer: { select: { id: true, name: true } }, owner: { select: { name: true } } } }),
   ]);
   const openable = await openableCustomers(a, conversions.map((x) => x.customer?.id));
-  const byStage = LEAD_STAGES.map((stage) => ({ stage, count: stages.find((x) => x.stage === stage)?._count._all ?? 0 }));
+  const byStage = LEAD_STAGES.map((stage) => ({ stage, count: stages.filter((x) => leadStage(x.stage) === stage).reduce((t, x) => t + x._count._all, 0) }));
   const n = (s: LeadStage) => byStage.find((x) => x.stage === s)!.count;
   return {
-    all: can(a, 'leads.view_all'), total: byStage.reduce((t, x) => t + x.count, 0), new: n('NEW'), interested: n('INTERESTED'), proposalSent: n('PROPOSAL_SENT'), converted: n('WON'), lost: n('LOST'),
-    open: byStage.filter((x) => x.stage !== 'WON' && x.stage !== 'LOST').reduce((t, x) => t + x.count, 0), followUpsDue, unassigned, byStage, due,
+    all: can(a, 'leads.view_all'), total: byStage.reduce((t, x) => t + x.count, 0), new: n('NEW'), interested: n('INTERESTED'), followUp: n('FOLLOW_UP'), converted: n('WON'), lost: n('LOST'),
+    open: byStage.filter((x) => x.stage !== 'WON' && x.stage !== 'LOST').reduce((t, x) => t + x.count, 0), followUpsDue, unassigned, byStage, due: due.map((x) => ({ ...x, stage: leadStage(x.stage) })),
     // The customer's name only for those who can open it (the lead's own business name is shown otherwise).
     conversions: conversions.map((x) => ({ ...x, customer: x.customer && (openable.has(x.customer.id) ? { ...x.customer, visible: true } : { id: x.customer.id, name: null, visible: false }) })),
   };
@@ -209,7 +209,7 @@ dashboardRouter.get('/sales', requirePermission('dashboard.view', 'leads.view'),
     ]).then(([active, due, next]) => ({ active, due, next })) : null,
   ]);
   const decided = leads.converted + leads.lost;
-  res.json({ leads, performance: { wonThisMonth, lostThisMonth, interactionsThisWeek, winRate: decided ? Math.round((leads.converted / decided) * 100) : null }, money, upcoming, activity, team, customers });
+  res.json({ leads, performance: { wonThisMonth, lostThisMonth, interactionsThisWeek, winRate: decided ? Math.round((leads.converted / decided) * 100) : null }, money, upcoming: upcoming.map((x) => ({ ...x, stage: leadStage(x.stage) })), activity, team, customers });
 });
 
 // ---------- Reports ----------

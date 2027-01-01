@@ -1,7 +1,7 @@
 // Leads: prospective customers worked by a sales person until they are converted into a customer or lost.
 // Every change leaves a line in the lead's history (LeadActivity) and the audit log.
 import { createHash } from 'node:crypto';
-import { ADMIN_ROLE_KEY, LEAD_INTERACTION_LABEL, LEAD_STAGE_LABEL, CALL_OUTCOME_LABEL, type CallOutcome, type LeadInteraction, type LeadKind, type LeadSource, type LeadStage } from '@sscc/shared';
+import { ADMIN_ROLE_KEY, LEAD_STAGE_LABEL, leadStage, CALL_OUTCOME_LABEL, type CallOutcome, type LeadKind, type LeadSource, type LeadStage, type StoredLeadStage } from '@sscc/shared';
 import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/errors.ts';
 import { Prisma, prisma, transaction, type Tx } from '../lib/prisma.ts';
 import { customerScope, findCustomerId, leadScope } from './access.ts';
@@ -100,7 +100,8 @@ export async function createLead(auth: Auth, actor: Actor, input: LeadInput, for
   });
 }
 
-export type LeadPatch = Partial<LeadInput & { stage: LeadStage; lostReason: string }>;
+/** `followUpDone` completes the follow-up that is planned, if there is one. */
+export type LeadPatch = Partial<LeadInput & { stage: LeadStage; lostReason: string; followUpDone: boolean }>;
 
 /** Changes details, stage, owner and follow-up. Moving the owner needs leads.assign (checked by the caller). */
 type UpdateOptions = { notifyOwner?: boolean };
@@ -111,7 +112,9 @@ async function updateLeadTx(tx: Tx, auth: Auth, actor: Actor, id: string, patch:
     await tx.$queryRaw`SELECT "id" FROM "Lead" WHERE "id" = ${id} FOR UPDATE`;
     const before = await tx.lead.findUniqueOrThrow({ where: { id }, include: { owner: { select: { name: true } } } });
     const data: Prisma.LeadUncheckedUpdateInput = {};
-    const { stage, lostReason, ownerId, nextFollowUpAt, followUpNote, ...details } = patch;
+    const { lostReason, ownerId, followUpDone, ...rest } = patch;
+    const done = !!followUpDone && !!before.nextFollowUpAt;
+    const { stage, nextFollowUpAt, followUpNote, ...details } = done ? { nextFollowUpAt: null, followUpNote: '', ...rest } : rest;
 
     // Details
     Object.assign(data, details);
@@ -122,7 +125,7 @@ async function updateLeadTx(tx: Tx, auth: Auth, actor: Actor, id: string, patch:
       || (before.stage === 'LOST' && stage !== undefined && stage !== 'LOST')) { await lockContacts(tx); await refuseDuplicate(tx, auth, email, phone, id, before.forCustomerId); }
 
     // Stage
-    if (stage !== undefined && stage !== before.stage) {
+    if (stage !== undefined && stage !== leadStage(before.stage)) {
       if (before.customerId || before.convertedAt) throw conflict('This lead has been converted into a customer, so its stage stays Converted.', 'LEAD_CONVERTED');
       if (stage === 'WON') throw new AppError(422, 'CONVERT_TO_WIN', 'Convert the lead into a customer to mark it as converted.');
       const reason = (lostReason ?? '').trim();
@@ -149,12 +152,13 @@ async function updateLeadTx(tx: Tx, auth: Auth, actor: Actor, id: string, patch:
     if (!Object.keys(changes).length) return before;
     const after = await tx.lead.update({ where: { id }, data, include: { owner: { select: { name: true } } } });
 
-    if ('stage' in changes) await logLead(tx, actor, id, 'STAGE_CHANGED', `Stage changed from ${LEAD_STAGE_LABEL[before.stage]} to ${LEAD_STAGE_LABEL[after.stage]}`, after.stage === 'LOST' ? after.lostReason : '');
+    if ('stage' in changes) await logLead(tx, actor, id, 'STAGE_CHANGED', `Stage changed from ${LEAD_STAGE_LABEL[leadStage(before.stage)]} to ${LEAD_STAGE_LABEL[leadStage(after.stage)]}`, after.stage === 'LOST' ? after.lostReason : '');
     if ('ownerId' in changes) {
       await logLead(tx, actor, id, 'ASSIGNED', !after.owner ? `Unassigned (previously ${before.owner?.name ?? 'Unassigned'})` : before.owner ? `Reassigned from ${before.owner.name} to ${after.owner.name}` : `Assigned to ${after.owner.name} (previously Unassigned)`);
       if (opts.notifyOwner !== false) await notify(tx, actor, [after.ownerId], { type: 'LEAD_ASSIGNED', title: `Lead assigned to you: ${after.businessName}`, body: `${actor.name} gave you lead ${after.number}.`, leadId: id, customerId: after.customerId });
     }
-    if (followChanged) await logLead(tx, actor, id, 'FOLLOW_UP', after.nextFollowUpAt ? `Follow-up set for ${day(after.nextFollowUpAt)} UTC` : 'Follow-up cleared', after.followUpNote);
+    if (done) await logLead(tx, actor, id, 'FOLLOW_UP_DONE', `Follow-up done (planned for ${day(before.nextFollowUpAt!)} UTC)`, before.followUpNote);
+    if (followChanged && (!done || after.nextFollowUpAt)) await logLead(tx, actor, id, 'FOLLOW_UP', after.nextFollowUpAt ? `Follow-up set for ${day(after.nextFollowUpAt)} UTC` : 'Follow-up cleared', after.followUpNote);
     const detailKeys = Object.keys(changes).filter((k) => !['stage', 'lostReason', 'ownerId', 'nextFollowUpAt', 'followUpNote'].includes(k));
     if (detailKeys.length) await logLead(tx, actor, id, 'UPDATED', 'Lead details updated');
     await audit(tx, actor, 'stage' in changes ? 'lead.stage' : 'ownerId' in changes ? 'lead.assign' : 'lead.update', 'Lead', { id, name: `${after.number} ${after.businessName}` }, changes);
@@ -204,35 +208,23 @@ export async function bulkAssignLeads(auth: Auth, leadIds: string[], ownerId: st
   return { owner: { id: owner.id, name: owner.name }, assigned: count('assigned'), unchanged: count('unchanged'), skipped: count('skipped'), failed: count('failed'), results };
 }
 
-/** A call, email, meeting, message or note, optionally with the next follow-up and a new stage. */
-export async function addInteraction(auth: Auth, actor: Actor, id: string, i: { kind: LeadInteraction; body: string; nextFollowUpAt?: Date | null; followUpNote?: string; followUpDone?: boolean; stage?: LeadStage; lostReason?: string; outcome?: CallOutcome; /** One per call, so that saving it again adds nothing. */ requestId?: string }) {
-  const entryId = i.requestId && createHash('sha256').update(`${id}:${actor.id}:${i.requestId}`).digest('hex');
+/** How a call to a lead went. `requestId` is one per call, so that saving it again adds nothing. */
+export async function recordCall(auth: Auth, actor: Actor, id: string, c: { outcome: CallOutcome; body: string; requestId: string }) {
+  const entryId = createHash('sha256').update(`${id}:${actor.id}:${c.requestId}`).digest('hex');
   await transaction(async (tx) => {
     const found = await tx.$queryRaw<unknown[]>`SELECT "id" FROM "Lead" WHERE "id" = ${id} FOR UPDATE`;
     if (!found.length) throw notFound('Lead'); // deleted with its import a moment ago
-    if (entryId && await tx.leadActivity.count({ where: { id: entryId } })) return; // saved already; the lead is locked, so no other request can be saving it
-    const contact = i.kind !== 'NOTE';
-    await logLead(tx, actor, id, i.kind, i.outcome ? `${LEAD_INTERACTION_LABEL[i.kind]}: ${CALL_OUTCOME_LABEL[i.outcome]}` : LEAD_INTERACTION_LABEL[i.kind], i.body, entryId);
-    const { nextFollowUpAt: planned } = await tx.lead.findUniqueOrThrow({ where: { id }, select: { nextFollowUpAt: true } });
-    const done = !!i.followUpDone && !!planned;
-    if (done) await logLead(tx, actor, id, 'FOLLOW_UP_DONE', `Follow-up done (planned for ${day(planned)} UTC)`);
-    const lead = await tx.lead.update({
-      where: { id }, select: { stage: true },
-      data: { ...(contact && { lastContactedAt: new Date() }), ...(done && { nextFollowUpAt: null, followUpNote: '', followUpRemindedAt: null }) },
-    });
-    // A first contact moves a new lead on, unless a stage was chosen. A call that reached nobody is not one.
-    const reached = contact && (!i.outcome || i.outcome === 'CONNECTED');
-    const stage = i.stage ?? (lead.stage === 'NEW' && reached ? 'CONTACTED' : undefined);
-    const patch: LeadPatch = {};
-    if (stage && stage !== lead.stage) Object.assign(patch, { stage, lostReason: i.lostReason });
-    if (i.nextFollowUpAt !== undefined) Object.assign(patch, { nextFollowUpAt: i.nextFollowUpAt, followUpNote: i.followUpNote ?? '' });
-    if (Object.keys(patch).length) await updateLeadTx(tx, auth, actor, id, patch);
+    if (await tx.leadActivity.count({ where: { id: entryId } })) return; // saved already; the lead is locked, so no other request can be saving it
+    await logLead(tx, actor, id, 'CALL', `Call: ${CALL_OUTCOME_LABEL[c.outcome]}`, c.body, entryId);
+    const lead = await tx.lead.update({ where: { id }, select: { stage: true }, data: { lastContactedAt: new Date() } });
+    // The first call that reaches someone moves a new lead on.
+    if (lead.stage === 'NEW' && c.outcome === 'CONNECTED') await updateLeadTx(tx, auth, actor, id, { stage: 'CONTACTED' });
   });
 }
 
 // ---------- Deletion ----------
 export const notConverted = { stage: { not: 'WON' }, customerId: null, convertedAt: null } satisfies Prisma.LeadWhereInput;
-const isConverted = (l: { stage: LeadStage; customerId: string | null; convertedAt: Date | null }) => l.stage === 'WON' || !!l.customerId || !!l.convertedAt;
+const isConverted = (l: { stage: StoredLeadStage; customerId: string | null; convertedAt: Date | null }) => l.stage === 'WON' || !!l.customerId || !!l.convertedAt;
 /**
  * The leads a person may delete: any for Admin; for everyone else those they own, whatever other leads they can open. A
  * converted lead says who a customer's conversion and payments are credited to, so only Admin can delete one.
@@ -259,7 +251,7 @@ export async function deleteLeads(auth: Auth, leadIds: string[]) {
     if (!gone.length) throw forbidden(kept.length === 1 ? kept[0]!.reason : 'None of these leads can be deleted. They may be converted, belong to someone else or be gone already.');
     await tx.lead.deleteMany({ where: { AND: [{ id: { in: gone.map((l) => l.id) } }, deletableLeads(auth)] } });
     const converted = gone.filter(isConverted).length, one = gone.length === 1 ? gone[0]! : null;
-    if (one) await audit(tx, actorOf(auth), 'lead.delete', 'Lead', { id: one.id, name: `${one.number} ${one.businessName}` }, { ownerId: one.ownerId, stage: LEAD_STAGE_LABEL[one.stage] });
+    if (one) await audit(tx, actorOf(auth), 'lead.delete', 'Lead', { id: one.id, name: `${one.number} ${one.businessName}` }, { ownerId: one.ownerId, stage: LEAD_STAGE_LABEL[leadStage(one.stage)] });
     else await audit(tx, actorOf(auth), 'lead.bulk_delete', 'Lead', { name: `${gone.length} leads` }, { ...(converted && { converted }), leads: gone.map((l) => `${l.number} ${l.businessName}`) });
     return { deleted: gone.length, kept };
   }, { timeout: 60_000, maxWait: 10_000 });

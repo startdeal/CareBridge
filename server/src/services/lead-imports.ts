@@ -1,7 +1,7 @@
 // Leads from an Excel or CSV file. Reading and checking a file writes nothing. Confirming checks every row again and adds
 // the good ones in one transaction, through the same code as the lead form. An import can be undone while nobody has
 // worked on its leads.
-import { LEAD_IMPORT_FIELDS, LEAD_SOURCE_LABEL, LEAD_SOURCES, type LeadImportField, type LeadImportStatus, type LeadSource } from '@sscc/shared';
+import { LEAD_IMPORT_FIELDS, LEAD_SOURCE_LABEL, LEAD_SOURCES, leadStage, type LeadImportField, type LeadImportStatus, type LeadSource } from '@sscc/shared';
 import { AppError, badRequest, conflict, forbidden, notFound } from '../lib/errors.ts';
 import { Prisma, prisma, type Tx } from '../lib/prisma.ts';
 import type { Sheet } from '../lib/sheets.ts';
@@ -209,7 +209,7 @@ export async function getImport(auth: Auth, ref: string) {
   ]);
   return {
     ...b, remaining: _count.leads,
-    leads: leads.map((l) => ({ id: l.id, number: l.number, businessName: l.businessName, contactName: l.contactName, phone: l.phone, email: l.email, stage: l.stage, owner: l.owner, kept: whyKept(auth, l) })),
+    leads: leads.map((l) => ({ id: l.id, number: l.number, businessName: l.businessName, contactName: l.contactName, phone: l.phone, email: l.email, stage: leadStage(l.stage), owner: l.owner, kept: whyKept(auth, l) })),
     deletions: log.map(({ details, ...x }) => ({ ...x, leads: ((details as { leads?: string[] } | null)?.leads ?? []) })),
   };
 }

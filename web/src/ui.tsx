@@ -91,7 +91,7 @@ function Status({ label, tone }: { label: string; tone: Tone }) {
 }
 export const StatusBadge = ({ s }: { s: TicketStatus }) => <Status label={STATUS_LABEL[s]} tone={STATUS_TONE[s]} />;
 export const ProposalBadge = ({ s }: { s: ProposalStatus }) => <Status label={s === 'SENT' ? 'Sent · pending' : PROPOSAL_LABEL[s]} tone={PROPOSAL_TONE[s]} />;
-const LEAD_TONE: Record<LeadStage, Tone> = { NEW: 'plain', CONTACTED: 'active', INTERESTED: 'active', MEETING: 'active', PROPOSAL_SENT: 'wait', NEGOTIATION: 'wait', WON: 'good', LOST: 'bad' };
+const LEAD_TONE: Record<LeadStage, Tone> = { NEW: 'plain', CONTACTED: 'active', INTERESTED: 'active', FOLLOW_UP: 'wait', WON: 'good', LOST: 'bad' };
 export const LeadBadge = ({ s }: { s: LeadStage }) => <Status label={LEAD_STAGE_LABEL[s]} tone={LEAD_TONE[s]} />;
 const PAYMENT: Record<PaymentStatus, [string, 'good' | 'bad' | 'wait' | 'plain']> = { PENDING: ['Payment pending', 'wait'], SUCCESSFUL: ['Paid', 'good'], FAILED: ['Payment failed', 'bad'], REFUNDED: ['Refunded', 'plain'] };
 const ATTENDANCE_TONE: Record<AttendanceState, Tone> = { not_started: 'plain', working: 'active', completed: 'good', incomplete: 'bad', on_leave: 'off', weekly_holiday: 'off' };

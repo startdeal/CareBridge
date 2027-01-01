@@ -51,9 +51,9 @@ describe('saving how a call went', () => {
     const d = await open(l);
     expect(d.stage).toBe('CONTACTED');
     expect(d.history[0]).toMatchObject({ type: 'STAGE_CHANGED', summary: 'Stage changed from New to Contacted' });
-    await sam.patch(`/leads/${l}`, { stage: 'NEGOTIATION' });
+    await sam.patch(`/leads/${l}`, { stage: 'FOLLOW_UP' });
     await outcome(sam, l, 'CONNECTED'); await outcome(sam, l, 'BUSY');
-    expect((await open(l)).stage).toBe('NEGOTIATION');
+    expect((await open(l)).stage).toBe('FOLLOW_UP');
   });
 
   it('leaves a planned follow-up and its reminder in place', async () => {
@@ -88,12 +88,9 @@ describe('saving how a call went', () => {
 
   it('refuses anything else, and a stage along with it', async () => {
     const l = await add(sam);
-    for (const body of [{ outcome: 'MAYBE' }, { outcome: null }, { outcome: 'BUSY', kind: 'EMAIL' }, { outcome: 'BUSY', stage: 'NEGOTIATION' }, { outcome: 'BUSY', requestId: undefined }, { outcome: 'BUSY', requestId: 'short' }, { outcome: 'BUSY', body: 'x'.repeat(5001) }, { outcome: 'BUSY', actorId: 'x' }])
+    for (const body of [{ outcome: 'MAYBE' }, { outcome: null }, { outcome: 'BUSY', kind: 'EMAIL' }, { outcome: 'BUSY', stage: 'FOLLOW_UP' }, { outcome: 'BUSY', requestId: undefined }, { outcome: 'BUSY', requestId: 'short' }, { outcome: 'BUSY', body: 'x'.repeat(5001) }, { outcome: 'BUSY', actorId: 'x' }])
       expect((await sam.post(`/leads/${l}/interactions`, { kind: 'CALL', requestId: id(), ...body })).status, JSON.stringify(body).slice(0, 80)).toBe(400);
-    // Interactions without an outcome work as before, and still need text.
-    expect((await sam.post(`/leads/${l}/interactions`, { kind: 'CALL', body: '' })).status).toBe(400);
-    expect((await sam.post(`/leads/${l}/interactions`, { kind: 'CALL', body: 'Spoke' })).status).toBe(201);
-    expect((await calls(l)).map((c) => c.summary)).toEqual(['Call']);
+    expect(await calls(l)).toEqual([]);
   });
 });
 

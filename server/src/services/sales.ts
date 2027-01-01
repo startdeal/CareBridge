@@ -1,11 +1,11 @@
 // Sales figures for a calendar month: leads, conversions, revenue actually received, proposals and targets.
 // Revenue is only ever counted from payment records, less refunds. A payment or proposal belongs to the sales person
 // of the customer's latest lead converted by then, so nothing is counted twice or before the sale.
-import { ADMIN_ROLE_KEY, LEAD_INTERACTIONS, LEAD_STAGES, type LeadStage } from '@sscc/shared';
+import { ADMIN_ROLE_KEY, LEAD_INTERACTIONS, LEAD_STAGES, leadStage, storedLeadStages, type LeadStage, type Permission } from '@sscc/shared';
 import { config } from '../config.ts';
-import { badRequest } from '../lib/errors.ts';
-import { Prisma, prisma, transaction } from '../lib/prisma.ts';
-import { can, type Actor, type Auth } from './context.ts';
+import { badRequest, forbidden } from '../lib/errors.ts';
+import { Prisma, prisma, transaction, type Tx } from '../lib/prisma.ts';
+import { actorOf, can, type Auth } from './context.ts';
 import { audit } from './records.ts';
 
 export interface Money { currency: string; amount: string }
@@ -91,9 +91,9 @@ export async function performance(a: Auth, month: string, tz: string) {
   const lost = Prisma.sql`(l."stage" = 'LOST' AND l."stageChangedAt" >= ${from} AND l."stageChangedAt" < ${to})`;
   const open = Prisma.sql`(l."stage" NOT IN ('WON', 'LOST'))`;
   const [leads, values, payments, proposals, talks, targets, wins, lostReasons, sources, team] = await Promise.all([
-    prisma.$queryRaw<Owned<{ added: number; won: number; customers: number; lost: number; open: number; atProposal: number }>[]>`
+    prisma.$queryRaw<Owned<{ added: number; won: number; customers: number; lost: number; open: number }>[]>`
       SELECT l."ownerId", (count(*) FILTER (WHERE ${added}))::int AS "added", (count(*) FILTER (WHERE ${won}))::int AS "won", ${customersWon(from, to)} AS "customers", (count(*) FILTER (WHERE ${lost}))::int AS "lost",
-        (count(*) FILTER (WHERE ${open}))::int AS "open", (count(*) FILTER (WHERE l."stage" = 'PROPOSAL_SENT'))::int AS "atProposal"
+        (count(*) FILTER (WHERE ${open}))::int AS "open"
       FROM "Lead" l WHERE ${own} GROUP BY 1`,
     prisma.$queryRaw<Owned<MoneyRow & { open: boolean }>[]>`
       SELECT l."ownerId", l."currency", ${open} AS "open", sum(l."expectedValue") AS "amount"
@@ -125,7 +125,7 @@ export async function performance(a: Auth, month: string, tz: string) {
     const worth = values.filter((x) => x.ownerId === id);
     return {
       id, name: u?.name ?? 'No sales person', isActive: u?.isActive ?? true, /** Can be given a target. */ salesExecutive: team.some((x) => x.id === id), isAdmin: u?.role.key === ADMIN_ROLE_KEY,
-      added: l?.added ?? 0, won: l?.won ?? 0, customers: l?.customers ?? 0, lost: l?.lost ?? 0, open: l?.open ?? 0, atProposal: l?.atProposal ?? 0,
+      added: l?.added ?? 0, won: l?.won ?? 0, customers: l?.customers ?? 0, lost: l?.lost ?? 0, open: l?.open ?? 0,
       interactions: id ? talks.find((x) => x.actorId === id)?._count._all ?? 0 : 0,
       proposals: { sent: p?.sent ?? 0, accepted: p?.accepted ?? 0, rejected: p?.rejected ?? 0 },
       pipeline: money(worth.filter((x) => x.open)), wonValue: money(worth.filter((x) => !x.open)), revenue: money(revenue.filter((x) => x.ownerId === id)),
@@ -139,7 +139,7 @@ export async function performance(a: Auth, month: string, tz: string) {
   return {
     month, from, to, all, includesTest: countsTestPayments, people,
     totals: {
-      added: sum((x) => x.added), won: sum((x) => x.won), customers: sum((x) => x.customers), lost: sum((x) => x.lost), open: sum((x) => x.open), atProposal: sum((x) => x.atProposal), interactions: sum((x) => x.interactions),
+      added: sum((x) => x.added), won: sum((x) => x.won), customers: sum((x) => x.customers), lost: sum((x) => x.lost), open: sum((x) => x.open), interactions: sum((x) => x.interactions),
       proposals: { sent: sum((x) => x.proposals.sent), accepted: sum((x) => x.proposals.accepted), rejected: sum((x) => x.proposals.rejected) },
       pipeline: money(values.filter((x) => x.open)), wonValue: money(values.filter((x) => !x.open)), revenue: money(revenue),
       target: targetMoney(now), targetConversions: counted.length ? counted.reduce((n, t) => n + t.conversions!, 0) : null,
@@ -149,21 +149,48 @@ export async function performance(a: Auth, month: string, tz: string) {
   };
 }
 
-/** Sets a person's target for a month, or removes it (revenue null). For Admins only, which the route checks. */
-export const setTarget = (actor: Actor, userId: string, t: { month: string; revenue: number | null; conversions: number | null; currency: string }) => transaction(async (tx) => {
-  const key = { userId_month: { userId, month: t.month } };
-  if (t.revenue === null) {
-    const before = await tx.salesTarget.findUnique({ where: key, include: { user: { select: { name: true } } } });
+type Target = { month: string; revenue: number; conversions: number | null; currency: string };
+const TARGET_RIGHTS = { add: 'leads.targets_create', change: 'leads.targets_edit', delete: 'leads.targets_delete' } as const satisfies Record<string, Permission>;
+/** Which of them a request needs depends on what is stored, so it is decided here, once the month's targets cannot change. */
+function needTarget(a: Auth, right: keyof typeof TARGET_RIGHTS, why = '') {
+  if (!can(a, TARGET_RIGHTS[right])) throw forbidden(`${why}You do not have permission to ${right} sales targets.`);
+}
+const lockTargets = (tx: Tx, month: string) => tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`sales-targets:${month}`}))`;
+
+async function saveTarget(tx: Tx, a: Auth, person: { id: string; name: string }, t: Target, before?: { currency: string; revenue: Prisma.Decimal; conversions: number | null } | null) {
+  const actor = actorOf(a), data = { revenue: t.revenue, conversions: t.conversions, currency: t.currency, setByName: actor.name };
+  const saved = await tx.salesTarget.upsert({ where: { userId_month: { userId: person.id, month: t.month } }, create: { userId: person.id, month: t.month, ...data }, update: data });
+  await audit(tx, actor, 'sales.target', 'SalesTarget', { id: saved.id, name: `${person.name}, ${t.month}` }, { revenue: saved.revenue.toFixed(2), currency: t.currency, conversions: t.conversions, ...(before && { before: `${before.currency} ${before.revenue.toFixed(2)}${before.conversions === null ? '' : `, ${before.conversions} to convert`}` }) });
+}
+
+/** Gives every active Sales Executive the same target for a month, each as their own record: all of them or none. */
+export const setTargetForAll = (a: Auth, t: Target) => transaction(async (tx) => {
+  await lockTargets(tx, t.month);
+  const people = await tx.user.findMany({ where: salesExecutives, orderBy: { id: 'asc' }, select: { id: true, name: true } });
+  if (!people.length) throw badRequest('There are no active Sales Executives to set a target for.');
+  const had = new Map((await tx.salesTarget.findMany({ where: { month: t.month, userId: { in: people.map((p) => p.id) } } })).map((x) => [x.userId, x]));
+  if (had.size) needTarget(a, 'change', `${had.size} of ${people.length} already have a target for that month. `);
+  if (had.size < people.length) needTarget(a, 'add', `${people.length - had.size} of ${people.length} have no target for that month. `);
+  for (const p of people) await saveTarget(tx, a, p, t, had.get(p.id));
+  return people.length;
+});
+
+/** Sets a person's target for a month, or removes it (revenue null). */
+export const setTarget = (a: Auth, userId: string, t: Omit<Target, 'revenue'> & { revenue: number | null }) => transaction(async (tx) => {
+  const { revenue } = t, key = { userId_month: { userId, month: t.month } };
+  await lockTargets(tx, t.month);
+  const before = await tx.salesTarget.findUnique({ where: key, include: { user: { select: { name: true } } } });
+  if (revenue === null) {
+    needTarget(a, 'delete');
     if (!before) return;
     await tx.salesTarget.delete({ where: key });
-    await audit(tx, actor, 'sales.target', 'SalesTarget', { id: before.id, name: `${before.user.name}, ${t.month}` }, { removed: true, revenue: before.revenue.toFixed(2), currency: before.currency });
+    await audit(tx, actorOf(a), 'sales.target', 'SalesTarget', { id: before.id, name: `${before.user.name}, ${t.month}` }, { removed: true, revenue: before.revenue.toFixed(2), currency: before.currency });
     return;
   }
-  const person = await tx.user.findFirst({ where: { id: userId, ...salesExecutives }, select: { name: true } });
+  const person = await tx.user.findFirst({ where: { id: userId, ...salesExecutives }, select: { id: true, name: true } });
   if (!person) throw badRequest('Only an active Sales Executive can have a sales target.');
-  const data = { revenue: t.revenue, conversions: t.conversions, currency: t.currency, setByName: actor.name };
-  const saved = await tx.salesTarget.upsert({ where: key, create: { userId, month: t.month, ...data }, update: data });
-  await audit(tx, actor, 'sales.target', 'SalesTarget', { id: saved.id, name: `${person.name}, ${t.month}` }, { revenue: saved.revenue.toFixed(2), currency: t.currency, conversions: t.conversions });
+  needTarget(a, before ? 'change' : 'add');
+  await saveTarget(tx, a, person, { ...t, revenue }, before);
 });
 
 /** The board: each stage with how many leads it has, what they are worth, and up to 50, the latest changed first. */
@@ -171,10 +198,10 @@ export async function board<S extends Prisma.LeadSelect>(where: Prisma.LeadWhere
   const stages = chosen.length ? chosen : [...LEAD_STAGES];
   const [groups, items] = await Promise.all([
     prisma.lead.groupBy({ by: ['stage', 'currency'], where, _count: { _all: true }, _sum: { expectedValue: true } }),
-    Promise.all(stages.map((stage) => prisma.lead.findMany({ where: { AND: [where, { stage }] }, orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }], take: 50, select }))),
+    Promise.all(stages.map((stage) => prisma.lead.findMany({ where: { AND: [where, { stage: { in: storedLeadStages([stage]) } }] }, orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }], take: 50, select }))),
   ]);
   return stages.map((stage, i) => {
-    const g = groups.filter((x) => x.stage === stage);
+    const g = groups.filter((x) => leadStage(x.stage) === stage);
     return { stage, total: g.reduce((n, x) => n + x._count._all, 0), value: money(g.map((x) => ({ currency: x.currency, amount: x._sum.expectedValue }))), items: items[i]! };
   });
 }

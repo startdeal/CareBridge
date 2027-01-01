@@ -6,13 +6,13 @@ import { LEAD_SOURCE_LABEL, type LeadSource } from '@sscc/shared';
 import { useGet, withQuery, type Money } from '../api.ts';
 import { Bars } from '../components/charts.tsx';
 import { monthKey, monthLabel, timeZone, useFilters } from '../filters.ts';
-import { useMe } from '../session.tsx';
+import { useMe, useTargetRights } from '../session.tsx';
 import { cx, Empty, Load, PageHeader, money, sums } from '../ui.tsx';
 import { ManageTargets } from './SalesTargets.tsx';
 
 export interface Row {
   /** Can be given a target. */ salesExecutive: boolean;
-  id: string | null; name: string; isActive: boolean; added: number; won: number; /** Won this month, without further sales to existing customers. */ customers: number; lost: number; open: number; atProposal: number; interactions: number;
+  id: string | null; name: string; isActive: boolean; added: number; won: number; /** Won this month, without further sales to existing customers. */ customers: number; lost: number; open: number; interactions: number;
   proposals: { sent: number; accepted: number; rejected: number }; pipeline: Money[]; wonValue: Money[]; revenue: Money[];
   target: SalesTarget | null;
 }
@@ -111,7 +111,7 @@ export function usePerformance() {
   return { month, setMonth, q, controls };
 }
 
-export const SalesPerformance = () => (useMe().isAdmin ? <ManageTargets /> : <Performance />);
+export const SalesPerformance = () => (useTargetRights().any ? <ManageTargets /> : <Performance />);
 
 function Performance() {
   const me = useMe();
@@ -135,7 +135,7 @@ function Performance() {
                 <Figure label="Leads added" value={t.added} />
                 <Figure label="Open leads now" value={t.open} sub={t.pipeline.length ? `Expected value ${sums(t.pipeline)}` : undefined} to={`/leads?stage=open${own}`} />
                 <Figure label="Proposals sent" value={t.proposals.sent} sub={`${t.proposals.accepted} accepted, ${t.proposals.rejected} rejected`} />
-                <Figure label="Interactions" value={t.interactions} sub="Calls, emails, meetings, messages and notes" />
+                <Figure label="Interactions" value={t.interactions} sub="Calls and other contacts recorded" />
               </dl>
               <p className="mt-2 text-sm text-muted">Revenue is payments received, less refunds, from customers converted from these leads. New customers leaves out further sales to existing ones.{d.includesTest && ' This is not the live system, so test payments are included.'}</p>
             </section>

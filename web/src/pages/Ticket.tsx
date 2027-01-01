@@ -2,7 +2,7 @@ import { useId, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Building2, CircleCheckBig, ClipboardPen, UserRound, FilePlus2, Lock, Mail, MessageSquare, Pencil, Phone, Play, Plus, RotateCcw, Trash2, Wrench } from 'lucide-react';
 import { CATEGORY_LABEL, isFinished, nextStatuses, PRIORITY_HELP, PROPOSAL_TICKET_STATUSES, REQUEST_MODULE, REQUEST_TYPE_LABEL, REQUEST_TYPES, STATUS_LABEL, TICKET_CATEGORIES, type Permission, type Priority, type TicketStatus } from '@sscc/shared';
-import { api, ApiError, useAction, useGet, type Note, type Person, type Reply, type ReplyDelivery, type SupportFee, type Ticket, type TicketFee } from '../api.ts';
+import { api, ApiError, installationName, useAction, useGet, type Note, type Person, type Reply, type ReplyDelivery, type SupportFee, type Ticket, type TicketFee } from '../api.ts';
 import { Expandable } from '../components/Expandable.tsx';
 import { FileList, FilePicker, withFiles } from '../components/Files.tsx';
 import { PrioritySwitch } from '../components/PrioritySwitch.tsx';
@@ -152,6 +152,7 @@ function Workflow({ t, done }: { t: Ticket; done: boolean }) {
         {t.resolvedAt && <><dt>Resolved</dt><dd>{fmtTime(t.resolvedAt)}</dd></>}
         {t.closedAt && <><dt>Closed</dt><dd>{fmtTime(t.closedAt)}</dd></>}
         {t.reopenCount > 0 && <><dt>Reopened</dt><dd>{t.reopenCount} {t.reopenCount === 1 ? 'time' : 'times'}</dd></>}
+        {t.installation && <><dt>Raised in</dt><dd>{installationName(t.installation)}</dd></>}
         {(t.externalRef ?? t.sourceTicketId) && <><dt>SocialSell ref</dt><dd>{t.externalRef ?? t.sourceTicketId}</dd></>}
       </dl>
       {resolving && <Resolve t={t} onClose={() => setResolving(false)} />}

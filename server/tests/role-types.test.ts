@@ -1,5 +1,6 @@
 // Admin, Developer and Sales Executive as separate roles: role types, what each may and may not do through the API,
 // their dashboards, the Fixed and Reopened statuses, and the role-type migration's data step.
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -221,11 +222,11 @@ describe('three separate roles', () => {
 
     it('works leads and sees personal performance from the records', async () => {
       const lead = (await sales.post('/leads', { businessName: 'Lotus Yoga', contactName: 'Meera Iyer', email: 'meera@lotus.test', source: 'REFERRAL' })).body;
-      expect((await sales.post(`/leads/${lead.number}/interactions`, { kind: 'CALL', body: 'Wants a demo' })).status).toBe(201);
-      expect((await sales.post(`/leads/${lead.number}/interactions`, { kind: 'MEETING', body: 'Demo done', stage: 'PROPOSAL_SENT', nextFollowUpAt: new Date(Date.now() + 2 * 86_400_000).toISOString() })).status).toBe(201);
+      expect((await sales.post(`/leads/${lead.number}/interactions`, { kind: 'CALL', outcome: 'CONNECTED', body: 'Wants a demo', requestId: randomUUID() })).status).toBe(201);
+      expect((await sales.patch(`/leads/${lead.number}`, { stage: 'FOLLOW_UP', nextFollowUpAt: new Date(Date.now() + 2 * 86_400_000).toISOString() })).status).toBe(200);
       let d = (await sales.get('/dashboard/sales')).body;
-      expect(d.performance).toMatchObject({ interactionsThisWeek: 2, wonThisMonth: 0, winRate: null });
-      expect(d.leads).toMatchObject({ total: 1, open: 1, proposalSent: 1, all: false });
+      expect(d.performance).toMatchObject({ interactionsThisWeek: 1, wonThisMonth: 0, winRate: null });
+      expect(d.leads).toMatchObject({ total: 1, open: 1, followUp: 1, all: false });
       expect(d.upcoming.map((x: { number: string }) => x.number)).toEqual([lead.number]);
       expect(d.team).toBeNull();
       const conv = await sales.post(`/leads/${lead.number}/convert`, {});

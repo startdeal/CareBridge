@@ -1,11 +1,11 @@
 import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
-import { AlarmClock, CircleCheckBig, CircleX, FileText, Hourglass, Inbox, RefreshCw, Send, Siren, Sparkles, Target, ThumbsUp, UserRoundCheck, type LucideIcon } from 'lucide-react';
+import { AlarmClock, CalendarClock, CircleCheckBig, CircleX, FileText, Hourglass, Inbox, RefreshCw, Send, Siren, Sparkles, Target, ThumbsUp, UserRoundCheck, type LucideIcon } from 'lucide-react';
 import { LEAD_STAGE_LABEL, PRIORITY_LABEL, STATUS_LABEL, type LeadStage, type TicketSla, type TicketStatus } from '@sscc/shared';
 import { useGet, withQuery, type ActivityItem, type Breakdown, type ManagerStat, type Page, type Ticket, type TicketRow } from '../api.ts';
 import { Bars } from '../components/charts.tsx';
 import { Timeline } from '../components/Timeline.tsx';
-import { useCan, useMe } from '../session.tsx';
+import { useCan, useMe, useTargetRights } from '../session.tsx';
 import { Ago, cx, DueBadge, Empty, fmtDate, fmtHours, LeadBadge, Load, Loading, P_COLOR, PageHeader, PriorityBadge, StatusBadge, Views } from '../ui.tsx';
 import { AttendanceSummary } from './Attendance.tsx';
 import { FollowUp } from './Leads.tsx';
@@ -19,7 +19,7 @@ export interface Data {
   mine: { assigned: number; open: number; urgent: number; updated: number; recent: (LineTicket & { lastActivityAt: string })[] } | null;
   /** Lead figures over the leads the person can open (all of them when `all`). */
   leads: {
-    all: boolean; total: number; open: number; new: number; interested: number; followUpsDue: number; proposalSent: number; converted: number; lost: number; unassigned: number | null;
+    all: boolean; total: number; open: number; new: number; interested: number; followUpsDue: number; followUp: number; converted: number; lost: number; unassigned: number | null;
     byStage: { stage: LeadStage; count: number }[];
     due: { id: string; number: string; businessName: string; contactName: string; stage: LeadStage; nextFollowUpAt: string; followUpNote: string; owner: { name: string } | null }[];
     conversions: { id: string; number: string; businessName: string; convertedAt: string; customer: { id: string; name: string | null; visible: boolean } | null; owner: { name: string } | null }[];
@@ -178,7 +178,7 @@ export function LeadSection({ l }: { l: NonNullable<Data['leads']> }) {
         { label: 'New leads', value: l.new, hint: 'Not contacted yet', to: `/leads?stage=NEW`, icon: Sparkles },
         { label: 'Follow-ups due', value: l.followUpsDue, hint: 'Date reached', to: '/leads?followUp=due&sort=nextFollowUpAt&dir=asc', icon: AlarmClock, tone: l.followUpsDue ? 'text-urgent-text' : undefined },
         { label: 'Interested', value: l.interested, hint: 'Leads at Interested', to: '/leads?stage=INTERESTED', icon: ThumbsUp },
-        { label: 'Proposals sent', value: l.proposalSent, hint: 'Leads at Proposal Sent', to: '/leads?stage=PROPOSAL_SENT', icon: Send, tone: 'text-wait' },
+        { label: 'Follow-up', value: l.followUp, hint: 'Leads at Follow-up', to: '/leads?stage=FOLLOW_UP', icon: CalendarClock, tone: 'text-wait' },
         { label: 'Converted', value: l.converted, hint: 'Became customers', to: '/leads?stage=WON', icon: UserRoundCheck, tone: 'text-good' },
         { label: 'Lost', value: l.lost, hint: 'Closed without a sale', to: '/leads?stage=LOST', icon: CircleX },
       ]} />
@@ -246,6 +246,7 @@ function Pending({ q }: { q: Queues }) {
 }
 
 export function Dashboard() {
+  const targets = useTargetRights();
   const me = useMe();
   const can = useCan();
   const q = useGet<Data>('/dashboard', { poll: 30_000 });
@@ -267,7 +268,7 @@ export function Dashboard() {
             {d.tickets && (queues.data ? <Pending q={queues.data} /> : !queues.error && <Loading rows={5} />)}
             {d.recent && <section><Heading to="/tickets?view=all" more={d.tickets ? `All ${d.tickets.totals.total.toLocaleString()} requests` : 'All requests'}>Recent requests</Heading><div className="ledger">{d.recent.length ? <Lines items={d.recent} /> : <Empty icon={Inbox} title="No requests yet" />}</div></section>}
             {d.managers && <section className="min-w-0"><Heading to="/reports" more="Full report">{can('tickets.view_all') ? 'Team performance' : 'Your performance'}</Heading><ManagerTable rows={d.managers} /></section>}
-            {d.sales && <section className="min-w-0"><Heading to="/leads/performance" more={me.isAdmin ? 'Manage sales targets' : 'Sales performance and targets'}>Sales team</Heading><SalesTable rows={d.sales} /></section>}
+            {d.sales && <section className="min-w-0"><Heading to="/leads/performance" more={targets.any ? 'Manage sales targets' : 'Sales performance and targets'}>Sales team</Heading><SalesTable rows={d.sales} /></section>}
           </div>
           <div className="min-w-0 space-y-10">
             <section><Heading>Latest activity</Heading><Timeline items={d.activity.slice(0, 7)} showCustomer /></section>

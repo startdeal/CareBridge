@@ -19,9 +19,11 @@ import { BULK_ASSIGN_MAX, bulkAssign, bulkAssignOptions, bulkAssignReach } from 
 import { getSla, slaWhere, withSla } from '../services/sla.ts';
 
 const person = { select: { id: true, name: true } };
+/** The SocialSell a ticket was raised in; null for one made here. Its address and keys stay on the settings pages. */
+const installation = { select: { id: true, name: true, company: { select: { name: true } } } } satisfies Prisma.InstallationDefaultArgs;
 const listSelect = {
   id: true, number: true, subject: true, category: true, requestType: true, priority: true, status: true, module: true, source: true, createdAt: true, lastActivityAt: true, deletedAt: true,
-  resolvedAt: true, customer: { select: { id: true, name: true, company: true } }, assignee: person, _count: { select: { replies: true, attachments: true } },
+  resolvedAt: true, customer: { select: { id: true, name: true, company: true } }, installation, assignee: person, _count: { select: { replies: true, attachments: true } },
 } satisfies Prisma.TicketSelect;
 
 const ticketFields = {
@@ -43,6 +45,8 @@ const listQuery = z.object({
   requestType: csvEnum(REQUEST_TYPES),
   assignee: idField.optional(), // user id, "me" or "none"
   customerId: idField.optional(),
+  /** Only tickets raised in this SocialSell installation. */
+  installation: idField.optional(),
   /** Exact module, e.g. "Update requests" for everything raised with SocialSell's request form (see requestType). */
   module: text(100).optional(),
   open: z.enum(['1', '0']).optional(),
@@ -74,6 +78,7 @@ async function buildWhere(req: Express.Request & { query: unknown }): Promise<{ 
     q.requestType.length ? { requestType: { in: q.requestType } } : {},
     q.assignee ? { assigneeId: q.assignee === 'none' ? null : q.assignee === 'me' ? req.auth.userId : q.assignee } : {},
     q.customerId ? { customerId: q.customerId } : {},
+    q.installation ? { installationId: q.installation } : {},
     q.module ? { module: q.module } : {},
     created ? { createdAt: created } : {},
     owed ? { id: { in: owed } } : {},
@@ -113,6 +118,11 @@ ticketsRouter.get('/queues', async (req, res) => {
 ticketsRouter.get('/assignees', async (req, res) => {
   if (!can(req.auth, 'tickets.assign') && !seesTeamTickets((p) => can(req.auth, p))) throw forbidden();
   res.json(await usersWith(prisma, 'tickets.view'));
+});
+
+/** The SocialSell installations that the tickets this person can open came from; feeds the installation filter. */
+ticketsRouter.get('/installations', async (req, res) => {
+  res.json(await prisma.installation.findMany({ where: { tickets: { some: ticketAccess(req.auth) } }, orderBy: [{ company: { name: 'asc' } }, { name: 'asc' }], ...installation }));
 });
 
 /** Who tickets can be bulk-assigned to: for an Admin everyone and every role, for a Developer the other Developers. */
@@ -167,7 +177,7 @@ ticketsRouter.get('/:ref', async (req, res) => {
     where: { id },
     include: {
       customer: { select: { id: true, name: true, company: true, email: true, phone: true, plan: true, status: true, socialSellAccountId: true, accountManager: person } },
-      assignee: person, createdBy: person,
+      assignee: person, createdBy: person, installation,
       // What the customer asked for in SocialSell. Its price is not theirs to see here: the proposal form has it.
       service: { select: { id: true, name: true, isActive: true, basePrice: true, currency: true } },
       replies: { orderBy: { createdAt: 'asc' }, include: { attachments: file } },

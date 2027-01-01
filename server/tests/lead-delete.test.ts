@@ -1,4 +1,5 @@
 // Deleting leads: one's own (any for Admin), one or many at once, and every way around that which must not work.
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Permission } from '@sscc/shared';
@@ -30,7 +31,7 @@ const ids = (...l: L[]) => l.map((x) => x.id).sort();
 describe('one lead', () => {
   it('its owner deletes it, with its history and notices; what was deleted stays in the audit log', async () => {
     const mine = await add(sam), other = await add(sam);
-    await sam.post(`/leads/${mine.number}/interactions`, { kind: 'CALL', body: 'Called' });
+    await sam.post(`/leads/${mine.number}/interactions`, { kind: 'CALL', outcome: 'CONNECTED', requestId: randomUUID() });
     await prisma.notification.create({ data: { userId: samId, type: 'LEAD_FOLLOW_UP_DUE', title: 'Due', leadId: mine.id } });
     const r = await sam.delete(`/leads/${mine.number}`);
     expect(r.status, r.text).toBe(200);
